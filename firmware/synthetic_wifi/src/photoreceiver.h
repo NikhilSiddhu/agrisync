@@ -29,6 +29,7 @@
 
 #include <Arduino.h>
 #include "photolink.h"
+#include "config.h"
 #include "modem.h"
 
 #ifndef PHOTO_PATH
@@ -53,7 +54,7 @@ void photoReceiverBegin() {
   camSerial.setRxBufferSize(8192);
 
   camSerial.begin(PHOTOLINK_BAUD, SERIAL_8N1,
-                  PHOTOLINK_A_RX_PIN, PHOTOLINK_A_TX_PIN);
+                  PIN_CAM_RX, PIN_CAM_TX);
   camSerial.setTimeout(50);
 }
 

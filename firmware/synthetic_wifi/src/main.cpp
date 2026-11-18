@@ -139,6 +139,7 @@
 #define LEAF_WET_POWER_PIN -1
 #endif
 
+#include "config.h"
 #include <Adafruit_BME280.h>
 #include <Adafruit_MLX90614.h>
 #include <Adafruit_ADS1X15.h>
@@ -146,25 +147,35 @@
 #ifndef HMAC_SECRET
 #define HMAC_SECRET ""
 #endif
+/* The cellular (field) build compiles none of these in. They are only used on
+   the WiFi bench path, whose env (bench_wifi) supplies them. */
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+#ifndef PI_HOST
+#define PI_HOST ""
+#endif
+#ifndef DEVICE_API_KEY
+#define DEVICE_API_KEY ""
+#endif
 
 #if USE_CELL
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include "modem.h"
 #include "photoreceiver.h"
-static const int PIN_MODEM_RX = 27;   // ESP32 RX2  <- modem TXD
-static const int PIN_MODEM_TX = 26;   // ESP32 TX2  -> modem RXD
 Modem modem(Serial2, PIN_MODEM_RX, PIN_MODEM_TX, CELL_APN);
 bool cellReady = false;
 #endif
 
 // ---------- pins ----------
-static const int PIN_SDA        = 21;
-static const int PIN_SCL        = 22;
-static const int PIN_RAIN_AO    = 35;
-static const int PIN_RAIN_DO    = 32;
-static const int PIN_BATTERY    = 39;
-static const int PIN_STATUS_LED = 2;
+/* Every other pin lives in config.h. The 1.6 code blinks a status LED on
+   GPIO2, which 1.7 repurposes as rain-plate power (PIN_RAIN_PWR). Same pin,
+   kept under its old name here so behaviour does not change yet. */
+static const int PIN_STATUS_LED = PIN_RAIN_PWR;
 
 // ---------- timing ----------
 /* One a minute on the bench. Five in the field: it is plenty for wet-hour
@@ -256,7 +267,7 @@ static void sampleRainPlate() {
   rainLastSample = millis();
   if (rainSampN < 60000) {
     rainSampN++;
-    if (digitalRead(PIN_RAIN_DO) == LOW) rainWetN++;
+    if (digitalRead(PIN_RAIN_PULSE) == LOW) rainWetN++;
   }
 }
 
@@ -678,7 +689,7 @@ void scanI2C() {
 }
 
 void setupSensors() {
-  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(100000);   // MLX90614 is SMBus and often refuses 400kHz
   delay(300);              // it needs ~250ms after power before it answers
   scanI2C();
@@ -907,8 +918,8 @@ void setup() {
   secretBegin();
 
   pinMode(PIN_STATUS_LED, OUTPUT);
-  pinMode(PIN_RAIN_DO, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_RAIN_DO), onRainTip, FALLING);
+  pinMode(PIN_RAIN_PULSE, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_RAIN_PULSE), onRainTip, FALLING);
 
   if (!LittleFS.begin(true)) {
     Serial.println("[fs] LittleFS mount failed - queueing disabled");
@@ -1046,7 +1057,7 @@ void loop() {
   }
 
 #ifdef USE_BATTERY_ADC
-  int raw = analogRead(PIN_BATTERY);
+  int raw = analogRead(PIN_BATT_ADC);
   lastBattV = (raw / 4095.0f) * 3.3f * ((47.0f + 10.0f) / 10.0f);
   doc["battery_v"] = lastBattV;
 #endif
