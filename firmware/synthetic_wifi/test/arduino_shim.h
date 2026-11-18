@@ -1,6 +1,7 @@
 #pragma once
 /*
- * Just enough of Arduino and LittleFS to run src/queue.h on a computer.
+ * Just enough of Arduino, LittleFS and Preferences (NVS) to run the src/
+ * headers on a computer.
  *
  * The filesystem lives in memory and counts space the way LittleFS does on
  * the board's 1.4 MB partition: whole 4 KB blocks, two of them for its own
@@ -181,3 +182,59 @@ inline File File::openNextFile() {
   f.open = true; f.mode = "r";
   return f;
 }
+
+// ---------------------------------------------------------------- NVS
+/*
+ * Preferences, in memory. Values are keyed "namespace/key" in g_nvs, which
+ * like the real NVS and g_fs outlives a "reboot": shimReboot() keeps them, and
+ * the test makes its RAM objects (queue, SeqAllocator ...) afresh afterwards.
+ * Only the calls the firmware uses are here; add more when a task needs them.
+ *
+ *   g_nvsFailWrites = true   every put* fails (returns 0), as a worn-out or
+ *                            full NVS partition does
+ *   g_nvsWrites              number of successful put and remove calls, so a test
+ *                            can check how often the firmware writes flash
+ */
+static std::map<std::string, std::string> g_nvs;
+static bool g_nvsFailWrites = false;
+static unsigned g_nvsWrites = 0;
+
+class Preferences {
+ public:
+  bool begin(const char *ns, bool readOnly = false) {
+    if (!ns || !*ns || strlen(ns) > 15) return false;       // NVS limit: 15 characters
+    ns_ = ns; ro_ = readOnly; open_ = true;
+    return true;
+  }
+  void end() { open_ = false; }
+  bool isKey(const char *k) { return open_ && g_nvs.count(full(k)); }
+  uint32_t getUInt(const char *k, uint32_t def = 0) {
+    if (!isKey(k)) return def;
+    return (uint32_t)strtoul(g_nvs[full(k)].c_str(), nullptr, 10);
+  }
+  size_t putUInt(const char *k, uint32_t v) { return put(k, std::to_string(v)) ? 4 : 0; }
+  String getString(const char *k, const String &def = String()) {
+    return isKey(k) ? String(g_nvs[full(k)]) : def;
+  }
+  size_t putString(const char *k, const String &v) { return put(k, v.s) ? v.s.size() : 0; }
+  size_t putString(const char *k, const char *v) { return putString(k, String(v)); }
+  bool remove(const char *k) {
+    if (!open_ || ro_ || g_nvsFailWrites || !g_nvs.erase(full(k))) return false;
+    g_nvsWrites++;
+    return true;
+  }
+
+ private:
+  std::string ns_;
+  bool ro_ = false, open_ = false;
+  std::string full(const char *k) const { return ns_ + "/" + k; }
+  bool put(const char *k, const std::string &v) {
+    if (!open_ || ro_ || g_nvsFailWrites) return false;
+    g_nvs[full(k)] = v;
+    g_nvsWrites++;
+    return true;
+  }
+};
+
+// A power cycle: the clock starts over; NVS and the filesystem keep what they hold.
+inline void shimReboot() { g_millis = 0; }
