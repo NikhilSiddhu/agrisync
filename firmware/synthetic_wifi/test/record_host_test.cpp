@@ -7,6 +7,7 @@
  *
  * Exits 1 if any check fails.
  */
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <set>
@@ -134,9 +135,9 @@ static void json_nulls_for_absent() {
   CHECK(*field(j, "air_temp_c") == "24.50");
   for (const char *k : SENSOR_KEYS)
     if (strcmp(k, "air_temp_c")) CHECK(*field(j, k) == "null");
-  // optional keys stay out
-  CHECK(field(j, "sampled_at") == nullptr);
-  CHECK(field(j, "reset") == nullptr);
+  // no time and no reset reason: the keys are still there, null
+  CHECK(field(j, "sampled_at") != nullptr && *field(j, "sampled_at") == "null");
+  CHECK(field(j, "reset") != nullptr && *field(j, "reset") == "null");
   // the nested objects belong to later tasks
   CHECK(field(j, "sens") == nullptr && field(j, "modem_steps") == nullptr && field(j, "crash") == nullptr);
 }
@@ -210,9 +211,17 @@ static void json_nonfinite_and_absent_ints() {
   Json j2;
   CHECK(parseObject(s, j2));
   CHECK(*field(j2, "rain_tips") == "0");                   // zero tips is a count
-  r.reset = "";                                           // empty means not set
+  r.reset = "";                                           // empty means not set: null, key still present
   s = toJson(r);
-  CHECK(s.find("\"reset\"") == std::string::npos);
+  Json j3;
+  CHECK(parseObject(s, j3));
+  CHECK(*field(j3, "reset") == "null");
+  CHECK(*field(j3, "sampled_at") == "null");              // 0 means no time yet
+  r.sampled_at = 1;
+  s = toJson(r);
+  Json j4;
+  CHECK(parseObject(s, j4));
+  CHECK(*field(j4, "sampled_at") == "1");
 }
 
 static void json_escapes_strings() {
@@ -225,6 +234,46 @@ static void json_escapes_strings() {
   CHECK(s.find('\n') == std::string::npos);               // a record line must stay one line
   CHECK(s.find('\t') == std::string::npos);
   CHECK(*field(j, "device_id") == "\"a\\\"b\\\\c\\nd\\te\\u0001f\"");
+}
+
+static void json_absurd_floats() {
+  g_case = "json_absurd_floats";
+  Reading r;
+  r.device_id = "phytoplex-a"; r.seq = 9; r.air_temp_c = 21.5f; r.battery_v = 12.5f;
+  r.soil_kpa = 3e38f;                                     // a garbage reading prints ~40 digits as a plain %f
+  r.sky_temp_c = -3e38f;
+  r.panel_v = 1e9f;                                       // the limit itself is a number
+  r.leaf_wet_mv = 1.0000001e9f;
+  char buf[kReadingJsonMax];
+  size_t n = readingToJson(r, buf, sizeof(buf));
+  CHECK(n > 0);                                           // the reading is not lost
+  Json j;
+  CHECK(parseObject(std::string(buf, n), j));
+  CHECK(*field(j, "soil_kpa") == "null");
+  CHECK(*field(j, "sky_temp_c") == "null");
+  CHECK(*field(j, "leaf_wet_mv") == "null");
+  CHECK(*field(j, "panel_v") == "1000000000.000");
+  CHECK(*field(j, "air_temp_c") == "21.50");              // the others are intact
+  CHECK(*field(j, "battery_v") == "12.500");
+  CHECK(*field(j, "seq") == "9");
+  CHECK(*field(j, "device_id") == "\"phytoplex-a\"");
+  // every float field absurd at once, and at the limit
+  for (float v : {FLT_MAX, -FLT_MAX, 1e9f, -1e9f}) {
+    Reading w;
+    w.air_temp_c = w.humidity_pct = w.pressure_hpa = w.sht_temp_c = w.sht_rh_pct = v;
+    w.canopy_temp_c = w.soil_temp_c = w.soil_kpa = w.leaf_wet_mv = w.rain_wet = v;
+    w.sky_temp_c = w.ir_amb_c = w.battery_v = w.panel_v = v;
+    w.device_id = "phytoplex-a"; w.firmware = "1.7.0"; w.core = "3.3.13"; w.idf = "v5.5.6";
+    w.tq = "synced"; w.ts_src = "nitz"; w.reset = "brownout";
+    w.boot = w.up_s = w.seq = w.sampled_at = 4294967295u;
+    w.free_heap = w.min_heap = w.interval_s = 4294967295u;
+    w.sync_age_s = w.rssi = w.flash_free_kb = w.power_state = w.sht_heater_s_ago = w.rain_tips = INT32_MIN + 1;
+    size_t m = readingToJson(w, buf, sizeof(buf));
+    CHECK(m > 0);
+    Json k;
+    CHECK(parseObject(std::string(buf, m), k));
+    for (const char *key : SENSOR_KEYS) CHECK(field(k, key) != nullptr);
+  }
 }
 
 static void json_does_not_fit() {
@@ -246,7 +295,7 @@ static void json_does_not_fit() {
   CHECK(readingToJson(r, b, n + 1) == n);                 // exactly enough
   free(b);
   CHECK(readingToJson(r, nullptr, 0) == 0);
-  // the worst case the struct can hold fits kReadingJsonMax
+  // the worst case with 15..40-char strings and 7-digit floats fits kReadingJsonMax
   Reading w;
   static char id[40], fw[16], cr[16], idf[24], tq[16], src[16], rs[24];
   memset(id, 'x', sizeof id - 1); memset(fw, 'x', sizeof fw - 1); memset(cr, 'x', sizeof cr - 1);
@@ -508,11 +557,103 @@ static void seq_write_failure_retries() {
   CHECK(b.next() > 67);
 }
 
+static void seq_corrupt_seq_hi_clamped() {
+  g_case = "seq_corrupt_seq_hi_clamped";
+  const uint32_t ceil = UINT32_MAX - 2 * SeqAllocator::kBlock;
+  for (uint32_t bad : {UINT32_MAX, UINT32_MAX - 1, UINT32_MAX - 64, ceil + 1}) {
+    g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
+    SeqAllocator a;
+    a.begin(bad);                                         // a seq_hi that cannot be right
+    CHECK(a.corruptSeen());
+    unsigned w0 = g_nvsWrites;
+    uint32_t prev = 0;
+    for (int i = 0; i < 1000; i++) {
+      uint32_t v = a.next();
+      CHECK(v != 0);                                      // never 0, never wrapped
+      CHECK(v >= ceil);                                   // never restarts low: the server already holds those
+      CHECK(v >= prev);
+      prev = v;
+    }
+    CHECK(g_nvsWrites <= w0 + 1);                         // bounded: not one flash write per call
+    CHECK(g_nvsWrites == 0);
+  }
+  // the value just under the ceiling is a normal start; counting up to it, then stuck at it
+  {
+    g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
+    SeqAllocator a;
+    a.begin(ceil - 10);
+    CHECK(!a.corruptSeen());
+    uint32_t prev = 0;
+    for (int i = 0; i < 500; i++) {
+      uint32_t v = a.next();
+      CHECK(v != 0 && v >= prev && v <= ceil);
+      if (i < 10) CHECK(v == ceil - 10 + (uint32_t)i);    // strictly increasing until the ceiling
+      prev = v;
+    }
+    CHECK(prev == ceil);
+    CHECK(a.corruptSeen());                               // reaching the ceiling sets the flag
+    CHECK(g_nvsWrites <= 2);
+    CHECK(nvsSeqHi() < UINT32_MAX);                       // no wrapped value ever written
+  }
+  // an ordinary start does not set the flag
+  g_nvs.clear();
+  SeqAllocator b;
+  b.begin();
+  b.next();
+  CHECK(!b.corruptSeen());
+}
+
+static void seq_first_boot_readonly_namespace_absent() {
+  g_case = "seq_first_boot_readonly_namespace_absent";
+  g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
+  {
+    Preferences p;
+    CHECK(!p.begin("ps17", true));                        // real NVS: read-only open of a missing namespace fails
+    CHECK(p.begin("ps17", false));                        // read-write creates it
+    p.end();
+    Preferences q;
+    CHECK(!q.begin("ps17", true));                        // still no keys, still false
+  }
+  SeqAllocator a;
+  a.begin();                                              // goes through that failing open
+  CHECK(a.next() == 1);
+  CHECK(!a.lastSaveFailed());
+  Preferences p;
+  CHECK(p.begin("ps17", true));                           // now it has a key
+  CHECK(p.getUInt("seq_hi", 0) == 65);
+  p.end();
+}
+
+static void seq_cut_right_after_save() {
+  g_case = "seq_cut_right_after_save";
+  g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
+  // The save of a new block succeeds inside next(); the box is cut before the caller
+  // does anything with the number. After the reboot nothing handed out is repeated.
+  // Count 1 is a block's first call, 64 its last, 65 the next block's first.
+  for (int count = 1; count <= 400; count++) {
+    g_nvs.clear();
+    SeqAllocator a;
+    a.begin();
+    uint32_t last = 0;
+    for (int i = 0; i < count; i++) last = a.next();
+    unsigned writesBefore = g_nvsWrites;
+    CHECK(nvsSeqHi() > last);                             // what is stored already covers the number handed out
+    shimReboot();                                         // power cut; the RAM object is gone
+    CHECK(g_nvsWrites == writesBefore);                   // and the cut itself wrote nothing
+    SeqAllocator b;
+    b.begin();
+    uint32_t first = b.next();
+    CHECK(first > last);
+    CHECK(first != 0);
+  }
+}
+
 int main() {
   json_nulls_for_absent();
   json_values_and_types();
   json_nonfinite_and_absent_ints();
   json_escapes_strings();
+  json_absurd_floats();
   json_does_not_fit();
   json_open_for_appending();
   crc_known_values();
@@ -524,6 +665,9 @@ int main() {
   seq_persists_every_64();
   seq_never_reused_after_cut();
   seq_write_failure_retries();
+  seq_corrupt_seq_hi_clamped();
+  seq_first_boot_readonly_namespace_absent();
+  seq_cut_right_after_save();
   printf("record_host_test: %d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -44,7 +44,7 @@ struct Reading {
   uint32_t boot = 0;                   // boot counter
   uint32_t up_s = 0;                   // seconds since this boot
   uint32_t seq = 0;                    // from SeqAllocator; whole uint32 range
-  uint32_t sampled_at = 0;             // epoch seconds; 0 = no time yet, and the key is left out
+  uint32_t sampled_at = 0;             // epoch seconds; 0 = no time yet, serialised as null
   const char *tq = nullptr;            // time quality: "synced", "stepped", ...
   const char *ts_src = nullptr;        // time source: "cntp", "nitz", "date"
   int32_t sync_age_s = READING_NO_INT; // seconds since the last time sync
@@ -74,7 +74,7 @@ struct Reading {
   uint32_t min_heap = 0;
   int32_t flash_free_kb = READING_NO_INT;
   uint32_t interval_s = 0;             // the sampling interval in force
-  const char *reset = nullptr;         // reset reason; nullptr or "" leaves the key out
+  const char *reset = nullptr;         // reset reason; nullptr or "" serialises as null
 };
 
 /*
@@ -82,13 +82,15 @@ struct Reading {
  * and the lines stay readable):
  *   %.2f   air_temp_c humidity_pct pressure_hpa sht_temp_c sht_rh_pct canopy_temp_c
  *          soil_temp_c soil_kpa leaf_wet_mv rain_wet sky_temp_c ir_amb_c
+ *          A float beyond +-1e9 (or NaN/inf) is null, so a float is at most 15 characters.
  *   %.3f   battery_v panel_v
  *   integers (%d / %lu, no decimal point): everything else
  * Key order is fixed: identity and time, the 16 sensors, then link and health.
  */
 
-// Big enough for any Reading with ordinary strings. A reading with enormous
-// strings does not fit and readingToJson returns 0 rather than truncating.
+// Big enough for any Reading with strings up to ~40 characters: every float is at
+// most 15 characters (see above), so only enormous or heavily escaped strings can
+// overflow it, and then readingToJson returns 0 rather than truncating.
 static const size_t kReadingJsonMax = 1280;
 
 namespace record_detail {
@@ -122,10 +124,13 @@ struct Out {
   }
   void flt(const char *k, float v, int decimals) {
     key(k);
-    if (std::isfinite(v)) put("%.*f", decimals, (double)v); else put("null");
+    // Anything beyond +-1e9 is garbage for every sensor here, and as a plain %f it would
+    // print up to 40 digits and could cost the whole reading; null it like NaN.
+    if (std::isfinite(v) && std::fabs(v) <= 1e9f) put("%.*f", decimals, (double)v); else put("null");
   }
   void i32(const char *k, int32_t v) { key(k); if (v == READING_NO_INT) put("null"); else put("%ld", (long)v); }
   void u32(const char *k, uint32_t v) { key(k); put("%lu", (unsigned long)v); }
+  void u32OrNull(const char *k, uint32_t v) { key(k); if (v) put("%lu", (unsigned long)v); else put("null"); }
 };
 
 }  // namespace record_detail
@@ -152,7 +157,7 @@ inline size_t readingToJsonOpen(const Reading &r, char *out, size_t cap) {
   o.u32("boot", r.boot);
   o.u32("up_s", r.up_s);
   o.u32("seq", r.seq);
-  if (r.sampled_at) o.u32("sampled_at", r.sampled_at);
+  o.u32OrNull("sampled_at", r.sampled_at);
   o.str("tq", r.tq);
   o.str("ts_src", r.ts_src);
   o.i32("sync_age_s", r.sync_age_s);
@@ -180,7 +185,7 @@ inline size_t readingToJsonOpen(const Reading &r, char *out, size_t cap) {
   o.u32("min_heap", r.min_heap);
   o.i32("flash_free_kb", r.flash_free_kb);
   o.u32("interval_s", r.interval_s);
-  if (r.reset && *r.reset) o.str("reset", r.reset);
+  o.str("reset", (r.reset && *r.reset) ? r.reset : nullptr);
   if (!o.ok) { if (out && cap) out[0] = '\0'; return 0; }
   return o.n;
 }
@@ -274,6 +279,11 @@ inline bool recordParse(const char *line, size_t len, const char **json, size_t 
  * ack_through 0 as "nothing acked". (A fresh box saves seq_hi = 65 on its first
  * next(), covering 1..64.)
  *
+ * A stored seq_hi above UINT32_MAX - 128 cannot be real (that is 4 billion readings).
+ * It is not trusted and not reset to 1, which could reuse numbers the server holds:
+ * begin() clamps it to that ceiling and sets corruptSeen(). At the ceiling next()
+ * keeps returning it, writes NVS no more, and never returns 0 or wraps.
+ *
  * If NVS refuses a write, next() still returns a number (the box keeps
  * sampling), keeps the stored value as it was and tries again on the next call;
  * lastSaveFailed() says so. Until a save succeeds a power cut could repeat
@@ -283,6 +293,7 @@ inline bool recordParse(const char *line, size_t len, const char **json, size_t 
 class SeqAllocator {
  public:
   static const uint32_t kBlock = 64;
+  static const uint32_t kCeiling = UINT32_MAX - 2 * kBlock;   // the largest seq ever handed out
 
   // Start from what NVS holds.
   void begin() {
@@ -294,9 +305,16 @@ class SeqAllocator {
   // Start from a value the caller already read (the stored seq_hi). Does not touch NVS.
   // seq 0 is never issued (the server reads ack_through 0 as "nothing acked"), so a
   // fresh box (persisted 0) starts at 1; hi_ stays 0 so the first next() reserves 1..64.
-  void begin(uint32_t persisted) { hi_ = persisted; cur_ = persisted ? persisted : 1; failed_ = false; }
+  void begin(uint32_t persisted) {
+    failed_ = false;
+    corrupt_ = persisted > kCeiling;
+    if (corrupt_) persisted = kCeiling;
+    hi_ = persisted;
+    cur_ = persisted ? persisted : 1;
+  }
 
   uint32_t next() {
+    if (cur_ >= kCeiling) { corrupt_ = true; return kCeiling; }   // no further writes, no wrap
     if (cur_ >= hi_) {                               // the reserved block is used up (or first call)
       uint32_t want = cur_ + kBlock;
       Preferences p;
@@ -309,9 +327,12 @@ class SeqAllocator {
   }
 
   bool lastSaveFailed() const { return failed_; }
+  // The stored seq_hi was impossible, or the counter reached the ceiling.
+  bool corruptSeen() const { return corrupt_; }
 
  private:
   uint32_t cur_ = 0;    // the next number to hand out
   uint32_t hi_ = 0;     // what NVS holds: every number below it may have been used
   bool failed_ = false;
+  bool corrupt_ = false;
 };

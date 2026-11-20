@@ -203,6 +203,11 @@ class Preferences {
  public:
   bool begin(const char *ns, bool readOnly = false) {
     if (!ns || !*ns || strlen(ns) > 15) return false;       // NVS limit: 15 characters
+    if (readOnly) {                                         // real NVS: a read-only open of a namespace
+      std::string pre = std::string(ns) + "/";              // that holds no keys fails
+      auto it = g_nvs.lower_bound(pre);
+      if (it == g_nvs.end() || it->first.compare(0, pre.size(), pre) != 0) return false;
+    }
     ns_ = ns; ro_ = readOnly; open_ = true;
     return true;
   }
