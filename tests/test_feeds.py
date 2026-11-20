@@ -299,7 +299,8 @@ def fake(monkeypatch):
     monkeypatch.setattr(sources, "era5_rain", lambda lat, lon, s, e: [
         {"time": r["time"], "rain_mm": 0.5} for r in era(lat, lon, s, e)[0]])
     monkeypatch.setattr(sources, "nasa_power", lambda lat, lon, s, e: [
-        {"date": "2026-10-20", "t2m_c": 25.0, "rh_pct": 70, "solar_kwh_m2": 5.1}])
+        {"date": (now - timedelta(days=2)).date().isoformat(),   # inside the season window whenever this runs
+         "t2m_c": 25.0, "rh_pct": 70, "solar_kwh_m2": 5.1}])
     # Sentinel-1: three passes, each found as two overlapping slices.
     monkeypatch.setattr(sources, "mpc_token", lambda: "tok")
     monkeypatch.setattr(sources, "s1_items", lambda lat, lon, s, e: [

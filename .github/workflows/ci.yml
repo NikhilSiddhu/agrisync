@@ -60,7 +60,10 @@ jobs:
       - name: Dependency audit
         run: pip-audit -r requirements.lock
       - name: Shellcheck
-        run: shellcheck --severity=warning scripts/*.sh deploy/*.sh
+        run: |
+          shopt -s nullglob
+          files=(scripts/*.sh deploy/*.sh)
+          if [ ${#files[@]} -gt 0 ]; then shellcheck --severity=warning "${files[@]}"; fi
       - name: Secret scan
         if: matrix.python-version == '3.13'
         # gitleaks/gitleaks-action v2.3.9; picks up .gitleaks.toml
