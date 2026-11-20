@@ -1,0 +1,123 @@
+{
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "keys": {
+    "seq": {
+      "type": "int",
+      "min": 1,
+      "max": 4294967295,
+      "unit": "",
+      "doc": "settings sequence; equals the reply's settings.seq"
+    },
+    "i": {
+      "type": "int",
+      "min": 60,
+      "max": 1800,
+      "unit": "s",
+      "default": 300,
+      "doc": "reading interval"
+    },
+    "u": {
+      "type": "int",
+      "min": 300,
+      "max": 3600,
+      "unit": "s",
+      "default": 900,
+      "doc": "upload period"
+    },
+    "b": {
+      "type": "int",
+      "min": 1,
+      "max": 12,
+      "unit": "readings",
+      "default": 12,
+      "doc": "batch size"
+    },
+    "ct": {
+      "type": "list",
+      "min": 0,
+      "max": 1439,
+      "max_items": 4,
+      "unit": "minute of day",
+      "default": "630,735,840",
+      "doc": "camera times, comma separated"
+    },
+    "ce": {
+      "type": "int",
+      "min": -2,
+      "max": 2,
+      "unit": "EV",
+      "default": 0,
+      "doc": "camera exposure bias"
+    },
+    "cg": {
+      "type": "int",
+      "min": 0,
+      "max": 6,
+      "unit": "",
+      "default": 4,
+      "doc": "camera gain ceiling"
+    },
+    "hr": {
+      "type": "int",
+      "min": 90,
+      "max": 99,
+      "unit": "%RH",
+      "default": 95,
+      "doc": "SHT heater RH trigger"
+    },
+    "hm": {
+      "type": "int",
+      "min": 10,
+      "max": 120,
+      "unit": "min",
+      "default": 30,
+      "doc": "SHT heater hold-off"
+    },
+    "s1": {
+      "type": "int",
+      "min": 11800,
+      "max": 14400,
+      "unit": "mV",
+      "default": 12000,
+      "doc": "load-shed step 1"
+    },
+    "s2": {
+      "type": "int",
+      "min": 11600,
+      "max": 14400,
+      "unit": "mV",
+      "default": 11800,
+      "doc": "load-shed step 2"
+    },
+    "s3": {
+      "type": "int",
+      "min": 11300,
+      "max": 14400,
+      "unit": "mV",
+      "default": 11500,
+      "doc": "load-shed step 3"
+    },
+    "ota": {
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "unit": "",
+      "default": 1,
+      "doc": "OTA kill switch: 0 stops the box taking updates"
+    }
+  }
+}

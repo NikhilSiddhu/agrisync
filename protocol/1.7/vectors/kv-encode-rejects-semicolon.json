@@ -1,0 +1,28 @@
+{
+  "id": "kv-encode-rejects-semicolon",
+  "kind": "kv",
+  "description": "A value with ; would split the body",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "seq": 1,
+    "ct": "630;735"
+  },
+  "expect_error": true
+}

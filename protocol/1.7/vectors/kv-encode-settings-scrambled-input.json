@@ -1,0 +1,32 @@
+{
+  "id": "kv-encode-settings-scrambled-input",
+  "kind": "kv",
+  "description": "Keys come out in registry order whatever the input order",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "ota": 1,
+    "s3": 11500,
+    "hm": 30,
+    "seq": 1,
+    "i": 300,
+    "ct": "630,735,840"
+  },
+  "expect": "seq=1;i=300;ct=630,735,840;hm=30;s3=11500;ota=1"
+}

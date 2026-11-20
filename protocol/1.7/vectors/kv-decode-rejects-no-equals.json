@@ -1,0 +1,10 @@
+{
+  "id": "kv-decode-rejects-no-equals",
+  "kind": "kv",
+  "description": "A segment without = is an error",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "decode",
+  "body": "seq=1;i",
+  "expect_error": true
+}

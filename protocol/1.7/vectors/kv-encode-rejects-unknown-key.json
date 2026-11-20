@@ -1,0 +1,28 @@
+{
+  "id": "kv-encode-rejects-unknown-key",
+  "kind": "kv",
+  "description": "A key outside the order is an error, not a silent drop",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "seq": 1,
+    "wat": 3
+  },
+  "expect_error": true
+}

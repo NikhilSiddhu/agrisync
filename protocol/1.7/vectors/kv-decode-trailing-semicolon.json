@@ -1,0 +1,13 @@
+{
+  "id": "kv-decode-trailing-semicolon",
+  "kind": "kv",
+  "description": "One trailing ; is tolerated on decode",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "decode",
+  "body": "seq=1;i=300;",
+  "expect": {
+    "seq": "1",
+    "i": "300"
+  }
+}

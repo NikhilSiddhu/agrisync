@@ -1,0 +1,99 @@
+{
+  "id": "uptime-placement-anchor-already-stored",
+  "kind": "http",
+  "description": "No clock: placed by up_s against a stored reading of the same boot (anchor + 300 s)",
+  "task": 4,
+  "spec": "design 7.3",
+  "now": 1795586400,
+  "device": "TEST-BOX-1",
+  "signed_with": "TEST-BOX-1@2",
+  "sig_check": "valid",
+  "state": {
+    "env": {},
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ]
+    }
+  },
+  "setup": [
+    {
+      "method": "POST",
+      "path": "/api/v1/sensors/readings/batch",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Sig": "1795586400.8c8dc01b981c0b1621cb12ab78c2e8c4c80ce6fe493c9b344a181f93f7b2d633"
+      },
+      "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"ntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795585800,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"1.7.0\",\"idf\":\"5.3.1\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"buffered_count\":0,\"ota_state\":null}]",
+      "signed_with": "TEST-BOX-1@2",
+      "sig_check": "valid"
+    }
+  ],
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/sensors/readings/batch",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sig": "1795586400.7b54bf6558c88a1633b0b31fedaf6023a1371cf0c5296b6ee6d275bc82a48026"
+    },
+    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":2,\"tq\":\"none\",\"ts_src\":\"none\",\"sync_age_s\":null,\"boot\":7,\"up_s\":600,\"sampled_at\":null,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"1.7.0\",\"idf\":\"5.3.1\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"buffered_count\":0,\"ota_state\":null}]"
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "stored": 1
+    },
+    "db": {
+      "readings": {
+        "count": 2,
+        "has": [
+          {
+            "seq": 2,
+            "ts_source": "device_uptime",
+            "ts": {
+              "$ts": 1795586100
+            }
+          }
+        ]
+      }
+    },
+    "headers": [
+      "Date"
+    ]
+  }
+}

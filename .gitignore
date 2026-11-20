@@ -2,6 +2,9 @@
 .env
 *.pem
 *.key
+# ...except the shared protocol TEST keys (protocol/1.7/keys/TEST-ONLY/README).
+!protocol/1.7/keys/
+!protocol/1.7/keys/**
 
 # python
 .venv/

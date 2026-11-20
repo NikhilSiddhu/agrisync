@@ -1,0 +1,10 @@
+{
+  "id": "kv-decode-rejects-duplicate",
+  "kind": "kv",
+  "description": "A repeated key is an error",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "decode",
+  "body": "seq=1;seq=2",
+  "expect_error": true
+}

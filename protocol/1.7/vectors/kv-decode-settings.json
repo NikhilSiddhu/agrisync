@@ -1,0 +1,24 @@
+{
+  "id": "kv-decode-settings",
+  "kind": "kv",
+  "description": "Decode gives strings, keys kept in order",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "decode",
+  "body": "seq=2;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota=1",
+  "expect": {
+    "seq": "2",
+    "i": "300",
+    "u": "900",
+    "b": "12",
+    "ct": "630,735,840",
+    "ce": "0",
+    "cg": "4",
+    "hr": "95",
+    "hm": "30",
+    "s1": "12000",
+    "s2": "11800",
+    "s3": "11500",
+    "ota": "1"
+  }
+}

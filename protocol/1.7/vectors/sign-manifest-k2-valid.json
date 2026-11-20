@@ -1,0 +1,12 @@
+{
+  "id": "sign-manifest-k2-valid",
+  "kind": "sign",
+  "description": "Manifest signed by OTA key k2 (rotation)",
+  "task": null,
+  "spec": "design 7.4, 8.2",
+  "pub": "ota-k2.pub.pem",
+  "body": "fw=1.7.1;min=1.7.0;size=812345;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=8;exp=1798178400;hw=phytoplex-a-wroom32d",
+  "sig_der_hex": "3045022100b537e704efdddccd361b304bc3b420be076af79462ae26691a1435d52a28ee9502206b1925b21d70688e4fc216c71f82cb1fa9229569a5fafb2dc7724e9f803bfd26",
+  "sig_rs_hex": "b537e704efdddccd361b304bc3b420be076af79462ae26691a1435d52a28ee956b1925b21d70688e4fc216c71f82cb1fa9229569a5fafb2dc7724e9f803bfd26",
+  "expect": true
+}

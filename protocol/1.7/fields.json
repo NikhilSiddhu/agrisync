@@ -1,0 +1,331 @@
+{
+  "version": "1.7",
+  "fields": {
+    "device_id": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "comms"
+    },
+    "seq": {
+      "type": "int",
+      "unit": "",
+      "min": 0,
+      "max": 4294967295,
+      "nullable": false,
+      "owner": "comms"
+    },
+    "tq": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor",
+      "enum": [
+        "synced",
+        "holdover",
+        "none",
+        "stepped"
+      ]
+    },
+    "ts_src": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor",
+      "enum": [
+        "ntp",
+        "http",
+        "nitz",
+        "gnss",
+        "rtc",
+        "none"
+      ]
+    },
+    "sync_age_s": {
+      "type": "int",
+      "unit": "s",
+      "min": 0,
+      "max": null,
+      "nullable": true,
+      "owner": "supervisor"
+    },
+    "boot": {
+      "type": "int",
+      "unit": "",
+      "min": 0,
+      "max": 4294967295,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "up_s": {
+      "type": "int",
+      "unit": "s",
+      "min": 0,
+      "max": 4294967295,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "sampled_at": {
+      "type": "int",
+      "unit": "unix s",
+      "min": 0,
+      "max": 4102444800,
+      "nullable": true,
+      "owner": "supervisor"
+    },
+    "sht_temp_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -10.0,
+      "max": 55.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "sht_rh_pct": {
+      "type": "float",
+      "unit": "%",
+      "min": 0.0,
+      "max": 100.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "sht_heater_s_ago": {
+      "type": "int",
+      "unit": "s",
+      "min": 0,
+      "max": null,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "air_temp_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -10.0,
+      "max": 55.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "humidity_pct": {
+      "type": "float",
+      "unit": "%",
+      "min": 0.0,
+      "max": 100.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "pressure_hpa": {
+      "type": "float",
+      "unit": "hPa",
+      "min": 850.0,
+      "max": 1080.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "canopy_temp_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -15.0,
+      "max": 70.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "soil_temp_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -15.0,
+      "max": 60.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "soil_kpa": {
+      "type": "float",
+      "unit": "kPa",
+      "min": 0.0,
+      "max": 239.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "leaf_wet_mv": {
+      "type": "float",
+      "unit": "mV",
+      "min": 0.0,
+      "max": 3300.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "rain_tips": {
+      "type": "int",
+      "unit": "tips since boot",
+      "min": 0,
+      "max": null,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "rain_wet": {
+      "type": "float",
+      "unit": "fraction",
+      "min": 0.0,
+      "max": 1.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "sky_temp_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -90.0,
+      "max": 60.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "ir_amb_c": {
+      "type": "float",
+      "unit": "C",
+      "min": -15.0,
+      "max": 70.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "panel_v": {
+      "type": "float",
+      "unit": "V",
+      "min": 0.0,
+      "max": 30.0,
+      "nullable": true,
+      "owner": "sampler"
+    },
+    "battery_v": {
+      "type": "float",
+      "unit": "V",
+      "min": 0.0,
+      "max": 20.0,
+      "nullable": true,
+      "owner": "supervisor"
+    },
+    "power_state": {
+      "type": "int",
+      "unit": "",
+      "min": 0,
+      "max": 3,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "sens": {
+      "type": "object",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "modem_steps": {
+      "type": "object",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "comms"
+    },
+    "crash": {
+      "type": "object",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": true,
+      "owner": "supervisor"
+    },
+    "reset": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": true,
+      "owner": "supervisor"
+    },
+    "core": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "idf": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "firmware": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "rssi": {
+      "type": "float",
+      "unit": "dBm",
+      "min": -120.0,
+      "max": 0.0,
+      "nullable": true,
+      "owner": "comms"
+    },
+    "buffered_count": {
+      "type": "int",
+      "unit": "readings",
+      "min": 0,
+      "max": null,
+      "nullable": false,
+      "owner": "comms"
+    },
+    "free_heap": {
+      "type": "int",
+      "unit": "bytes",
+      "min": 0,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "min_heap": {
+      "type": "int",
+      "unit": "bytes",
+      "min": 0,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "flash_free_kb": {
+      "type": "int",
+      "unit": "kB",
+      "min": 0,
+      "max": null,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "interval_s": {
+      "type": "int",
+      "unit": "s",
+      "min": 60,
+      "max": 1800,
+      "nullable": false,
+      "owner": "supervisor"
+    },
+    "ota_state": {
+      "type": "str",
+      "unit": "",
+      "min": null,
+      "max": null,
+      "nullable": true,
+      "owner": "comms"
+    }
+  }
+}

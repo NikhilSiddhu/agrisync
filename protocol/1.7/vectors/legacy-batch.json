@@ -1,0 +1,73 @@
+{
+  "id": "legacy-batch",
+  "kind": "http",
+  "description": "A 1.x box, shared secret, a batch of one: 200 ok",
+  "task": null,
+  "spec": "design 7.10",
+  "now": 1795586400,
+  "device": "esp32-legacy-01",
+  "signed_with": "legacy",
+  "sig_check": "valid",
+  "state": {
+    "env": {},
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ]
+    }
+  },
+  "setup": [],
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/sensors/readings/batch",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sig": "1795586400.31b11f2fc49c0d061c48ab0fc7c726fa3816974c9a5ff460c2a70db0fd42a56b"
+    },
+    "body": "[{\"device_id\":\"esp32-legacy-01\",\"sampled_at\":1795586340,\"air_temp_c\":28.4,\"humidity_pct\":61.2,\"pressure_hpa\":1008.3,\"battery_v\":12.8,\"firmware\":\"1.5.0\",\"boot\":3,\"up_s\":900}]"
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "status": "ok",
+      "stored": 1,
+      "duplicate": 0,
+      "refused": 0
+    }
+  }
+}

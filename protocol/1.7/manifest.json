@@ -1,0 +1,46 @@
+{
+  "order": [
+    "fw",
+    "min",
+    "size",
+    "sha256",
+    "seq",
+    "exp",
+    "hw"
+  ],
+  "hw": "phytoplex-a-wroom32d",
+  "keys": {
+    "fw": {
+      "type": "str",
+      "doc": "firmware version offered"
+    },
+    "min": {
+      "type": "str",
+      "doc": "lowest version allowed to take this update"
+    },
+    "size": {
+      "type": "int",
+      "min": 1,
+      "unit": "bytes"
+    },
+    "sha256": {
+      "type": "str",
+      "doc": "64 lowercase hex of the image"
+    },
+    "seq": {
+      "type": "int",
+      "min": 1,
+      "doc": "manifest sequence; the box keeps a floor in NVS"
+    },
+    "exp": {
+      "type": "int",
+      "min": 1,
+      "unit": "unix s",
+      "doc": "manifest expiry"
+    },
+    "hw": {
+      "type": "str",
+      "doc": "must equal the board's hardware id"
+    }
+  }
+}

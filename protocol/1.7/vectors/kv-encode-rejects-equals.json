@@ -1,0 +1,28 @@
+{
+  "id": "kv-encode-rejects-equals",
+  "kind": "kv",
+  "description": "A value with = would make a second key",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "seq": 1,
+    "ct": "a=b"
+  },
+  "expect_error": true
+}

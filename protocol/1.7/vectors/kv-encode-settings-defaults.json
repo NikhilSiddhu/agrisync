@@ -1,0 +1,39 @@
+{
+  "id": "kv-encode-settings-defaults",
+  "kind": "kv",
+  "description": "The full default settings body, byte for byte",
+  "task": null,
+  "spec": "design 7.4, 7.5",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "seq": 1,
+    "i": 300,
+    "u": 900,
+    "b": 12,
+    "ct": "630,735,840",
+    "ce": 0,
+    "cg": 4,
+    "hr": 95,
+    "hm": 30,
+    "s1": 12000,
+    "s2": 11800,
+    "s3": 11500,
+    "ota": 1
+  },
+  "expect": "seq=1;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota=1"
+}

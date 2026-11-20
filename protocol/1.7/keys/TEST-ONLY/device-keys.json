@@ -1,0 +1,10 @@
+{
+  "TEST-BOX-1": {
+    "epoch": 2,
+    "key_hex": "fd78deba5d860bc1fe5cc17c6d959fa648d0c594317bda88986225260be0e031"
+  },
+  "TEST-BOX-2": {
+    "epoch": 1,
+    "key_hex": "3d42a01879ac15712d4f2a43e35ad9dc85669365d576f1b105059d0e32c2f12c"
+  }
+}

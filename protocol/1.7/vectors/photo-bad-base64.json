@@ -1,0 +1,70 @@
+{
+  "id": "photo-bad-base64",
+  "kind": "http",
+  "description": "Signed, but the body is not base64: 400",
+  "task": 9,
+  "spec": "design 7.7",
+  "now": 1795586400,
+  "device": "TEST-BOX-1",
+  "signed_with": "TEST-BOX-1@2",
+  "sig_check": "valid",
+  "state": {
+    "env": {},
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ]
+    }
+  },
+  "setup": [],
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/photos?name=img_00062_000004.jpg&enc=b64&device=TEST-BOX-1&aec=300&agc=4&mean=118&psram=1&t=1795586340&tq=synced",
+    "headers": {
+      "Content-Type": "text/plain",
+      "X-Sig": "1795586400.2385ed434f4aa7a2dd8fda92abe776c6d26f464332a12111dd880afb666c77eb"
+    },
+    "body": "not base64!!"
+  },
+  "expect": {
+    "status": 400,
+    "headers": [
+      "Date"
+    ]
+  }
+}

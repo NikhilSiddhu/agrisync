@@ -1,0 +1,28 @@
+{
+  "id": "kv-encode-skips-absent-keys",
+  "kind": "kv",
+  "description": "A key that is not given is left out, not blanked",
+  "task": null,
+  "spec": "design 7.4",
+  "op": "encode",
+  "order": [
+    "seq",
+    "i",
+    "u",
+    "b",
+    "ct",
+    "ce",
+    "cg",
+    "hr",
+    "hm",
+    "s1",
+    "s2",
+    "s3",
+    "ota"
+  ],
+  "values": {
+    "seq": 4,
+    "i": 600
+  },
+  "expect": "seq=4;i=600"
+}
