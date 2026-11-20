@@ -19,7 +19,10 @@ Code: `src/box/registry.py` loads the JSON; `src/box/kv.py` encodes, decodes, si
 
 `k=v;k=v`, keys in the fixed order of `settings.json` / `manifest.json`, no trailing `;`,
 values printable ASCII without `;` or `=`. Signature: ECDSA P-256 over SHA-256 of the UTF-8
-bytes, DER, lower-case hex. The box verifies the bytes it received and never re-serialises.
+bytes, encoded as raw `r||s`: r and s each 32 bytes big-endian, left-zero-padded, written as
+128 lower-case hex characters. DER is not accepted: a verifier returns false for anything that
+is not exactly 128 hex characters (never an exception). The box verifies the bytes it received
+and never re-serialises.
 
 Request auth: `X-Sig: <send_ts>.<hex HMAC-SHA256(device_key, "<send_ts>." + raw body)>`,
 device key = 32 bytes. The +/-900 s window applies only when the newest reading (highest
@@ -53,7 +56,7 @@ and `quality_flags`.
 
 **kv**: `{op: "encode", order, values, expect | expect_error}` or `{op: "decode", body, expect | expect_error}`.
 
-**sign**: `{pub, body, sig_der_hex, sig_rs_hex, expect}`: a verifier fed `sig_der_hex` must answer `expect`.
+**sign**: `{pub, body, sig_hex, expect}`: a verifier fed `sig_hex` must answer `expect`. `sig_hex` is 128 hex `r||s`, except in the negative vectors `sign-der-encoding-rejected` (a valid signature re-encoded as DER) and `sign-wrong-length-rejected`, which must answer `false`.
 
 ### The `task` number
 
@@ -95,9 +98,8 @@ which the server must not know. `legacy-secret.txt` is the 1.x shared secret.
 Each of these is a choice the design leaves open. The task that implements it may disagree:
 change the vector, regenerate, and tell 01.
 
-1. **Signature encoding.** Rootstock fixes DER; the firmware plan says 128 hex `r||s`. Both forms are
-   in every valid `sign` vector, and `sign-rs-not-accepted-by-der-verifier` shows a DER verifier
-   rejecting `r||s`. Needs one answer before the firmware's verifier is written.
+1. **Signature encoding** is settled: raw `r||s`, 128 hex (coordinator ruling, matches the firmware 1.7 plan).
+   DER is a negative vector.
 2. **`missing`**: the 8 lowest gaps are listed (design: "up to 8 gap ranges").
 3. **Settings `seq`**: starts at 1; the daily refresh re-signs with the next `seq`.
 4. **`resend_from`** lives in `devices.resend_from` and is cleared when the gap closes.

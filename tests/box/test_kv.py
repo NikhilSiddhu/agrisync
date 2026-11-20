@@ -1,7 +1,10 @@
 """The k=v; body format and its ECDSA signature (design 7.4, 8.2)."""
+import re
+
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from src.box import kv
 
@@ -75,10 +78,39 @@ def test_sign_then_verify_roundtrip_and_tamper():
     assert not kv.verify_body(TEST_PUB, "v=1;i=301", sig)
 
 
-def test_signature_is_der_hex():
+def test_signature_is_128_lowercase_hex_r_s():
     sig = kv.sign_body(TEST_PRIV, "v=1")
-    raw = bytes.fromhex(sig)
-    assert raw[0] == 0x30 and raw[1] == len(raw) - 2      # DER SEQUENCE, not r||s
+    assert re.fullmatch(r"[0-9a-f]{128}", sig)
+
+
+def test_valid_signature_reencoded_as_der_is_rejected():
+    sig = kv.sign_body(TEST_PRIV, "v=1")
+    der = encode_dss_signature(int(sig[:64], 16), int(sig[64:], 16)).hex()
+    assert der != sig and len(der) != 128
+    assert kv.verify_body(TEST_PUB, "v=1", sig)
+    assert kv.verify_body(TEST_PUB, "v=1", der) is False
+
+
+@pytest.mark.parametrize("half", ["r", "s"])
+def test_r_or_s_with_leading_zero_byte_roundtrips_at_128_chars(half):
+    # About 1 signature in 256 has a zero leading byte in r (likewise s). A
+    # formatter that drops leading zeros would give 126 chars for it, so keep
+    # signing until one turns up (the chance of 20000 misses is nil).
+    lo, hi = (0, 2) if half == "r" else (64, 66)
+    for n in range(20000):
+        body = f"v=1;n={n}"
+        sig = kv.sign_body(TEST_PRIV, body)
+        assert len(sig) == 128
+        if sig[lo:hi] == "00":
+            assert kv.verify_body(TEST_PUB, body, sig)
+            return
+    pytest.fail(f"no signature with a zero leading byte in {half}")
+
+
+def test_verify_never_raises_on_bad_signature_input():
+    sig = kv.sign_body(TEST_PRIV, "v=1")
+    for junk in [None, 5, b"00" * 64, "", "0" * 128, "f" * 128, sig[:-1], sig + "0", " " + sig[1:], "g" * 128]:
+        assert kv.verify_body(TEST_PUB, "v=1", junk) is False
 
 
 def test_verify_rejects_wrong_key_and_garbage_signature():

@@ -42,7 +42,7 @@ def pending_mark(vec):
 
 def _verifies(actual_dict, key, matcher):
     """{"$verifies_body_with": "<pub>.pem"}: this value is an ECDSA signature
-    (hex DER) over the sibling "body" string. Server signatures are random, so
+    (128 hex r||s) over the sibling "body" string. Server signatures are random, so
     they are checked, not compared."""
     pub = (KEY_DIR / matcher["$verifies_body_with"]).read_bytes()
     body = actual_dict.get("body")

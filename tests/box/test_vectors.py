@@ -66,7 +66,7 @@ def test_kv_vector(vec):
 @pytest.mark.parametrize("vec", SIGN)
 def test_sign_vector(vec):
     pub = (KEY_DIR / vec["pub"]).read_bytes()
-    assert kv.verify_body(pub, vec["body"], vec["sig_der_hex"]) is vec["expect"]
+    assert kv.verify_body(pub, vec["body"], vec["sig_hex"]) is vec["expect"]
 
 
 # ---------------------------------------------------------------- the vector set itself
@@ -109,7 +109,7 @@ def test_every_vector_has_the_required_shape():
         elif v["kind"] == "kv":
             assert v["op"] in {"encode", "decode"}, v["id"]
         elif v["kind"] == "sign":
-            assert {"pub", "body", "sig_der_hex", "expect"} <= set(v), v["id"]
+            assert {"pub", "body", "sig_hex", "expect"} <= set(v), v["id"]
         else:
             pytest.fail(f"unknown kind in {v['id']}")
 
@@ -151,8 +151,8 @@ def test_signed_bodies_in_vectors_verify_and_keep_registry_order():
     seen = 0
     for v in ALL:
         if v["kind"] == "sign" and v["expect"] is True:
-            assert kv.verify_body((KEY_DIR / v["pub"]).read_bytes(), v["body"], v["sig_der_hex"])
-            assert bytes.fromhex(v["sig_rs_hex"]) and len(v["sig_rs_hex"]) == 128
+            assert kv.verify_body((KEY_DIR / v["pub"]).read_bytes(), v["body"], v["sig_hex"])
+            assert re.fullmatch(r"[0-9a-f]{128}", v["sig_hex"]), v["id"]
             seen += 1
         bodies = []
         if v["kind"] == "http":

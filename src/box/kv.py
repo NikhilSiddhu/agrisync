@@ -5,16 +5,21 @@ bytes it received and never re-serialises them, so the server must emit the
 same bytes every time: keys come out in a fixed order (protocol/1.7/*.json),
 values carry no ``;`` or ``=``, and there is no trailing ``;``.
 
-Signature: ECDSA P-256 over SHA-256 of the UTF-8 body, DER encoded, as hex.
-(The firmware plan writes "128 hex chars (r||s)". The Rootstock design fixes
-DER; the vectors carry both encodings so the two can be reconciled. See
-protocol/1.7/PROTOCOL.md.)
+Signature: ECDSA P-256 over SHA-256 of the UTF-8 body, encoded as raw r||s:
+r and s are each 32 bytes big-endian, left-zero-padded, written as 128
+lower-case hex characters (matches the firmware 1.7 plan). DER is not
+accepted. See protocol/1.7/PROTOCOL.md.
 """
 import math
+import re
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    decode_dss_signature, encode_dss_signature)
+
+_SIG_HEX = re.compile(r"[0-9a-fA-F]{128}")
 
 
 def _is_printable_ascii(text: str) -> bool:
@@ -98,21 +103,27 @@ def _load_p256_public(pem: bytes):
 
 
 def sign_body(private_key_pem: bytes, body: str) -> str:
-    """Hex DER ECDSA P-256 / SHA-256 signature of the exact UTF-8 body."""
+    """128 lower-case hex characters: ECDSA P-256 / SHA-256 over the exact
+    UTF-8 body as raw r||s (32 bytes each, big-endian, zero-padded)."""
     key = _load_p256_private(private_key_pem)
-    return key.sign(body.encode("utf-8"), ec.ECDSA(hashes.SHA256())).hex()
+    der = key.sign(body.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    return f"{r:064x}{s:064x}"
 
 
 def verify_body(public_key_pem: bytes, body: str, sig_hex: str) -> bool:
-    """True only for a valid signature. Bad hex or a bad signature is False;
-    a key of the wrong type or curve is a ValueError (a setup bug)."""
+    """True only for a valid r||s signature of exactly 128 hex characters.
+
+    Anything else (DER, wrong length, non-hex, not a string, a bad signature)
+    is False and never raises. A key of the wrong type or curve is still a
+    ValueError: that is a setup bug, not a bad signature.
+    """
     key = _load_p256_public(public_key_pem)
-    try:
-        sig = bytes.fromhex(sig_hex)
-    except ValueError:
+    if not isinstance(sig_hex, str) or not _SIG_HEX.fullmatch(sig_hex):
         return False
+    r, s = int(sig_hex[:64], 16), int(sig_hex[64:], 16)
     try:
-        key.verify(sig, body.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
-    except InvalidSignature:
+        key.verify(encode_dss_signature(r, s), body.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, ValueError):
         return False
     return True

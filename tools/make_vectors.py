@@ -24,7 +24,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -129,7 +129,7 @@ class Keys:
         return (self.dir / self.PUBLIC[label]).read_bytes()
 
     def sign(self, label: str, body: str) -> str:
-        """Hex DER signature of body: reused if one is already stored for this
+        """128-hex r||s signature of body: reused if one is already stored for this
         exact body (ECDSA is randomised), made once otherwise."""
         have = self.sigs.get(label, {}).get(body)
         if have is None or not kv.verify_body(self.pub(label), body, have):
@@ -144,9 +144,9 @@ class Keys:
         self.sigs_path.write_text(dump(pruned), encoding="utf-8")
 
 
-def rs_hex(der_hex: str) -> str:
-    r, s = decode_dss_signature(bytes.fromhex(der_hex))
-    return f"{r:064x}{s:064x}"
+def der_hex(rs: str) -> str:
+    """The same signature re-encoded as DER: the form the server must reject."""
+    return encode_dss_signature(int(rs[:64], 16), int(rs[64:], 16)).hex()
 
 
 # ---------------------------------------------------------------- builders
@@ -226,12 +226,11 @@ class Builder:
         self.vectors.append({"id": vid, "kind": "kv", "description": desc, "task": TASKS["kv"],
                              "spec": spec, **fields})
 
-    def add_sign(self, vid, desc, label, body, sig_der_hex, expect, verify_with=None):
+    def add_sign(self, vid, desc, label, body, sig_hex, expect, verify_with=None):
         self.vectors.append({
             "id": vid, "kind": "sign", "description": desc, "task": TASKS["sign"],
             "spec": "design 7.4, 8.2", "pub": Keys.PUBLIC[verify_with or label],
-            "body": body, "sig_der_hex": sig_der_hex, "sig_rs_hex": rs_hex(sig_der_hex),
-            "expect": expect})
+            "body": body, "sig_hex": sig_hex, "expect": expect})
 
 
 TQ = {"synced": ("ntp", 120, True), "holdover": ("rtc", 7200, True),
@@ -334,13 +333,11 @@ def build(b: Builder):
     good = k.sign("settings", sb)
     flipped = good[:-2] + ("00" if good[-2:] != "00" else "01")
     b.add_sign("sign-flipped-byte", "Last signature byte altered", "settings", sb, flipped, False)
-    b.vectors.append({
-        "id": "sign-rs-not-accepted-by-der-verifier", "kind": "sign", "task": None,
-        "description": "The firmware plan writes the signature as 128 hex r||s; Rootstock signs and "
-                       "verifies DER. This vector is the r||s form of a valid signature: a DER "
-                       "verifier rejects it. Open point between 01 and 03 (PROTOCOL.md).",
-        "spec": "design 7.4; firmware 1.7 plan", "pub": Keys.PUBLIC["settings"], "body": sb,
-        "sig_der_hex": rs_hex(good), "sig_rs_hex": rs_hex(good), "expect": False})
+    b.add_sign("sign-der-encoding-rejected",
+               "A valid signature re-encoded as DER (not 128 hex r||s) is rejected", "settings", sb,
+               der_hex(good), False)
+    b.add_sign("sign-wrong-length-rejected", "127 hex characters is rejected", "settings", sb,
+               good[:-1], False)
 
     # ---------------- legacy 1.x (passes now: validates the harness itself)
     legacy_reading = {"device_id": "esp32-legacy-01", "sampled_at": NOW - 60, "air_temp_c": 28.4,

@@ -63,7 +63,7 @@
         "stage": "halted",
         "key": "k1",
         "manifest_body": "fw=1.7.1;min=1.7.0;size=812345;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=7;exp=1798178400;hw=phytoplex-a-wroom32d",
-        "manifest_sig": "3044022053cf67d23fcf0149ac4ddd40ff8d7acbf3706f8ba4f0da037f71c9bf6faba4a00220482be7ae756d0655bfefbab6d09bbc4c823251dabd9396bad9fe3a133b659e30"
+        "manifest_sig": "6ed1e9494ef3500a42d855d7d9a4e26c5a741d5283581be3b2ef19c06d555c00f68be2357a9907e6989d29dfe1ac8a59cfa269796893fd7916fffaf40fa8a120"
       }
     ]
   },
