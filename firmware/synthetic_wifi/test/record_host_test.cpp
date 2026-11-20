@@ -400,14 +400,40 @@ static void seq_starts_and_counts() {
   g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
   SeqAllocator a;
   a.begin();                                              // first boot: nothing stored
-  CHECK(a.next() == 0);
-  CHECK(a.next() == 1);
+  CHECK(a.next() == 1);                                   // 0 is never issued: ack_through 0 means "nothing"
   CHECK(a.next() == 2);
-  CHECK(nvsSeqHi() == 64);
+  CHECK(a.next() == 3);
+  CHECK(nvsSeqHi() == 65);                                // 1..64 reserved
   SeqAllocator b;
   b.begin(1000);                                          // begin(persisted) needs no NVS read
   CHECK(b.next() == 1000);
   CHECK(b.next() == 1001);
+}
+
+static void seq_first_is_one() {
+  g_case = "seq_first_is_one";
+  g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
+  SeqAllocator a;
+  a.begin();                                              // fresh NVS: no ps17/seq_hi at all
+  CHECK(a.next() == 1);
+  // cut after the first reading, before any later save: the block 1..64 is already stored
+  shimReboot();
+  SeqAllocator b;
+  b.begin();
+  uint32_t v = b.next();
+  CHECK(v != 0 && v > 1);                                 // never 0, never the 1 already handed out
+  // begin(0), as a caller that read a missing key would pass it, is the same
+  SeqAllocator c;
+  c.begin(0);
+  CHECK(c.next() == 1);
+  // a failed first save still starts at 1, and keeps retrying
+  g_nvs.clear(); g_nvsFailWrites = true;
+  SeqAllocator d;
+  d.begin();
+  CHECK(d.next() == 1 && d.lastSaveFailed());
+  g_nvsFailWrites = false;
+  CHECK(d.next() == 2 && !d.lastSaveFailed());
+  CHECK(nvsSeqHi() == 66);
 }
 
 static void seq_persists_every_64() {
@@ -415,14 +441,14 @@ static void seq_persists_every_64() {
   g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
   SeqAllocator a;
   a.begin();
-  for (int i = 0; i < 64; i++) { CHECK(a.next() == (uint32_t)i); CHECK(nvsSeqHi() == 64); }
+  for (int i = 0; i < 64; i++) { CHECK(a.next() == (uint32_t)i + 1); CHECK(nvsSeqHi() == 65); }
   CHECK(g_nvsWrites == 1);                                // 64 numbers, one flash write
-  CHECK(a.next() == 64);                                  // the 65th takes the next block
-  CHECK(nvsSeqHi() == 128);
+  CHECK(a.next() == 65);                                  // the 65th takes the next block
+  CHECK(nvsSeqHi() == 129);
   CHECK(g_nvsWrites == 2);
   for (int i = 65; i < 1000; i++) a.next();
   CHECK(g_nvsWrites == 16);                               // 1000 numbers -> 16 blocks of 64
-  CHECK(nvsSeqHi() == 1024);
+  CHECK(nvsSeqHi() == 1025);
 }
 
 static void seq_never_reused_after_cut() {
@@ -432,7 +458,7 @@ static void seq_never_reused_after_cut() {
   a.begin();
   uint32_t last = 0;
   for (int i = 0; i < 100; i++) last = a.next();
-  CHECK(last == 99);
+  CHECK(last == 100);
   // power cut: nothing is written at that moment; the RAM object just vanishes
   shimReboot();
   SeqAllocator b;
@@ -440,17 +466,18 @@ static void seq_never_reused_after_cut() {
   uint32_t first = b.next();
   CHECK(first > 100);                                     // "next() > 100" from the plan
   CHECK(first > last);
-  CHECK(first == 128);                                    // the block that was already reserved
+  CHECK(first == 129);                                    // the block that was already reserved
 
   // Cut at every count from 0 to 300, many times over: the next boot always starts
   // above everything handed out so far, and a cut right after a block boundary too.
   g_nvs.clear();
-  uint32_t maxSeen = 0; bool any = false;
+  uint32_t maxSeen = 0; bool any = false;                 // seq 0 must never appear
   for (int cycle = 0; cycle < 300; cycle++) {
     SeqAllocator s;
     s.begin();
     for (int i = 0; i < cycle; i++) {
       uint32_t v = s.next();
+      CHECK(v != 0);
       if (any) CHECK(v > maxSeen);
       maxSeen = v; any = true;
     }
@@ -463,21 +490,22 @@ static void seq_write_failure_retries() {
   g_nvs.clear(); g_nvsWrites = 0; g_nvsFailWrites = false;
   SeqAllocator a;
   a.begin();
-  for (int i = 0; i < 64; i++) a.next();                  // block 0 reserved and saved
-  CHECK(nvsSeqHi() == 64);
+  for (int i = 0; i < 64; i++) a.next();                  // block 1..64 reserved and saved
+  CHECK(nvsSeqHi() == 65);
   g_nvsFailWrites = true;                                 // NVS refuses the next block
-  CHECK(a.next() == 64);                                  // still hands a number out (the box keeps sampling)
-  CHECK(nvsSeqHi() == 64);
-  CHECK(a.next() == 65);
+  CHECK(a.next() == 65);                                  // still hands a number out (the box keeps sampling)
+  CHECK(nvsSeqHi() == 65);
+  CHECK(a.lastSaveFailed());
+  CHECK(a.next() == 66);
   g_nvsFailWrites = false;
-  CHECK(a.next() == 66);                                  // retried on the next call, and it took
-  CHECK(nvsSeqHi() == 130);                               // block taken from where the counter now stands
+  CHECK(a.next() == 67);                                  // retried on the next call, and it took
+  CHECK(nvsSeqHi() == 131);                               // block taken from where the counter now stands
   CHECK(!a.lastSaveFailed());
   // a cut now still leaves nothing reused
   shimReboot();
   SeqAllocator b;
   b.begin();
-  CHECK(b.next() > 66);
+  CHECK(b.next() > 67);
 }
 
 int main() {
@@ -492,6 +520,7 @@ int main() {
   crc_detects_flip();
   torn_line_rejected();
   seq_starts_and_counts();
+  seq_first_is_one();
   seq_persists_every_64();
   seq_never_reused_after_cut();
   seq_write_failure_retries();

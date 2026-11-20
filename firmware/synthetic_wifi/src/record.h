@@ -266,11 +266,13 @@ inline bool recordParse(const char *line, size_t len, const char **json, size_t 
  * are skipped (a gap of up to 64) but never repeated.
  *
  *   SeqAllocator seq;
- *   seq.begin();          // at boot: reads ps17/seq_hi (0 on a box's first boot)
+ *   seq.begin();          // at boot: reads ps17/seq_hi (absent on a first boot; first seq is 1)
  *   uint32_t s = seq.next();
  *
  * Flash is written once per 64 numbers, not once per reading. The first seq of
- * a fresh box is 0.
+ * a fresh box is 1: seq 0 is never issued, because the server reads
+ * ack_through 0 as "nothing acked". (A fresh box saves seq_hi = 65 on its first
+ * next(), covering 1..64.)
  *
  * If NVS refuses a write, next() still returns a number (the box keeps
  * sampling), keeps the stored value as it was and tries again on the next call;
@@ -290,7 +292,9 @@ class SeqAllocator {
     begin(v);
   }
   // Start from a value the caller already read (the stored seq_hi). Does not touch NVS.
-  void begin(uint32_t persisted) { cur_ = hi_ = persisted; failed_ = false; }
+  // seq 0 is never issued (the server reads ack_through 0 as "nothing acked"), so a
+  // fresh box (persisted 0) starts at 1; hi_ stays 0 so the first next() reserves 1..64.
+  void begin(uint32_t persisted) { hi_ = persisted; cur_ = persisted ? persisted : 1; failed_ = false; }
 
   uint32_t next() {
     if (cur_ >= hi_) {                               // the reserved block is used up (or first call)
