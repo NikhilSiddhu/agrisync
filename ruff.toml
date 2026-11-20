@@ -1,0 +1,7 @@
+# Gate on real breakage only: syntax errors, undefined names, bad comparisons.
+# The wider default rule set flags ~250 style findings in code that predates CI;
+# widen `select` here as that backlog is cleared.
+target-version = "py311"
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]

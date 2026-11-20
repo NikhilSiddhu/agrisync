@@ -18,7 +18,7 @@ class Config:
     # ESP32 needs over WiFi. Once cloudflared fronts the app, change this to
     # 127.0.0.1 so the tunnel is the ONLY way in and nothing on your LAN can
     # reach the API directly.
-    BIND_HOST = os.getenv("BIND_HOST", "0.0.0.0")
+    BIND_HOST = os.getenv("BIND_HOST", "0.0.0.0")  # nosec B104  (LAN bind is the default; set BIND_HOST for the tunnel)
 
     # A reading is about 300 bytes. Anything near this is abuse or a bug.
     MAX_CONTENT_LENGTH = 2 * 1024 * 1024  # 2MB. Images are ~40KB

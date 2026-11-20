@@ -384,7 +384,7 @@ def annotation_lut(xml, row, col, vector_tag, value_tag):
     import xml.etree.ElementTree as ET
 
     import numpy as np
-    root = ET.fromstring(xml)
+    root = ET.fromstring(xml)  # nosec B314  (annotation XML from the satellite provider, not user input)
     lines, vals = [], []
     for v in root.iter(vector_tag):
         pix, val, line = v.findtext("pixel"), v.findtext(value_tag), v.findtext("line")

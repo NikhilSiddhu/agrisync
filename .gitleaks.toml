@@ -1,0 +1,27 @@
+title = "Rootstock gitleaks config"
+
+[extend]
+useDefault = true
+
+# 32- and 64-character hex strings are the shape of an HMAC device key or a
+# SHA-256 secret. Allowed only in tests/vectors, and only on a line that says
+# TEST ONLY.
+[[rules]]
+id = "rootstock-hex-key"
+description = "32- or 64-character hex string (looks like a device or HMAC key)"
+regex = '''\b(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{32})\b'''
+tags = ["key", "hex"]
+
+[rules.allowlist]
+condition = "AND"
+paths = ['''^tests/vectors/''']
+regexTarget = "line"
+regexes = ['''TEST ONLY''']
+
+[allowlist]
+description = "Lockfile hashes and public SHA-256 test digests are not secrets"
+paths = ['''^requirements(-dev)?\.lock$''']
+regexes = [
+  '''e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855''',
+  '''ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad''',
+]

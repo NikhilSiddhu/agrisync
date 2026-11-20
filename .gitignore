@@ -23,36 +23,21 @@ data/dumps/
 *.jpg
 *.jpeg
 !docs/**/*.jpg
-
-# os
-.DS_Store
-Thumbs.db
-exports/
-*.zip
-WHAT_CHANGED.txt
-*.save
-*.zip
-WHAT_CHANGED.txt
-*.save
-exports/
-.env
-.venv/
-*.zip
-*.save
-exports/
-WHAT_CHANGED.txt
-ADMIN_LOCK.md
-SETUP_OTP.md
-__pycache__/
-*.pyc
-.pytest_cache/
-
-.env
 readings-backup-*.json
 mongo-data/
 backups/
-*.bak
-*.bak[0-9]
+exports/
 
 # firmware images offered to the box (scripts/publish_firmware.py)
 data/firmware/
+
+# os / local scratch
+.DS_Store
+Thumbs.db
+*.zip
+*.save
+*.bak
+*.bak[0-9]
+WHAT_CHANGED.txt
+ADMIN_LOCK.md
+SETUP_OTP.md
