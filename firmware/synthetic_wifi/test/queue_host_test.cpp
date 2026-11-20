@@ -1,32 +1,42 @@
 /*
- * Host test for the 1.5.0 flash queue (src/queue.h), on the in-memory
- * filesystem in test/arduino_shim.h. No board, no serial port.
+ * Host test for the 1.7 flash queue (src/queue.h), on the in-memory LittleFS
+ * and NVS in test/arduino_shim.h. No board, no serial port.
  *
- *   cd firmware/synthetic_wifi
- *   g++ -std=c++17 -Wall -I src -I test test/queue_host_test.cpp -o qtest && ./qtest
+ *   firmware/synthetic_wifi/test/run_all.sh queue
  *
  * Exits 1 if any check fails. QTEST_CANARY=1 adds one check that must fail,
  * to prove a broken assertion is not swallowed.
  *
- * What it covers (MASTER_STATE.md 4.2):
- *   push/flush order, segment rollover, a fully sent segment deleted
- *   the cursor: saved every 5 lines, survives a reboot (nothing re-sent,
- *     nothing skipped), a power cut mid-drain re-sends at most 4 lines
- *   20 lines and 90 s per flush; ,"queued":1 appended
- *   HTTP 400/413/422 skipped, any other failure stops and retries next loop
- *   MIN_FREE: the oldest segment dropped, never the whole queue
- *   short writes (failWritesAfter) and torn last lines; qCount stays true
- *   /buf.jsonl -> /legacy.jsonl, never sent
- *   D: [legacy] and [payload] lines, "[dump] end, N readings", deletes nothing
+ * The brief's cases, then the 1.6 queue and batch scenarios that still mean
+ * something with an acked ring (sending, HTTP codes, the 90 s budget and the
+ * link now live in the sketch, Task 13; ,"queued":1, /legacy.jsonl and the
+ * D dump are gone with the 1.6 format):
+ *   append_then_batch_order        oldest first, 12/5/1 per batch, unanswered
+ *                                  batches repeat (link down, refused, no reply)
+ *   ack_moves_window               ack persists, clamps, writes only on change
+ *   acked_kept_until_space_needed  nothing deleted while there is room
+ *   resend_from_reopens_acked      re-open from seq; below the oldest = oldest
+ *   full_drops_acked_before_unacked  Review Focus 4: >14 days without a link
+ *   torn_tail_skipped_and_counted  torn tails, flipped bits, blank, glued lines
+ *   batch_respects_cap_3600        never over cap, exact fit, largest record
+ *   power_cut_fuzz_no_loss         400 runs of cuts anywhere, flash pressure
+ *   stale_ack_after_segment_reuse  F1: segment numbers never come back
+ *   one_bad_record_never_wedges    F2: single sends isolate it, an ack frees it
+ *   short_write_append_fails_cleanly, append_rejects_bad_input,
+ *   ack_file_tolerant, rollover_600_readings, foreign_files_ignored, format,
+ *   fs_lock_discipline (every LittleFS call made under fsLock, never nested)
  */
 #include <algorithm>
 #include <cstdio>
-#include <deque>
-#include <functional>
+#include <cstring>
+#include <map>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "arduino_shim.h"
+#include "record.h"
 #include "queue.h"
 
 // ------------------------------------------------------------ checks
@@ -51,782 +61,915 @@ static void failed(const char *file, int line, const std::string &what) {
                 _a.substr(0, 300) + "\n      want: " + _b.substr(0, 300));        \
   } while (0)
 
-static void beginCase(const char *name) {
-  g_case = name;
-  printf("== %s\n", name);
-}
-
-// ------------------------------------------------------------ the sketch's side
-struct PowerCut {};
-
-struct FakeServer {
-  bool link = true;
-  std::vector<std::string> calls;          // every body offered
-  std::vector<std::string> got;            // bodies accepted (2xx)
-  std::deque<int> script;                  // forced codes for the next calls
-  unsigned long costMs = 0;                // time each send takes
-  std::function<void(int, const std::string &)> hook;   // before each send, 1-based
-  int idle = 0;
-  bool allQuiet = true;
-};
-static FakeServer srv;
-
-/* What the real server does with a body: one flat-or-nested JSON object
-   carrying a device_id. A torn line or two lines glued together is a 400. */
-static bool wellFormed(const std::string &b) {
-  if (b.size() < 2 || b.front() != '{' || b.back() != '}') return false;
-  if (b.find("\"device_id\"") == std::string::npos) return false;
-  int depth = 0;
-  bool inStr = false;
-  for (size_t i = 0; i < b.size(); i++) {
-    char c = b[i];
-    if (inStr) { if (c == '\\') i++; else if (c == '"') inStr = false; continue; }
-    if (c == '"') inStr = true;
-    else if (c == '{') depth++;
-    else if (c == '}') { depth--; if (depth == 0 && i != b.size() - 1) return false; }
-  }
-  return depth == 0 && !inStr;
-}
-
-int sendBody(const String &body, bool quiet) {
-  if (!quiet) srv.allQuiet = false;
-  srv.calls.push_back(body.s);
-  if (srv.hook) srv.hook((int)srv.calls.size(), body.s);
-  g_millis += srv.costMs;
-  int code;
-  if (!srv.script.empty()) { code = srv.script.front(); srv.script.pop_front(); }
-  else code = wellFormed(body.s) ? 200 : 400;
-  if (code >= 200 && code < 300) srv.got.push_back(body.s);
-  return code;
-}
-bool linkUp() { return srv.link; }
-void queueIdle() { srv.idle++; }
+static void beginCase(const char *name) { g_case = name; }
 
 // ------------------------------------------------------------ helpers
-static const char *DEV = "esp32-smoke-01";
+static std::map<uint32_t, std::string> g_body;   // what each seq's record says
 
-/* A 1.5.0 reading, about 250 bytes like the real ones, with a seq to check order. */
-static std::string mk(int seq) {
-  char b[512];
-  snprintf(b, sizeof(b),
-           "{\"device_id\":\"%s\",\"firmware\":\"1.5.0\",\"boot\":7,\"up_s\":%d,\"seq\":%d,"
-           "\"sampled_at\":%ld,\"sensors\":{\"bme280\":true,\"mlx90614\":false,\"ads1115\":true},"
-           "\"air_temp_c\":24.31,\"humidity_pct\":99.9,\"pressure_hpa\":993.2,"
-           "\"rain_analog\":812,\"rain_tips\":3,\"rssi\":-79,\"buffered_count\":%d}",
-           DEV, seq * 300, seq, 1793000000L + seq * 300L, seq);
-  return b;
+static std::string body(uint32_t seq, size_t pad = 40) {
+  std::string b = "{\"seq\":" + std::to_string(seq) + ",\"t\":\"";
+  for (size_t i = 0; i < pad; i++) b += (char)('a' + (seq + i) % 26);
+  return b + "\"}";
 }
-static std::string mkLegacy(int n) {
-  char b[256];
-  snprintf(b, sizeof(b),
-           "{\"device_id\":\"%s\",\"firmware\":\"1.4.0\",\"legacy_n\":%d,\"air_temp_c\":21.0,"
-           "\"humidity_pct\":100.0,\"rain_tips\":53600000,\"buffered_count\":%d}", DEV, n, n);
-  return b;
+static bool add(uint32_t seq, size_t pad = 40) {
+  std::string b = body(seq, pad);
+  g_body[seq] = b;
+  return queueAppend(b.c_str(), seq);
 }
-static std::string queued(const std::string &line) {   // what the server should receive
-  return line.substr(0, line.size() - 1) + ",\"queued\":1}";
+static std::string line(const std::string &json) {
+  std::vector<char> b(json.size() + 16);
+  size_t n = recordLine(json.c_str(), b.data(), b.size());
+  return std::string(b.data(), n);
 }
-static long seqOf(const std::string &body) {
-  size_t p = body.find("\"seq\":");
-  return p == std::string::npos ? -1 : atol(body.c_str() + p + 6);
-}
-static std::string seg(uint32_t n) { return segPath(n).s; }
-static bool has(const std::string &p) { return g_fs.files.count(p) > 0; }
-static std::string &fdata(const std::string &p) { return g_fs.files[p]; }
-static int nl(const std::string &s) { return (int)std::count(s.begin(), s.end(), '\n'); }
-static int segFiles() {
-  int n = 0;
-  for (auto &kv : g_fs.files) if (kv.first.rfind("/q/", 0) == 0 && kv.first.size() > 3 && kv.first.find(".jl") != std::string::npos) n++;
-  return n;
-}
-static std::string cursorFile() { return has(Q_CURSOR) ? fdata(Q_CURSOR) : std::string("<none>"); }
-static std::string said(size_t from) { return Serial.out.substr(std::min(from, Serial.out.size())); }
-static bool saidHas(size_t from, const std::string &x) { return said(from).find(x) != std::string::npos; }
+static std::string lineOf(uint32_t seq, size_t pad = 40) { g_body[seq] = body(seq, pad); return line(g_body[seq]); }
 
-/* What a reboot would count: newlines from the cursor to the end of the queue,
-   worked out from the files without touching the queue's RAM state. */
-static int32_t diskCount() {
-  int32_t n = 0;
-  for (uint32_t s = qHead; s <= qTail; s++) {
-    if (!has(seg(s))) continue;
-    const std::string &d = fdata(seg(s));
-    size_t from = s == qHead ? std::min<size_t>(qPos, d.size()) : 0;
-    n += (int32_t)std::count(d.begin() + from, d.end(), '\n');
-  }
-  return n;
-}
-
-/* A power cycle: RAM is garbage, only flash survives. */
-static void reboot() {
-  qHead = 777; qTail = 3; qPos = 123456; qCount = -5; legacyCount = 99;
-  srv.hook = nullptr;
-  srv.script.clear();
-  queueBegin();
-}
-/* A board straight out of the box (or with whatever files the case puts in first). */
-static void wipe() {
+static void wipe(size_t total = 0x160000) {
   g_fs = FsState();
-  Serial.out.clear();
-  srv = FakeServer();
-  g_millis = 0;
+  g_fs.total = total;
+  g_nvs.clear();
+  g_nvsFailWrites = false;
+  g_nvsWrites = 0;
+  g_fsCheckLock = true;
+  g_fsLockDepth = 0;
+  g_body.clear();
 }
-static void fresh() { wipe(); reboot(); }
+static void fresh(size_t total = 0x160000) { wipe(total); queueBegin(); }
+static void reboot() { shimReboot(); queueBegin(); }
 
-static std::vector<std::string> pushN(int from, int n) {
-  std::vector<std::string> v;
-  for (int i = from; i < from + n; i++) { v.push_back(mk(i)); queuePush(String(v.back())); }
+static std::vector<uint32_t> range(uint32_t a, uint32_t b) {
+  std::vector<uint32_t> v;
+  for (uint32_t s = a; s <= b; s++) v.push_back(s);
   return v;
 }
-static std::vector<size_t> offsets(const std::vector<std::string> &lines) {
-  std::vector<size_t> off(1, 0);
-  for (auto &l : lines) off.push_back(off.back() + l.size() + 1);
-  return off;
+static std::vector<std::string> segNames() {
+  std::vector<std::string> v;
+  for (auto &kv : g_fs.files)
+    if (kv.first.compare(0, 3, "/q/") == 0 && kv.first.size() == 14 && kv.first.compare(11, 3, ".jl") == 0 &&
+        kv.first.find_first_not_of("0123456789", 3) == 11)
+      v.push_back(kv.first);
+  return v;
 }
-static std::string cur(uint32_t head, size_t pos) {
-  return std::to_string(head) + " " + std::to_string(pos) + "\n";
-}
-
-// ============================================================ cases
-
-static void t_order() {
-  beginCase("push/flush order, rollover at 64 KB, sent segment deleted");
-  fresh();
-  const int N = 600;
-  std::vector<std::string> lines = pushN(0, N);
-  CHECK_EQ(qCount, N);
-  CHECK(qTail >= 3);
-  CHECK_EQ(qHead, 1);
-  bool sizesOk = true;
-  for (uint32_t s = 1; s < qTail; s++) {
-    size_t sz = fdata(seg(s)).size();
-    if (sz < SEG_BYTES || sz >= SEG_BYTES + 400) sizesOk = false;
+static std::string fileOr(const char *p) { return g_fs.files.count(p) ? g_fs.files[p] : "<none>"; }
+static std::vector<std::string> fileLines(const std::string &p) {
+  std::vector<std::string> v;
+  const std::string &d = g_fs.files[p];
+  size_t i = 0;
+  while (i < d.size()) {
+    size_t e = d.find('\n', i);
+    if (e == std::string::npos) { v.push_back(d.substr(i)); break; }
+    v.push_back(d.substr(i, e - i + 1));
+    i = e + 1;
   }
-  CHECK(sizesOk);                                   // each full segment just past 64 KB, then the next
-  std::string all, want;
-  for (uint32_t s = 1; s <= qTail; s++) all += fdata(seg(s));
-  for (auto &l : lines) want += l + "\n";
-  CHECK(all == want);                               // stored oldest first, byte for byte
+  return v;
+}
+static size_t freeBytes() {
+  fsLock();
+  size_t t = LittleFS.totalBytes(), u = LittleFS.usedBytes();
+  fsUnlock();
+  return t > u ? t - u : 0;
+}
+
+struct Batch {
+  int n = 0;
+  uint32_t first = 0, last = 0;
+  std::string raw;
+  std::vector<uint32_t> seqs;
+  bool ok = true;              // a well-formed array of exactly the records stored
+};
+// The buffer is an exact-size heap block, so AddressSanitizer catches any overrun.
+static Batch batch(uint8_t maxRec = 12, size_t cap = Q_BATCH_MAX_BYTES) {
+  Batch b;
+  std::vector<char> out(cap ? cap : 1, 'Z');
+  b.first = b.last = 0xDEAD;
+  b.n = queueBuildBatch(out.data(), cap, maxRec, &b.first, &b.last);
+  if (!cap) { b.ok = b.n == 0 && out[0] == 'Z'; return b; }
+  b.raw = std::string(out.data(), strnlen(out.data(), cap));
+  if (b.raw.size() >= cap || b.raw.size() < 2 || b.raw.front() != '[' || b.raw.back() != ']') { b.ok = false; return b; }
+  size_t i = 1;
+  while (i + 1 < b.raw.size()) {
+    if (!b.seqs.empty()) {
+      if (b.raw[i] != ',') { b.ok = false; break; }
+      i++;
+    }
+    size_t e = b.raw.find('}', i);
+    if (e == std::string::npos) { b.ok = false; break; }
+    std::string obj = b.raw.substr(i, e - i + 1);
+    uint32_t s = (uint32_t)strtoul(obj.c_str() + (obj.size() > 7 ? 7 : 0), nullptr, 10);
+    if (obj.compare(0, 7, "{\"seq\":") != 0 || !g_body.count(s) || g_body[s] != obj) { b.ok = false; break; }
+    b.seqs.push_back(s);
+    i = e + 1;
+  }
+  if (b.ok && (int)b.seqs.size() != b.n) b.ok = false;
+  if (b.ok && b.n && (b.first != b.seqs.front() || b.last != b.seqs.back())) b.ok = false;
+  if (b.ok && !b.n && (b.first || b.last || b.raw != "[]")) b.ok = false;
+  return b;
+}
+// Send everything, acking each batch as the server would; returns what arrived.
+static std::vector<uint32_t> drainAll(uint8_t maxRec = 12) {
+  std::vector<uint32_t> got;
+  bool ok = true;
+  for (int guard = 0; guard < 100000; guard++) {
+    Batch b = batch(maxRec);
+    if (!b.ok) { ok = false; break; }
+    if (!b.n) break;
+    got.insert(got.end(), b.seqs.begin(), b.seqs.end());
+    queueOnAck(b.last);
+  }
+  CHECK(ok);
+  return got;
+}
+
+// ------------------------------------------------------------ the brief's cases
+static void t_append_then_batch_order() {
+  beginCase("append_then_batch_order");
+  fresh();
+  bool all = true;
+  for (uint32_t s = 1; s <= 30; s++) all &= add(s);
+  CHECK(all);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.unacked, 30);
+  CHECK_EQ(st.held, 30);
+  CHECK_EQ(st.oldestSeq, 1);
+  CHECK_EQ(st.newestSeq, 30);
+  CHECK_EQ(st.skipped, 0);
+  CHECK_EQ(st.dropped_acked, 0);
+  CHECK_EQ(st.dropped_unacked, 0);
+
+  // on flash: one record line each, oldest first, in one segment
+  std::vector<std::string> segs = segNames();
+  CHECK_EQ(segs.size(), 1);
+  CHECK_STR(segs.empty() ? "" : segs[0], "/q/00000001.jl");
+  std::vector<std::string> lines = segs.empty() ? std::vector<std::string>() : fileLines(segs[0]);
+  CHECK_EQ(lines.size(), 30);
+  bool same = lines.size() == 30;
+  for (uint32_t s = 1; same && s <= 30; s++) same = lines[s - 1] == line(g_body[s]);
+  CHECK(same);
+
+  Batch b = batch(12);
+  CHECK(b.ok);
+  CHECK_EQ(b.n, 12);
+  CHECK(b.seqs == range(1, 12));
+  CHECK_EQ(b.first, 1);
+  CHECK_EQ(b.last, 12);
+  // no ack (link down, a refused batch, a lost reply): the same records again
+  for (int i = 0; i < 3; i++) CHECK_STR(batch(12).raw, b.raw);
+  CHECK(batch(5).seqs == range(1, 5));
+  CHECK(batch(1).seqs == range(1, 1));
+  Batch z = batch(0);
+  CHECK(z.ok);
+  CHECK_EQ(z.n, 0);
+  CHECK_STR(z.raw, "[]");
+
+  queueOnAck(12);
+  CHECK(batch(12).seqs == range(13, 24));
+  queueOnAck(24);
+  Batch c = batch(12);
+  CHECK(c.seqs == range(25, 30));
+  CHECK_EQ(c.n, 6);
+  queueOnAck(30);
+  Batch e = batch(12);
+  CHECK(e.ok);
+  CHECK_EQ(e.n, 0);
+  CHECK_STR(e.raw, "[]");
+  CHECK_EQ(e.first, 0);
+  CHECK_EQ(e.last, 0);
+  CHECK(add(31));
+  CHECK(batch(12).seqs == range(31, 31));
+
+  // a buffer too small for even "[]", or none at all: nothing, no overrun
+  CHECK(batch(12, 2).n == 0);
+  CHECK(batch(12, 0).ok);
+  CHECK_EQ(queueBuildBatch(nullptr, 0, 12, nullptr, nullptr), 0);
+}
+
+static void t_ack_moves_window() {
+  beginCase("ack_moves_window");
+  fresh();
+  for (uint32_t s = 1; s <= 20; s++) add(s);
+  CHECK_STR(fileOr("/q/ack"), "<none>");              // only an ack writes it
+  queueOnAck(7);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.unacked, 13);
+  CHECK_EQ(st.held, 20);                              // acked records stay
+  CHECK_EQ(st.oldestSeq, 1);
+  CHECK_STR(fileOr("/q/ack"), "7\n");
+  CHECK_STR(fileOr("/q/ack.tmp"), "<none>");
+  CHECK(batch(12).seqs == range(8, 19));
 
   reboot();
-  CHECK_EQ(qCount, N);
-  CHECK_EQ(qHead, 1);
+  st = queueStats();
+  CHECK_EQ(st.unacked, 13);
+  CHECK_EQ(st.held, 20);
+  CHECK(batch(12).seqs == range(8, 19));
 
-  int loops = 0;
-  bool capOk = true, deletedOk = true;
-  while (qCount > 0 && loops < 100) {
-    size_t before = srv.got.size();
-    queueFlush();
-    loops++;
-    if (srv.got.size() - before > (size_t)MAX_FLUSH_PER_LOOP) capOk = false;
-    for (uint32_t s = 1; s < qHead; s++) if (has(seg(s))) deletedOk = false;
+  // the same ack again changes nothing on flash: a power cut armed on the next change never fires
+  g_fs.cutAfterOps = 0;
+  queueOnAck(7);
+  CHECK_EQ(g_fs.cutAfterOps, 0);
+  // and neither do appends or batches touch the ack
+  g_fs.cutAfterOps = -1;
+  add(21);
+  batch(12);
+  CHECK_STR(fileOr("/q/ack"), "7\n");
+
+  // beyond what the box holds: clamped to the newest record
+  queueOnAck(1000);
+  CHECK_EQ(queueStats().unacked, 0);
+  CHECK_STR(fileOr("/q/ack"), "21\n");
+  CHECK(add(22));
+  CHECK_EQ(queueStats().unacked, 1);
+  CHECK(batch(12).seqs == range(22, 22));
+
+  // a lower ack_through re-opens, the safe direction
+  queueOnAck(10);
+  CHECK_EQ(queueStats().unacked, 12);
+  CHECK(batch(12).seqs == range(11, 22));
+  queueOnAck(0);
+  CHECK_EQ(queueStats().unacked, 22);
+  CHECK_STR(fileOr("/q/ack"), "0\n");
+  CHECK_EQ(batch(12).first, 1);
+}
+
+static void t_acked_kept_until_space_needed() {
+  beginCase("acked_kept_until_space_needed");
+  fresh();
+  bool all = true;
+  for (uint32_t s = 1; s <= 300; s++) all &= add(s, 1000);
+  CHECK(all);
+  queueOnAck(300);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 300);
+  CHECK_EQ(st.unacked, 0);
+  CHECK_EQ(st.dropped_acked, 0);
+  CHECK(segNames().size() >= 4);
+  reboot();
+  CHECK_EQ(queueStats().held, 300);
+
+  // a small partition: every record stays until the space is needed
+  fresh(512 * 1024);
+  uint32_t s = 0;
+  bool heldAll = true;
+  while (s < 5000) {
+    add(++s, 1000);
+    queueOnAck(s);
+    if (queueStats().dropped_acked) break;
+    heldAll &= queueStats().held == s;
   }
+  CHECK(heldAll);
+  CHECK(s < 5000);
+  st = queueStats();
+  CHECK(st.dropped_acked > 0);
+  CHECK_EQ(st.dropped_unacked, 0);
+  CHECK_EQ(st.oldestSeq, st.dropped_acked + 1);      // the oldest whole segment went
+  CHECK_EQ(st.held + st.dropped_acked, s);
+  CHECK(freeBytes() >= Q_MIN_FREE);
+  CHECK(segNames().size() >= 2);
+}
+
+static void t_resend_from_reopens_acked() {
+  beginCase("resend_from_reopens_acked");
+  fresh();
+  for (uint32_t s = 1; s <= 50; s++) add(s);
+  queueOnAck(50);
+  CHECK_EQ(queueStats().unacked, 0);
+  queueResendFrom(20);
+  CHECK_EQ(queueStats().unacked, 31);
+  CHECK_STR(fileOr("/q/ack"), "19\n");
+  CHECK(batch(12).seqs == range(20, 31));
+  reboot();
+  CHECK_EQ(queueStats().unacked, 31);
+  CHECK_EQ(batch(12).first, 20);
+
+  // from above the ack: nothing to re-open, nothing written
+  g_fs.cutAfterOps = 0;
+  queueResendFrom(30);
+  CHECK_EQ(g_fs.cutAfterOps, 0);
+  g_fs.cutAfterOps = -1;
+  CHECK_EQ(queueStats().unacked, 31);
+  queueResendFrom(0);                                 // 0 means everything
+  CHECK_EQ(queueStats().unacked, 50);
+  CHECK_EQ(batch(12).first, 1);
+  CHECK(drainAll() == range(1, 50));
+
+  // records no longer held: the resend starts at the oldest, and stats say where that is
+  fresh(512 * 1024);
+  uint32_t s = 0;
+  while (s < 5000 && !queueStats().dropped_acked) { add(++s, 1000); queueOnAck(s); }
+  QueueStats st = queueStats();
+  CHECK(st.oldestSeq > 1);
+  queueResendFrom(1);
+  st = queueStats();
+  CHECK_EQ(st.unacked, st.held);
+  Batch b = batch(12);
+  CHECK_EQ(b.first, st.oldestSeq);
+  queueResendFrom(s + 5);
+  CHECK_EQ(queueStats().unacked, st.held);
+  std::vector<uint32_t> got = drainAll();
+  CHECK(got == range(st.oldestSeq, s));
+}
+
+/* Review Focus 4: a week acked, then the link down for over 14 days at one
+   reading every 5 minutes on a 1 MB partition. Acked segments go first, oldest
+   first; then the oldest unacked, each counted; the newest is always kept. */
+static void t_full_drops_acked_before_unacked() {
+  beginCase("full_drops_acked_before_unacked");
+  fresh(0x100000);
+  uint32_t s = 0;
+  while (s < 1000) { add(++s, 250); if (s % 12 == 0) queueOnAck(s); }
+  queueOnAck(s);
+  const uint32_t acked = s;
+  CHECK_EQ(queueStats().dropped_acked, 0);
+
+  bool allOk = true, newestOk = true, orderOk = true, accountOk = true, roomOk = true;
+  uint32_t firstUnackedDrop = 0;
+  for (int i = 0; i < 5000; i++) {                    // 17 days
+    allOk &= add(++s, 250);
+    QueueStats st = queueStats();
+    newestOk &= st.newestSeq == s;
+    accountOk &= st.held + st.dropped_acked + st.dropped_unacked == s;
+    if (st.dropped_unacked && !firstUnackedDrop) {
+      firstUnackedDrop = s;
+      orderOk &= st.dropped_acked == acked && st.oldestSeq > acked;
+    }
+    if (!st.dropped_unacked) orderOk &= st.unacked == s - acked;
+    roomOk &= freeBytes() >= Q_MIN_FREE;
+  }
+  CHECK(allOk);
+  CHECK(newestOk);
+  CHECK(orderOk);
+  CHECK(accountOk);
+  CHECK(roomOk);
+  CHECK(firstUnackedDrop > 0);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.dropped_acked, acked);
+  CHECK(st.dropped_unacked > 0);
+  CHECK_EQ(st.oldestSeq, acked + st.dropped_unacked + 1);
+  CHECK_EQ(st.unacked, st.held);
+
+  reboot();                                           // the counts survive a power cycle
+  QueueStats st2 = queueStats();
+  CHECK_EQ(st2.dropped_acked, st.dropped_acked);
+  CHECK_EQ(st2.dropped_unacked, st.dropped_unacked);
+  CHECK_EQ(st2.held, st.held);
+
+  // the link is back: everything still held arrives, oldest first
+  CHECK(drainAll() == range(st.oldestSeq, s));
+  CHECK_EQ(queueStats().unacked, 0);
+}
+
+static void t_torn_tail_skipped_and_counted() {
+  beginCase("torn_tail_skipped_and_counted");
+  // a power cut mid-append left half a line at the end of the tail
+  fresh();
+  for (uint32_t s = 1; s <= 10; s++) add(s);
+  std::string tail = segNames().back();
+  std::string half = lineOf(11);
+  half.resize(half.size() / 2);
+  g_fs.files[tail] += half;
+  std::string before = g_fs.files[tail];
+  reboot();
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 10);
+  CHECK_EQ(st.skipped, 1);
+  CHECK_EQ(st.unacked, 10);
+  CHECK_EQ(st.newestSeq, 10);
+  CHECK(add(12));
+  CHECK_EQ(segNames().size(), 2);                     // never glued onto the torn bytes
+  CHECK(g_fs.files[tail] == before);
+  CHECK(batch(12).seqs == std::vector<uint32_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12}));
+
+  // damage inside a segment
+  wipe();
+  g_fs.dirs.insert("/q");
+  std::string seg = lineOf(1);
+  seg += "\n";                                        // blank line
+  std::string flipped = lineOf(2);
+  flipped[14] ^= 0x04;                                // one bit
+  seg += flipped;
+  seg += lineOf(3);
+  std::string four = lineOf(4);
+  four.pop_back();
+  seg += four + lineOf(5);                            // two records glued together
+  seg += line("{\"x\":1}");                           // a good CRC, but no seq
+  seg += std::string(5000, 'q') + "\n";               // longer than any record
+  seg += lineOf(6);
+  seg += "0badc0de\t{\"seq\":7";                      // torn tail
+  g_fs.files["/q/00000001.jl"] = seg;
+  queueBegin();
+  st = queueStats();
+  CHECK_EQ(st.held, 3);
+  CHECK_EQ(st.skipped, 6);
+  CHECK_EQ(st.oldestSeq, 1);
+  CHECK_EQ(st.newestSeq, 6);
+  Batch b = batch(12);
+  CHECK(b.ok);
+  CHECK(b.seqs == std::vector<uint32_t>({1, 3, 6}));
+  queueOnAck(6);
+  CHECK(add(8));
+  CHECK(batch(12).seqs == range(8, 8));
+
+  // a record cut just before its newline is whole (its CRC says so); the next one starts a new segment
+  fresh();
+  add(1);
+  add(2);
+  g_fs.files["/q/00000001.jl"].pop_back();
+  reboot();
+  st = queueStats();
+  CHECK_EQ(st.held, 2);
+  CHECK_EQ(st.skipped, 0);
+  CHECK(add(3));
+  CHECK_EQ(segNames().size(), 2);
+  CHECK(drainAll() == range(1, 3));
+}
+
+static void t_batch_respects_cap_3600() {
+  beginCase("batch_respects_cap_3600");
+  CHECK(Q_BATCH_MAX_BYTES == 3600);
+  CHECK(Q_MAX_JSON + 3 <= Q_BATCH_MAX_BYTES);         // the largest record fits on its own
+  fresh();
+  for (uint32_t s = 1; s <= 40; s++) add(s, 300 + (s * 37) % 900);
+  std::vector<uint32_t> got;
+  bool capOk = true, fullOk = true, okAll = true;
+  for (int guard = 0; guard < 100; guard++) {
+    Batch b = batch(12, 3600);
+    okAll &= b.ok;
+    if (!b.n) break;
+    capOk &= b.raw.size() + 1 <= 3600;
+    if (b.n < 12 && b.last < 40) fullOk &= b.raw.size() + 1 + 1 + g_body[b.last + 1].size() > 3600;
+    got.insert(got.end(), b.seqs.begin(), b.seqs.end());
+    queueOnAck(b.last);
+  }
+  CHECK(okAll);
   CHECK(capOk);
-  CHECK(deletedOk);                                 // every segment behind the head is gone
-  CHECK_EQ(loops, N / 20);
-  CHECK_EQ(srv.got.size(), N);
-  CHECK_EQ(srv.calls.size(), N);
-  bool exact = srv.got.size() == (size_t)N;
-  for (int i = 0; exact && i < N; i++) exact = srv.got[i] == queued(lines[i]);
-  CHECK(exact);                                     // same order, ,"queued":1 appended, nothing else changed
-  if (!srv.got.empty()) CHECK_STR(srv.got[0].substr(srv.got[0].size() - 12), ",\"queued\":1}");
-  CHECK_EQ(segFiles(), 0);
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(srv.idle, N);                            // camera serviced after every send
-  CHECK(srv.allQuiet);                              // queued sends are quiet
+  CHECK(fullOk);
+  CHECK(got == range(1, 40));
 
-  queueFlush();                                     // empty: nothing happens
-  CHECK_EQ(srv.calls.size(), N);
-  reboot();
-  CHECK_EQ(qCount, 0);
-  std::vector<std::string> more = pushN(N, 3);      // a drained queue fills again
-  queueFlush();
-  CHECK_EQ(srv.got.size(), N + 3);
-  CHECK(srv.got.back() == queued(more.back()));
+  // exact fit, and one byte short
+  queueOnAck(0);
+  Batch b = batch(12, 3600);
+  CHECK(b.n >= 2);
+  Batch exact = batch(12, b.raw.size() + 1);
+  CHECK_EQ(exact.n, b.n);
+  CHECK_STR(exact.raw, b.raw);
+  Batch shorter = batch(12, b.raw.size());
+  CHECK(shorter.ok);
+  CHECK_EQ(shorter.n, b.n - 1);
+
+  // the largest record the queue takes goes out alone
+  fresh();
+  std::string big = body(1, 0);
+  big = body(1, Q_MAX_JSON - big.size());
+  CHECK_EQ(big.size(), Q_MAX_JSON);
+  g_body[1] = big;
+  CHECK(queueAppend(big.c_str(), 1));
+  add(2);
+  Batch one = batch(12, 3600);
+  CHECK(one.ok);
+  CHECK_EQ(one.n, 1);
+  CHECK_EQ(one.raw.size(), Q_MAX_JSON + 2);
+  queueOnAck(1);
+  CHECK(batch(12, 3600).seqs == range(2, 2));
 }
 
-static void t_link_down() {
-  beginCase("no link: nothing sent, nothing moved");
-  fresh();
-  pushN(0, 10);
-  srv.link = false;
-  std::map<std::string, std::string> snap = g_fs.files;
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 0);
-  CHECK_EQ(qCount, 10);
-  CHECK(g_fs.files == snap);
-}
+/*
+ * The 1.6 proof (research/f-proofs/q_fuzz_test.cpp) on the 1.7 queue: 400
+ * runs, a power cut every 0..N flash or NVS changes (N per run) landing in
+ * appends, segment rollover, drops, ack writes and queueBegin itself, with
+ * torn writes; a third of the runs on a partition small enough to fill. The
+ * sketch's side is modelled: batches of 1..12, refused or lost replies, the
+ * link coming and going, clean reboots with SeqAllocator gaps, and Pi
+ * restores answered by resend_from (repeated by the server until the box has
+ * gone back far enough, or reports its oldest record is past it). After a
+ * final drain every reading queueAppend accepted must be on the server, bit
+ * for bit; the only allowed shortfall is what dropped_unacked counted.
+ */
+static void t_power_cut_fuzz_no_loss() {
+  beginCase("power_cut_fuzz_no_loss");
+  std::mt19937 rng(12345);
+  const int RUNS = 400, STEPS = 300;
+  long cuts = 0;
+  int pressured = 0;
+  uint32_t worst = 0, countedTotal = 0, restoreLost = 0;
+  bool contentOk = true, accountOk = true, roomyOk = true, drainOk = true, lockOk = true;
 
-static void t_caps() {
-  beginCase("at most 20 lines and 90 s per flush");
-  fresh();
-  pushN(0, 30);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 20);
-  CHECK_EQ(qCount, 10);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 30);
-  CHECK_EQ(qCount, 0);
+  for (int run = 0; run < RUNS; run++) {
+    bool tight = rng() % 3 == 0;
+    size_t total = tight ? (size_t)(256 + rng() % 160) * 1024 : 0x160000;
+    wipe(total);
+    unsigned gapMax = 2 + rng() % 400;
+    unsigned pFail = rng() % 50, pFlip = rng() % 30;
+    auto arm = [&] { g_fs.cutAfterOps = (long)(rng() % gapMax); };
+    std::map<uint32_t, std::string> stored, server;
+    std::set<uint32_t> everSent;
+    uint32_t seq = 0, pending = 0;
+    bool link = true;
 
-  // refusals count against the 20 too: a run of bad lines cannot stall the cycle
-  fresh();
-  pushN(0, 30);
-  for (int i = 0; i < 30; i++) srv.script.push_back(400);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 20);
-  CHECK_EQ(qCount, 10);
+    auto boot = [&] {
+      for (;;) {
+        shimReboot();
+        try { queueBegin(); return; } catch (const PowerCut &) { cuts++; arm(); }
+      }
+    };
+    // One request and its reply; false if there was nothing to say. While a
+    // resend is pending the server repeats resend_from in every reply (a power
+    // cut may have lost the box's copy) until a batch starts far enough back:
+    // at the first accepted reading at or above max(pending, oldestSeq).
+    auto exchange = [&](uint8_t maxRec, bool mayFail) {
+      Batch b = batch(maxRec);
+      if (!b.ok) contentOk = false;
+      if (!b.n) {
+        if (!pending) return false;
+        queueResendFrom(pending);                           // the box checks in with nothing to send
+        if (!batch(1).n) pending = 0;                       // nothing held at or above it
+        return true;
+      }
+      if (mayFail && rng() % 100 < pFail) return true;      // refused, or the reply was lost
+      for (uint32_t q : b.seqs) { server[q] = g_body[q]; everSent.insert(q); }
+      if (pending) {
+        auto m = stored.lower_bound(std::max(pending, queueStats().oldestSeq));
+        if (m == stored.end() || b.first <= m->first) pending = 0;
+      }
+      queueOnAck(b.last);
+      if (pending) queueResendFrom(pending);
+      return true;
+    };
 
-  // 10 s a send: sends start at 0..80 s, the one due at 90 s waits
-  fresh();
-  pushN(0, 30);
-  srv.costMs = 10000;
-  g_millis = 5000;
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 9);
-  CHECK_EQ(qCount, 21);
-  CHECK_EQ(g_millis - 5000, 90000);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 18);
-  CHECK_EQ(qCount, 12);
-  bool order = true;
-  for (size_t i = 0; i < srv.got.size(); i++) order = order && seqOf(srv.got[i]) == (long)i;
-  CHECK(order);
-}
+    arm();
+    boot();
+    for (int step = 0; step < STEPS; step++) {
+      try {
+        unsigned r = rng() % 100;
+        if (r < 45) {
+          uint32_t s = ++seq;
+          std::string b = body(s, tight ? 200 + rng() % 2400 : 20 + rng() % 400);
+          g_body[s] = b;
+          if (queueAppend(b.c_str(), s)) stored[s] = b;
+        } else if (r < 85) {
+          if (rng() % 100 < pFlip) link = !link;
+          if (link) exchange((uint8_t)(1 + rng() % 12), true);
+        } else if (r < 90) {
+          boot();
+          seq += rng() % 65;                                    // SeqAllocator gap after a reboot
+        } else if (r < 93) {
+          QueueStats st = queueStats();
+          if (st.held) {                                        // the Pi restored an old backup
+            uint32_t x = st.oldestSeq + rng() % (st.newestSeq - st.oldestSeq + 1);
+            server.erase(server.lower_bound(x), server.end());
+            pending = pending ? std::min(pending, x) : x;   // the earliest loss still owed
+            queueResendFrom(pending);
+          }
+        }
+      } catch (const PowerCut &) {
+        cuts++;
+        lockOk &= g_fsLockDepth == 0;
+        arm();
+        boot();
+        seq += rng() % 65;
+      }
+    }
 
-static void t_cursor_every_5() {
-  beginCase("cursor saved every 5 lines");
-  fresh();
-  std::vector<std::string> lines = pushN(0, 12);
-  std::vector<size_t> off = offsets(lines);
-  std::vector<std::string> seen(13);
-  srv.hook = [&](int k, const std::string &) { if (k <= 12) seen[k] = cursorFile(); };
-  queueFlush();
-  for (int k = 1; k <= 5; k++)  CHECK_STR(seen[k], "<none>");
-  for (int k = 6; k <= 10; k++) CHECK_STR(seen[k], cur(1, off[5]));
-  for (int k = 11; k <= 12; k++) CHECK_STR(seen[k], cur(1, off[10]));
-  CHECK_EQ(srv.got.size(), 12);
-  CHECK(!has(seg(1)));                              // newest segment fully sent: deleted
-  CHECK_STR(cursorFile(), cur(1, 0));
-  CHECK_EQ(qCount, 0);
-}
+    g_fs.cutAfterOps = -1;                                      // the link comes back for good
+    int guard = 0;
+    while (guard++ < 100000 && exchange(12, false)) {}
+    drainOk &= guard < 100000 && queueStats().unacked == 0 && !pending;
 
-static void t_reboot() {
-  beginCase("cursor survives a reboot: nothing re-sent, nothing skipped");
-  // (a) the link fails part way, the box reboots, the drain resumes exactly there
-  fresh();
-  std::vector<std::string> lines = pushN(0, 12);
-  std::vector<size_t> off = offsets(lines);
-  srv.script = {200, 200, 200, 200, 200, 200, 200, 503};
-  queueFlush();
-  CHECK_EQ(srv.got.size(), 7);
-  CHECK_EQ(qCount, 5);
-  CHECK_STR(cursorFile(), cur(1, off[7]));
-  reboot();
-  CHECK_EQ(qHead, 1);
-  CHECK_EQ(qPos, off[7]);
-  CHECK_EQ(qCount, 5);
-  queueFlush();
-  CHECK_EQ(srv.got.size(), 12);
-  bool exact = srv.got.size() == 12;
-  for (int i = 0; exact && i < 12; i++) exact = srv.got[i] == queued(lines[i]);
-  CHECK(exact);
-
-  // (b) stopped by the 20-line cap across two segments, then a reboot
-  fresh();
-  lines = pushN(0, 300);                            // two segments
-  CHECK_EQ(qTail, 2);
-  int inSeg1 = nl(fdata(seg(1)));
-  int flushes = inSeg1 / 20 + 1;                    // a little way into segment 2
-  for (int i = 0; i < flushes; i++) queueFlush();
-  CHECK_EQ(srv.got.size(), flushes * 20);
-  CHECK(flushes * 20 > inSeg1);
-  CHECK_EQ(qHead, 2);
-  CHECK(!has(seg(1)));
-  uint32_t pos = qPos;
-  reboot();
-  CHECK_EQ(qHead, 2);
-  CHECK_EQ(qPos, pos);
-  CHECK_EQ(qCount, 300 - flushes * 20);
-  while (qCount > 0 && srv.calls.size() < 400) queueFlush();
-  CHECK_EQ(srv.got.size(), 300);
-  exact = srv.got.size() == 300;
-  for (int i = 0; exact && i < 300; i++) exact = srv.got[i] == queued(lines[i]);
-  CHECK(exact);
-
-  // (c) power cut during the 8th send: the cursor says 5, so 6 and 7 go twice (the
-  // server stores them once) and nothing is lost
-  fresh();
-  lines = pushN(0, 12);
-  srv.hook = [](int k, const std::string &) { if (k == 8) throw PowerCut(); };
-  bool cut = false;
-  try { queueFlush(); } catch (const PowerCut &) { cut = true; }
-  CHECK(cut);
-  CHECK_EQ(srv.got.size(), 7);
-  reboot();
-  queueFlush();
-  std::vector<long> seqs;
-  for (auto &b : srv.got) seqs.push_back(seqOf(b));
-  CHECK_EQ(seqs.size(), 14);
-  std::vector<long> want = {0, 1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11};
-  CHECK(seqs == want);
-  CHECK_EQ(qCount, 0);
-
-  // (d) stale or bad cursor files never skip a line
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  fdata(seg(2)) = mk(0) + "\n" + mk(1) + "\n";
-  fdata(seg(3)) = mk(2) + "\n";
-  fdata(Q_CURSOR) = "1 200\n";                     // segment 1 is gone: start 2 at the top
-  reboot();
-  CHECK_EQ(qHead, 2); CHECK_EQ(qTail, 3); CHECK_EQ(qPos, 0); CHECK_EQ(qCount, 3);
-  fdata(Q_CURSOR) = "2 999999\n";                  // past the end of the file
-  reboot();
-  CHECK_EQ(qPos, 0); CHECK_EQ(qCount, 3);
-  fdata(Q_CURSOR) = "garbage";
-  reboot();
-  CHECK_EQ(qPos, 0); CHECK_EQ(qCount, 3);
-  fdata(Q_CURSOR) = cur(2, mk(0).size() + 1);       // a good one is honoured
-  reboot();
-  CHECK_EQ(qPos, mk(0).size() + 1); CHECK_EQ(qCount, 2);
-  queueFlush();
-  CHECK_EQ(srv.got.size(), 2);
-  if (srv.got.size() == 2) { CHECK_EQ(seqOf(srv.got[0]), 1); CHECK_EQ(seqOf(srv.got[1]), 2); }
-}
-
-static void t_http() {
-  beginCase("HTTP 400/413/422 skipped; any other failure stops and retries next loop");
-  fresh();
-  std::vector<std::string> lines = pushN(0, 6);
-  std::vector<size_t> off = offsets(lines);
-  srv.script = {200, 400, 413, 422, 500};
-  size_t mark = Serial.out.size();
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 5);
-  CHECK_EQ(srv.got.size(), 1);
-  CHECK_EQ(qCount, 2);
-  CHECK_EQ(qPos, off[4]);
-  CHECK_STR(cursorFile(), cur(1, off[4]));
-  CHECK(saidHas(mark, "[queue] server refused a line (HTTP 400), skipped"));
-  CHECK(saidHas(mark, "(HTTP 413), skipped"));
-  CHECK(saidHas(mark, "(HTTP 422), skipped"));
-  CHECK(saidHas(mark, "[queue] sent 1, skipped 3, 2 still waiting"));
-  queueFlush();                                     // next loop: the 500 line again, then the last
-  CHECK_EQ(srv.calls.size(), 7);
-  if (srv.calls.size() == 7) {
-    CHECK(srv.calls[5] == queued(lines[4]));
-    CHECK(srv.calls[6] == queued(lines[5]));
+    // Missing = never reached the server (only dropped_unacked may explain it),
+    // or reached it, was lost in a Pi restore, and the box no longer held it
+    // when asked again (the "absent if no longer held" of resend_from).
+    QueueStats st = queueStats();
+    uint32_t missing = 0, lostToRestore = 0;
+    for (auto &kv : stored) {
+      auto it = server.find(kv.first);
+      if (it != server.end()) { if (it->second != kv.second) contentOk = false; continue; }
+      if (!everSent.count(kv.first)) missing++;
+      else if (kv.first >= st.oldestSeq) accountOk = false;  // held, yet never resent
+      else lostToRestore++;
+    }
+    if (missing > st.dropped_unacked) {
+      accountOk = false;
+      printf("  run %d: %u readings missing, %u counted\n", run, missing, st.dropped_unacked);
+    }
+    if (!tight) roomyOk &= missing == 0 && lostToRestore == 0 && st.dropped_unacked == 0 && st.dropped_acked == 0;
+    restoreLost += lostToRestore;
+    if (st.dropped_acked || st.dropped_unacked) pressured++;
+    worst = std::max(worst, missing);
+    countedTotal += st.dropped_unacked;
   }
-  CHECK_EQ(qCount, 0);
-  int reoffered = 0;                                // refused lines are never offered again
-  for (size_t i = 5; i < srv.calls.size(); i++)
-    for (int k = 1; k <= 3; k++) if (srv.calls[i] == queued(lines[k])) reoffered++;
-  CHECK_EQ(reoffered, 0);
+  CHECK(contentOk);
+  CHECK(accountOk);
+  CHECK(roomyOk);
+  CHECK(drainOk);
+  CHECK(lockOk);
+  CHECK(cuts > 1000);
+  CHECK(pressured > 20);
+  printf("power_cut_fuzz_no_loss: %d runs (%d under flash pressure), %ld power cuts, "
+         "worst run lost %u readings, every one counted in dropped_unacked (%u in all); "
+         "%u lost by a Pi restore after the box had dropped them\n",
+         RUNS, pressured, cuts, worst, countedTotal, restoreLost);
+}
 
-  const int transient[] = {-11, -1, 0, 301, 302, 401, 403, 404, 408, 429, 500, 502, 503, 504};
-  for (int code : transient) {
+/* F1: in 1.6 a stale cursor named a segment number that was later reused, so
+   readings were skipped. Here no position is ever persisted, and a segment
+   number, once used, never returns within a format. */
+static void t_stale_ack_after_segment_reuse() {
+  beginCase("stale_ack_after_segment_reuse");
+  // every segment that ever exists is numbered above all before it: rollover, drops, reboots, cuts
+  fresh(320 * 1024);
+  std::set<std::string> seen;
+  bool mono = true;
+  auto look = [&] {
+    for (auto &n : segNames())
+      if (!seen.count(n)) {
+        if (!seen.empty() && n <= *seen.rbegin()) mono = false;
+        seen.insert(n);
+      }
+  };
+  std::mt19937 rng(7);
+  uint32_t s = 0;
+  for (int i = 0; i < 3000; i++) {
+    try {
+      if (rng() % 40 == 0) g_fs.cutAfterOps = (long)(rng() % 6);
+      add(++s, 900);
+      if (rng() % 3 == 0) queueOnAck(s);
+    } catch (const PowerCut &) {
+      g_fs.cutAfterOps = -1;
+      reboot();
+    }
+    look();
+  }
+  g_fs.cutAfterOps = -1;
+  CHECK(mono);
+  CHECK(seen.size() > 20);
+
+  // the 1.6 trigger: every segment gone, the ack file left behind
+  fresh();
+  for (s = 1; s <= 40; s++) add(s, 400);
+  queueOnAck(40);
+  std::string last = segNames().back();
+  for (auto &n : segNames()) g_fs.files.erase(n);
+  reboot();
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 0);
+  CHECK_EQ(st.unacked, 0);
+  CHECK(add(41));
+  CHECK(segNames().back() > last);                    // from the NVS counter, never 00000001 again
+  for (s = 42; s <= 45; s++) add(s);
+  CHECK(batch(12).seqs == range(41, 45));             // the stale ack skips nothing
+
+  // NVS lost as well (F14): the highest file left still sets the floor
+  fresh();
+  for (s = 1; s <= 200; s++) add(s, 900);
+  last = segNames().back();
+  g_nvs.clear();
+  g_fs.files[last] += "0badc0de\t{\"se";             // torn tail: the next append opens a segment
+  reboot();
+  CHECK(add(201));
+  CHECK(segNames().back() > last);
+
+  // NVS refusing writes: appends go on, numbers still climb (from the files)
+  g_nvsFailWrites = true;
+  last = segNames().back();
+  for (s = 202; s <= 400; s++) add(s, 900);
+  CHECK(segNames().back() > last);
+  g_nvsFailWrites = false;
+  CHECK_EQ(queueStats().newestSeq, 400);
+}
+
+/* F2: in 1.6 one reading the server would not take stopped every batch behind
+   it. The queue never skips a record on its own; the sketch falls back to
+   single sends (maxRecords 1), which isolates it, and the 1.7 server
+   quarantines it and acks past it. */
+static void t_one_bad_record_never_wedges() {
+  beginCase("one_bad_record_never_wedges");
+  fresh();
+  for (uint32_t s = 1; s <= 30; s++) add(s);
+  const uint32_t poison = 7;
+  for (int i = 0; i < 3; i++) {                       // every batch holding it is refused
+    Batch b = batch(12);
+    CHECK(b.first <= poison && b.last >= poison);
+  }
+  for (;;) {                                          // single sends
+    Batch b = batch(1);
+    if (b.first == poison) break;
+    queueOnAck(b.last);
+  }
+  CHECK_EQ(queueStats().unacked, 24);
+  CHECK_EQ(batch(1).first, poison);                   // refused again: still there, never skipped
+  queueOnAck(poison);                                 // quarantined by the server, and acked
+  CHECK(batch(12).seqs == range(8, 19));
+}
+
+// ------------------------------------------------------------ 1.6 scenarios, and the edges
+static void t_short_write_append_fails_cleanly() {
+  beginCase("short_write_append_fails_cleanly");
+  fresh();
+  for (uint32_t s = 1; s <= 4; s++) add(s);
+  g_fs.failWritesAfter = 30;                          // the flash fills mid-line
+  CHECK(!add(5));
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 4);
+  CHECK_EQ(st.unacked, 4);
+  CHECK_EQ(st.newestSeq, 4);
+  CHECK_EQ(st.skipped, 1);
+  g_fs.failWritesAfter = -1;
+  CHECK(add(6));
+  CHECK_EQ(segNames().size(), 2);
+  reboot();
+  st = queueStats();
+  CHECK_EQ(st.held, 5);
+  CHECK_EQ(st.skipped, 1);
+  CHECK(batch(12).seqs == std::vector<uint32_t>({1, 2, 3, 4, 6}));
+
+  g_fs.failWritesAfter = 0;                           // nothing lands at all: no torn bytes
+  CHECK(!add(7));
+  g_fs.failWritesAfter = -1;
+  CHECK(add(8));
+  CHECK_EQ(segNames().size(), 2);
+  CHECK_EQ(queueStats().skipped, 1);
+
+  // an ack that cannot be written leaves the older one: after a reboot the box resends, never skips
+  queueOnAck(4);
+  CHECK_STR(fileOr("/q/ack"), "4\n");
+  g_fs.failWritesAfter = 1;
+  queueOnAck(8);
+  g_fs.failWritesAfter = -1;
+  CHECK_STR(fileOr("/q/ack"), "4\n");
+  reboot();
+  CHECK(batch(12).seqs == std::vector<uint32_t>({6, 8}));
+}
+
+static void t_append_rejects_bad_input() {
+  beginCase("append_rejects_bad_input");
+  fresh();
+  CHECK(add(5));
+  CHECK(!queueAppend(nullptr, 6));
+  CHECK(!queueAppend("", 6));
+  CHECK(!queueAppend(body(6).c_str(), 0));
+  CHECK(!queueAppend("{\"seq\":6,\n\"t\":1}", 6));    // a raw newline would split the line
+  CHECK(!queueAppend(body(7).c_str(), 6));            // the record names another seq
+  CHECK(!queueAppend("{\"t\":1}", 6));                // no seq in it at all
+  CHECK(!queueAppend(body(5).c_str(), 5));            // not above the newest held
+  CHECK(!queueAppend(body(4).c_str(), 4));
+  std::string tooBig = body(6, 0);
+  tooBig = body(6, Q_MAX_JSON + 1 - tooBig.size());
+  CHECK_EQ(tooBig.size(), Q_MAX_JSON + 1);
+  CHECK(!queueAppend(tooBig.c_str(), 6));
+  CHECK(add(6));
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 2);
+  CHECK_EQ(st.skipped, 0);
+  CHECK_EQ(fileLines("/q/00000001.jl").size(), 2);
+}
+
+static void t_ack_file_tolerant() {
+  beginCase("ack_file_tolerant");
+  const char *bad[] = {"", "\n", "12", "12\n\n", "1x\n", "99999999999\n", "4294967296\n",
+                       "-3\n", " 5\n", "5 \n", "0x10\n", "\xff\xff\n", "12\n7\n"};
+  bool lessAcked = true;
+  for (const char *b : bad) {                         // a torn or garbled ack means "nothing acked"
     fresh();
-    lines = pushN(0, 3);
-    srv.script = {200, code};
-    queueFlush();
-    bool ok = srv.calls.size() == 2 && srv.got.size() == 1 && qCount == 2 && qPos == lines[0].size() + 1;
-    queueFlush();
-    ok = ok && srv.calls.size() == 4 && srv.calls[2] == queued(lines[1]) && qCount == 0;
-    if (!ok) failed(__FILE__, __LINE__, "HTTP " + std::to_string(code) + " should stop the flush and retry the same line");
-    else g_pass++;
+    for (uint32_t s = 1; s <= 20; s++) add(s);
+    queueOnAck(20);
+    g_fs.files["/q/ack"] = b;
+    reboot();
+    lessAcked &= queueStats().unacked == 20;
   }
-}
+  CHECK(lessAcked);
 
-static void t_min_free() {
-  beginCase("MIN_FREE 96 KB: the oldest segment dropped, never the whole queue");
   fresh();
-  std::vector<std::string> lines;
-  bool dropped = false, lostEarly = false;
-  int i = 0;
-  while (i < 20000) {
-    uint32_t h = qHead;
-    int32_t c = qCount;
-    size_t freeBefore = freeBytes();
-    int headLines = has(seg(qHead)) ? nl(fdata(seg(qHead))) : 0;
-    size_t mark = Serial.out.size();
-    lines.push_back(mk(i));
-    queuePush(String(lines.back()));
-    i++;
-    if (saidHas(mark, "dropped the")) {
-      dropped = true;
-      printf("  first drop at reading %d: %ld held in %lu segments, %u KB free before it\n",
-             i, (long)c, (unsigned long)(qTail - 1), (unsigned)(freeBefore / 1024));
-      CHECK_EQ(h, 1);
-      CHECK_EQ(qHead, 2);
-      CHECK(!has(seg(1)));
-      CHECK(freeBefore < MIN_FREE + lines.back().size() + 1);   // not dropped early
-      CHECK(freeBefore + 2 * 4096 >= MIN_FREE);                  // nor late
-      CHECK_EQ(qCount, c + 1 - headLines);
-      CHECK(saidHas(mark, "[queue] flash short: dropped the " + std::to_string(headLines) + " oldest readings"));
-      CHECK(saidHas(mark, "[queue] stored"));
-      CHECK(qTail - qHead >= 10);
-      CHECK_STR(cursorFile(), cur(2, 0));
-      break;
-    }
-    if (!saidHas(mark, "[queue] stored")) { lostEarly = true; break; }
+  for (uint32_t s = 1; s <= 20; s++) add(s);
+  g_fs.files["/q/ack"] = "12\n";
+  reboot();
+  CHECK_EQ(queueStats().unacked, 8);
+  g_fs.files["/q/ack.tmp"] = "20\n";                  // a cut before the rename: the tmp is not trusted
+  reboot();
+  CHECK_EQ(queueStats().unacked, 8);
+  g_fs.files.erase("/q/ack");
+  reboot();
+  CHECK_EQ(queueStats().unacked, 20);
+  g_fs.files["/q/ack"] = "4294967295\n";              // more than is held: clamped
+  reboot();
+  CHECK_EQ(queueStats().unacked, 0);
+
+  // a power cut at each step of writing an ack: the old value or the new, nothing else
+  bool oldOrNew = true;
+  for (long k = 0; k < 8; k++) {
+    fresh();
+    for (uint32_t s = 1; s <= 20; s++) add(s);
+    queueOnAck(5);
+    g_fs.cutAfterOps = k;
+    try { queueOnAck(15); } catch (const PowerCut &) {}
+    g_fs.cutAfterOps = -1;
+    reboot();
+    uint32_t u = queueStats().unacked;
+    oldOrNew &= u == 15 || u == 5;
   }
-  CHECK(dropped);
-  CHECK(!lostEarly);
+  CHECK(oldOrNew);
+}
 
-  // keep going: each drop takes exactly the head, the rest stays, nothing is refused
-  bool eachOk = true;
-  int drops = 1;
-  for (int k = 0; k < 1500; k++) {
-    uint32_t h = qHead;
-    size_t mark = Serial.out.size();
-    lines.push_back(mk(i));
-    queuePush(String(lines.back()));
-    i++;
-    if (!saidHas(mark, "[queue] stored")) eachOk = false;
-    if (saidHas(mark, "dropped the")) {
-      drops++;
-      if (qHead != h + 1 || has(seg(h)) || !has(seg(qHead))) eachOk = false;
-    }
-    if (freeBytes() + 4096 < MIN_FREE) eachOk = false;
+static void t_rollover_600_readings() {
+  beginCase("rollover_600_readings");
+  fresh();
+  bool all = true;
+  for (uint32_t s = 1; s <= 600; s++) all &= add(s, 300);
+  CHECK(all);
+  CHECK(segNames().size() >= 3);
+  std::vector<uint32_t> got;
+  bool okAll = true;
+  for (int i = 0; i < 1000; i++) {
+    if (i % 3 == 2) reboot();                         // a reboot between batches
+    Batch b = batch(12);
+    okAll &= b.ok;
+    if (!b.n) break;
+    if (i % 5 == 4) continue;                         // the link drops mid-drain: no reply
+    got.insert(got.end(), b.seqs.begin(), b.seqs.end());
+    queueOnAck(b.last);
   }
-  CHECK(eachOk);
-  CHECK(drops >= 5);
-  CHECK_EQ(diskCount(), qCount);
-  int32_t held = qCount;
-  long firstKept = seqOf(fdata(seg(qHead)).substr(0, fdata(seg(qHead)).find('\n')));
-  for (int k = 0; k < 400 && qCount > 0; k++) queueFlush();
-  CHECK_EQ(srv.got.size(), held);
-  bool contiguous = !srv.got.empty() && seqOf(srv.got.front()) == firstKept && seqOf(srv.got.back()) == i - 1;
-  for (size_t k = 1; contiguous && k < srv.got.size(); k++) contiguous = seqOf(srv.got[k]) == seqOf(srv.got[k - 1]) + 1;
-  CHECK(contiguous);                                // only whole oldest segments went, newest all kept
-
-  // one segment and flash short: it is kept and still takes readings
-  fresh();
-  pushN(0, 10);
-  std::string seg1 = fdata(seg(1));
-  size_t avail = freeBytes();
-  fdata("/filler") = std::string(avail - 40 * 1024, 'x');
-  CHECK_EQ(freeBytes(), 40 * 1024);
-  size_t mark = Serial.out.size();
-  queuePush(String(mk(10)));
-  CHECK(!saidHas(mark, "dropped"));
-  CHECK(saidHas(mark, "[queue] stored, 11 waiting"));
-  CHECK(has(seg(1)));
-  CHECK_EQ(qCount, 11);
-  // and with less than a reading's worth plus 8 KB, the new reading is the one lost
-  fdata("/filler") += std::string(freeBytes() - 4096, 'x');
-  seg1 = fdata(seg(1));
-  mark = Serial.out.size();
-  queuePush(String(mk(11)));
-  CHECK(saidHas(mark, "[queue] flash full - this reading is lost"));
-  CHECK(fdata(seg(1)) == seg1);
-  CHECK_EQ(qCount, 11);
-
-  // four segments, 4 KB free: only as many oldest segments go as it takes
-  fresh();
-  pushN(0, 800);                                    // 3 full segments and a 4th
-  CHECK_EQ(qTail, 4);
-  std::string keep3 = fdata(seg(3)), keep4 = fdata(seg(4));
-  g_fs.files["/filler"] = std::string(freeBytes() - 4096, 'x');
-  mark = Serial.out.size();
-  queuePush(String(mk(800)));
-  CHECK_EQ(qHead, 3);                               // two segments (~136 KB) were enough
-  CHECK(!has(seg(1)) && !has(seg(2)));
-  CHECK(fdata(seg(3)) == keep3);
-  CHECK(fdata(seg(4)).compare(0, keep4.size(), keep4) == 0);
-  CHECK(saidHas(mark, "[queue] stored"));
-  CHECK_EQ(qCount, diskCount());
-
-  // two segments, 4 KB free: dropping the older is not enough, the newest stays
-  fresh();
-  pushN(0, 300);
-  CHECK_EQ(qTail, 2);
-  int in1 = nl(fdata(seg(1)));
-  std::string keep2 = fdata(seg(2));
-  g_fs.files["/filler"] = std::string(freeBytes() - 4096, 'x');
-  mark = Serial.out.size();
-  queuePush(String(mk(300)));
-  CHECK(freeBytes() < MIN_FREE);                    // still short, yet ...
-  CHECK_EQ(qHead, 2);                               // ... the newest segment is never dropped
-  CHECK(fdata(seg(2)).compare(0, keep2.size(), keep2) == 0);
-  CHECK(saidHas(mark, "[queue] stored"));
-  CHECK_EQ(qCount, 300 - in1 + 1);
-  CHECK_EQ(qCount, diskCount());
+  CHECK(okAll);
+  CHECK(got == range(1, 600));                        // each once, in order
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 600);                             // acked, still kept
+  CHECK_EQ(st.unacked, 0);
+  CHECK(segNames().size() >= 3);
 }
 
-static void t_short_write() {
-  beginCase("short write (flash full mid-line): later readings are not damaged");
+static void t_foreign_files_ignored() {
+  beginCase("foreign_files_ignored");
   fresh();
-  std::vector<std::string> l = {mk(0), mk(1), mk(2), mk(3), mk(4), mk(5)};
-  for (int k = 0; k < 3; k++) queuePush(String(l[k]));
-  g_fs.failWritesAfter = 100;
-  size_t mark = Serial.out.size();
-  queuePush(String(l[3]));
-  CHECK(saidHas(mark, "[queue] short write, 100 of"));
-  CHECK_EQ(qCount, 3);
-  g_fs.failWritesAfter = -1;
-  queuePush(String(l[4]));
-  queuePush(String(l[5]));
-  CHECK_EQ(qCount, 5);
-  CHECK_EQ(diskCount(), qCount);                    // a reboot would count the same
-  queueFlush();
-  std::vector<std::string> want = {queued(l[0]), queued(l[1]), queued(l[2]), queued(l[4]), queued(l[5])};
-  CHECK(srv.got == want);                           // 4 and 5 intact; the torn 3 never accepted
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
-
-  // the same, rebooting between the short write and the next reading
-  fresh();
-  for (int k = 0; k < 3; k++) queuePush(String(l[k]));
-  g_fs.failWritesAfter = 100;
-  queuePush(String(l[3]));
-  g_fs.failWritesAfter = -1;
+  for (uint32_t s = 1; s <= 3; s++) add(s);
+  const char *foreign[] = {"/q/cursor", "/q/1.jl", "/q/0000000x.jl", "/q/00000099.jl.bak", "/q/notes.txt"};
+  for (const char *f : foreign) g_fs.files[f] = "0 0\n";
   reboot();
-  CHECK_EQ(qCount, 3);
-  queuePush(String(l[4]));
-  CHECK_EQ(diskCount(), qCount);
-  queueFlush();
-  want = {queued(l[0]), queued(l[1]), queued(l[2]), queued(l[4])};
-  CHECK(srv.got == want);
-  CHECK_EQ(qCount, 0);
-
-  // only the newline failed: the reading itself is whole
-  fresh();
-  queuePush(String(l[0]));
-  g_fs.failWritesAfter = (int)l[1].size();
-  queuePush(String(l[1]));
-  g_fs.failWritesAfter = -1;
-  queuePush(String(l[2]));
-  CHECK_EQ(qCount, 2);
-  CHECK_EQ(diskCount(), qCount);
-  queueFlush();
-  bool got0 = false, got2 = false;
-  int got1 = 0;
-  for (auto &b : srv.got) { got0 |= b == queued(l[0]); got1 += b == queued(l[1]); got2 |= b == queued(l[2]); }
-  CHECK(got0);
-  CHECK(got2);
-  CHECK(got1 <= 1);
-  printf("  newline-only failure: reading 1 %s\n", got1 ? "recovered" : "not recovered");
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held, 3);
+  CHECK_EQ(st.skipped, 0);
+  CHECK(add(4));
+  CHECK_EQ(segNames().size(), 1);
+  bool kept = true;
+  for (const char *f : foreign) kept &= fileOr(f) == "0 0\n";
+  CHECK(kept);
+  CHECK(drainAll() == range(1, 4));
 }
 
-static void t_torn() {
-  beginCase("torn last line, garbage lines; qCount decremented and kept true");
-  std::string L0 = mk(0), L1 = mk(1), L2 = mk(2), L3 = mk(3);
-
-  // (a) the newest segment ends in half a line
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  fdata(seg(1)) = L0 + "\n" + L1 + "\n" + L2.substr(0, 100);
-  reboot();
-  CHECK_EQ(qCount, 2);                              // only whole lines are counted
-  queueFlush();
-  std::vector<std::string> want = {queued(L0), queued(L1)};
-  CHECK(srv.got == want);
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
-
-  // (b) blank and garbage lines: skipped without a send, each one off qCount
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  std::string d = "\n" + std::string("garbage-not-json\n") + "  \r\n" + "x\n";
-  std::vector<std::string> good;
-  for (int k = 0; k < 25; k++) { good.push_back(mk(k)); d += good.back() + "\n"; }
-  fdata(seg(1)) = d;
-  reboot();
-  CHECK_EQ(qCount, 29);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 20);                   // garbage never offered, not in the 20
-  CHECK_EQ(srv.got.size(), 20);
-  CHECK_EQ(qCount, 5);
-  CHECK_EQ(diskCount(), qCount);
-  queueFlush();
-  CHECK_EQ(srv.got.size(), 25);
-  CHECK_EQ(qCount, 0);
-
-  // (c) a torn line that ends an older segment: everything after it still goes
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  fdata(seg(1)) = L0 + "\n" + L1 + "\n" + L2.substr(0, 100);
-  fdata(seg(2)) = L2 + "\n" + L3 + "\n";
-  reboot();
-  CHECK_EQ(qCount, 4);
-  srv.script = {200, 200, 400, 503};                // stop on the first line of segment 2
-  queueFlush();
-  CHECK_EQ(qHead, 2);
-  CHECK_EQ(qCount, 2);                              // L2 and L3 are still waiting
-  CHECK_EQ(diskCount(), qCount);
-  queueFlush();
-  want = {queued(L0), queued(L1), queued(L2), queued(L3)};
-  CHECK(srv.got == want);
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
-
-  wipe();                                           // same, in one flush
-  LittleFS.mkdir(Q_DIR);
-  fdata(seg(1)) = L0 + "\n" + L1 + "\n" + L2.substr(0, 100);
-  fdata(seg(2)) = L2 + "\n" + L3 + "\n";
-  reboot();
-  queueFlush();
-  CHECK(srv.got == want);
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
-
-  // (d) power cut left a torn tail; after the reboot a new reading is pushed
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  fdata(seg(1)) = L0 + "\n" + L1.substr(0, 120);
-  reboot();
-  CHECK_EQ(qCount, 1);
-  queuePush(String(L2));
-  CHECK_EQ(qCount, 2);
-  CHECK_EQ(diskCount(), qCount);
-  queueFlush();
-  want = {queued(L0), queued(L2)};
-  CHECK(srv.got == want);                           // L2 not glued to the torn L1
-  CHECK_EQ(qCount, 0);
-  CHECK_EQ(segFiles(), 0);
-}
-
-static void t_mark() {
-  beginCase(",\"queued\":1 appended once; CR LF lines");
-  wipe();
-  LittleFS.mkdir(Q_DIR);
-  std::string already = "{\"device_id\":\"esp32-smoke-01\",\"seq\":0,\"queued\":1}";
-  std::string crlf = "{\"device_id\":\"esp32-smoke-01\",\"seq\":1}";
-  fdata(seg(1)) = already + "\n" + crlf + "\r\n";
-  reboot();
-  queueFlush();
-  CHECK_EQ(srv.got.size(), 2);
-  if (srv.got.size() == 2) {
-    CHECK_STR(srv.got[0], already);
-    CHECK_STR(srv.got[1], queued(crlf));
-  }
-}
-
-static void t_legacy() {
-  beginCase("/buf.jsonl -> /legacy.jsonl, counted, never sent, kept");
-  wipe();
-  std::string leg;
-  for (int k = 0; k < 3; k++) leg += mkLegacy(k) + "\n";
-  fdata(LEGACY_OLD) = leg;
-  reboot();
-  CHECK(!has(LEGACY_OLD));
-  CHECK(has(LEGACY));
-  CHECK(fdata(LEGACY) == leg);
-  CHECK_EQ(legacyCount, 3);
-  CHECK_EQ(qCount, 0);
-  CHECK(saidHas(0, "[queue] 1.4.0 readings moved to /legacy.jsonl"));
-  CHECK(saidHas(0, "[queue] 3 readings from 1.4.0 kept aside"));
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 0);                    // empty queue: legacy alone is never sent
-  pushN(0, 2);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 2);
-  bool anyLegacy = false;
-  for (auto &b : srv.calls) anyLegacy |= b.find("1.4.0") != std::string::npos;
-  CHECK(!anyLegacy);
-  CHECK(fdata(LEGACY) == leg);
-  size_t mark = Serial.out.size();
-  reboot();                                         // no second rename, same count
-  CHECK(!saidHas(mark, "moved to"));
-  CHECK_EQ(legacyCount, 3);
-  CHECK(fdata(LEGACY) == leg);
-
-  // a /legacy.jsonl already there is never overwritten; both are counted
-  wipe();
-  fdata(LEGACY) = leg;
-  fdata(LEGACY_OLD) = mkLegacy(9) + "\n";
-  reboot();
-  CHECK(fdata(LEGACY) == leg);
-  CHECK(has(LEGACY_OLD));
-  CHECK_EQ(legacyCount, 4);
-  pushN(0, 1);
-  queueFlush();
-  CHECK_EQ(srv.calls.size(), 1);
-}
-
-static void t_dump() {
-  beginCase("D: [legacy] and [payload] lines, [dump] end, N readings; deletes nothing");
-  wipe();
-  std::vector<std::string> leg = {mkLegacy(0), mkLegacy(1)};
-  fdata(LEGACY_OLD) = leg[0] + "\n" + leg[1] + "\n";
-  reboot();
-  std::vector<std::string> q = pushN(0, 5);
-  srv.script = {200, 200, 500};
-  queueFlush();                                     // 0 and 1 sent; 2..4 waiting
-  CHECK_EQ(qCount, 3);
-  std::map<std::string, std::string> snap = g_fs.files;
-  std::set<std::string> dirs = g_fs.dirs;
-  uint32_t h = qHead, t = qTail, p = qPos;
-  int32_t c = qCount, lc = legacyCount;
-  size_t mark = Serial.out.size();
-  dumpBuffer();
-  std::string want = "[dump] begin\n"
-                     "[legacy] " + leg[0] + "\n"
-                     "[legacy] " + leg[1] + "\n"
-                     "[payload] " + q[2] + "\n"
-                     "[payload] " + q[3] + "\n"
-                     "[payload] " + q[4] + "\n"
-                     "[dump] end, 5 readings. Nothing was deleted.\n";
-  CHECK_STR(said(mark), want);
-  CHECK(g_fs.files == snap);
-  CHECK(g_fs.dirs == dirs);
-  CHECK_EQ(qHead, h); CHECK_EQ(qTail, t); CHECK_EQ(qPos, p);
-  CHECK_EQ(qCount, c); CHECK_EQ(legacyCount, lc);
-  srv.script.clear();
-  queueFlush();                                     // the dump changed nothing: the rest still goes
-  CHECK_EQ(srv.got.size(), 5);
-  CHECK_EQ(qCount, 0);
-
-  // across segments, from the cursor on, in order
+static void t_format() {
+  beginCase("format");
   fresh();
-  q = pushN(0, 300);
-  queueFlush();                                     // 20 sent
-  snap = g_fs.files;
-  mark = Serial.out.size();
-  dumpBuffer();
-  std::string out = said(mark);
-  std::vector<std::string> payload;
-  size_t a = 0;
-  while (a < out.size()) {
-    size_t e = out.find('\n', a);
-    std::string line = out.substr(a, e - a);
-    if (line.rfind("[payload] ", 0) == 0) payload.push_back(line.substr(10));
-    a = e + 1;
-  }
-  bool exact = payload.size() == 280;
-  for (int k = 0; exact && k < 280; k++) exact = payload[k] == q[20 + k];
-  CHECK(exact);
-  CHECK(out.find("[legacy]") == std::string::npos);
-  CHECK(out.find("[dump] end, 280 readings") != std::string::npos);
-  CHECK(g_fs.files == snap);
+  for (uint32_t s = 1; s <= 200; s++) add(s, 900);
+  queueOnAck(100);
+  g_fs.files["/q/cursor"] = "x";
+  CHECK(segNames().size() >= 2);
+  queueFormat();
+  bool empty = true;
+  for (auto &kv : g_fs.files) if (kv.first.compare(0, 3, "/q/") == 0) empty = false;
+  CHECK(empty);
+  bool nvsClear = true;
+  for (auto &kv : g_nvs) if (kv.first.compare(0, 7, "ps17/q_") == 0) nvsClear = false;
+  CHECK(nvsClear);
+  QueueStats st = queueStats();
+  CHECK_EQ(st.held + st.unacked + st.dropped_acked + st.dropped_unacked + st.newestSeq + st.oldestSeq, 0);
+  CHECK(add(1));                                      // numbering starts over only after a format
+  CHECK_STR(segNames().empty() ? "" : segNames()[0], "/q/00000001.jl");
+  reboot();
+  CHECK_EQ(queueStats().held, 1);
+}
 
-  // empty
-  fresh();
-  mark = Serial.out.size();
-  dumpBuffer();
-  CHECK_STR(said(mark), "[dump] begin\n[dump] end, 0 readings. Nothing was deleted.\n");
+static void t_fs_lock_discipline() {
+  beginCase("fs_lock_discipline");
+  CHECK_EQ(g_fsLockViolations, 0);                    // over every case above
+  CHECK_EQ(g_fsLockDepth, 0);
+  g_fsCheckLock = true;
+  fsLock();
+  fsUnlock();
+  CHECK_EQ(g_fsLockViolations, 0);
+  LittleFS.exists("/q");                              // the detector is live
+  CHECK_EQ(g_fsLockViolations, 1);
+  g_fsLockViolations = 0;
 }
 
 static void t_canary() {
   beginCase("canary (QTEST_CANARY set): this check must fail");
-  CHECK_EQ(1 + 1, 3);
+  CHECK_EQ(1, 2);
 }
 
 int main() {
-  t_order();
-  t_link_down();
-  t_caps();
-  t_cursor_every_5();
-  t_reboot();
-  t_http();
-  t_min_free();
-  t_short_write();
-  t_torn();
-  t_mark();
-  t_legacy();
-  t_dump();
+  t_append_then_batch_order();
+  t_ack_moves_window();
+  t_acked_kept_until_space_needed();
+  t_resend_from_reopens_acked();
+  t_full_drops_acked_before_unacked();
+  t_torn_tail_skipped_and_counted();
+  t_batch_respects_cap_3600();
+  t_power_cut_fuzz_no_loss();
+  t_stale_ack_after_segment_reuse();
+  t_one_bad_record_never_wedges();
+  t_short_write_append_fails_cleanly();
+  t_append_rejects_bad_input();
+  t_ack_file_tolerant();
+  t_rollover_600_readings();
+  t_foreign_files_ignored();
+  t_format();
+  t_fs_lock_discipline();
   if (getenv("QTEST_CANARY")) t_canary();
-  printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+  printf("queue_host_test: %d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

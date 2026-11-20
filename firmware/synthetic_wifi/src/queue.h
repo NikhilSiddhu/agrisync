@@ -1,410 +1,549 @@
 #pragma once
 /*
- * The flash queue of readings that could not be sent (firmware 1.5.0).
+ * The 1.7 flash queue: every reading is written here first, and stays until
+ * the space is needed, sent or not. The server says how far it has stored
+ * (ack_through); the queue sends what lies above that, oldest first.
  *
- * A row of segment files, /q/00000001.jl, /q/00000002.jl ..., each up to
- * SEG_BYTES, and a cursor: the segment and byte offset of the next unsent
- * line, saved in /q/cursor. Sending moves the cursor; a segment is deleted
- * once every line in it is sent. Nothing is ever copied, so draining needs
- * no free space, and a power cut mid-drain re-sends at most a few lines,
- * which the server recognises and stores once.
+ *   queueBegin()                    at boot, after LittleFS.begin(); rebuilds RAM from flash
+ *   queueAppend(json, seq)          the reading, written before anything tries to send it
+ *   queueBuildBatch(out, cap, n,..) "[json,json]": up to n of the oldest unacked records
+ *   queueOnAck(ackThrough)          after a 2xx with ack_through
+ *   queueResendFrom(seq)            the server lost readings (a Pi restore): send >= seq again
+ *   queueStats()                    counts for the heartbeat; oldestSeq tells the server how far back
+ *   queueFormat()                   the desk flash only: empties the queue and its counters
  *
- * Kept apart from main.cpp so it can be compiled and tested on a computer
- * (firmware/synthetic_wifi/test/queue_host_test.cpp) against a stand-in
- * filesystem. It needs from the sketch:
+ * On flash, all under /q:
+ *   %08lu.jl   64 KB segments of record lines, "%08x\t<json>\n" (record.h). Seqs
+ *              rise through a segment and from one segment to the next.
+ *   ack        "<ackThrough>\n", written only by an ack or a resend.
+ * In NVS ("ps17"): q_seg, the last segment number used; q_dra / q_dru, the
+ * dropped_acked / dropped_unacked counts.
+ *
+ * Crash safety (littlefs commits a file on close and renames atomically; the
+ * host shim tears writes harder than that, and the tests cut the power at
+ * every step):
+ *   - No position is ever persisted. Where to read from is worked out in RAM
+ *     from the ack and the records themselves, so a stale ack can only re-send
+ *     (the server drops duplicates on UNIQUE(device_id, seq)), never skip.
+ *   - F1: a segment number is used once per format. The number is saved to NVS
+ *     before its file is created, and boot takes the higher of NVS and the
+ *     highest file left, so neither a lost NVS nor every segment deleted brings
+ *     an old number back.
+ *   - A torn or corrupt line fails its CRC and is skipped and counted
+ *     (skipped); an append never goes after torn bytes (a new segment starts).
+ *   - /q/ack is written to ack.tmp and renamed over. A cut leaves the old value
+ *     (more is sent again); a damaged or odd file reads as 0 (all resent).
+ *   - F2: the queue never skips a valid record by itself. A record the server
+ *     refuses is isolated by the sketch sending singly (maxRecords 1); the
+ *     server quarantines it and acks past it.
+ *   - Free space is kept >= Q_MIN_FREE before each append by deleting whole
+ *     segments, oldest first, never the newest. Seqs rise with the segments, so
+ *     acked ones go first; an unacked record lost this way is counted in
+ *     dropped_unacked, saved before the delete (a cut can only over-count).
+ *
+ * Every public function takes fsLock() once (the firmware's filesystem mutex,
+ * not recursive); the helpers below run with it held. No heap, no String.
  */
-int  sendBody(const String &body, bool quiet = false);   // HTTP status, or < 0 if the link failed
-bool linkUp();                                           // is there a way home right now
-void queueIdle();                                        // called between sends
-
-/* Batches (1.6.0). With QUEUE_BATCH above 1 the queue drains up to that many
-   readings per request, as one JSON array, to /readings/batch; the sketch
-   then also provides
-       int sendBatch(const String &jsonArray);
-   qBatch can be lowered at run time (the Pi's config key b); 1 sends one at
-   a time, exactly as 1.5.0 did. Left at 1, none of this is compiled. */
-#ifndef QUEUE_BATCH
-#define QUEUE_BATCH 1
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#if __has_include(<LittleFS.h>)
+#include <LittleFS.h>
 #endif
-#if QUEUE_BATCH > 1
-int sendBatch(const String &body);
-int qBatch = QUEUE_BATCH;
-static const size_t BATCH_MAX_BYTES = 3600;      // under the 4 KB the modem carries cleanly in one write
-static const int    MAX_BATCHES_PER_LOOP = 8;    // ~100 readings, inside the same 90 s budget
-#endif
+#include "record.h"
 
-// ---------- queue ----------
-static const char  *Q_DIR       = "/q";
-static const char  *Q_CURSOR    = "/q/cursor";
-static const char  *LEGACY_OLD  = "/buf.jsonl";      // where 1.4.0 kept its buffer
-static const char  *LEGACY      = "/legacy.jsonl";   // kept, never sent
-static const size_t SEG_BYTES   = 64UL * 1024UL;     // ~220 readings, ~18 h at 5 min
-static const size_t MIN_FREE    = 96UL * 1024UL;     // room LittleFS needs to work
-static const int    MAX_FLUSH_PER_LOOP = 20;         // do not stall the cycle
-static const unsigned long FLUSH_BUDGET_MS = 90UL * 1000UL;
+void fsLock();
+void fsUnlock();
 
-// The queue, in RAM: segments qHead..qTail, the next unsent line at byte
-// qPos of segment qHead, and how many lines are waiting.
-uint32_t qHead = 1, qTail = 1, qPos = 0;
-int32_t  qCount = 0;
-int32_t  legacyCount = 0;
+static const uint32_t Q_SEG_BYTES = 64UL * 1024;
+static const size_t Q_MIN_FREE = 96UL * 1024;
+static const size_t Q_BLOCK = 4096;                         // littlefs block: a write can take one more
+static const size_t Q_BATCH_MAX_BYTES = 3600;
+static const size_t Q_MAX_JSON = Q_BATCH_MAX_BYTES - 3;     // the largest record still fits a batch alone
+static const size_t Q_LINE_MAX = Q_MAX_JSON + 10;           // 8 hex, TAB, json, LF
+static const int Q_MAX_SEGS = 128;                          // a full partition of 4 KB segments is ~330
+static const char *const Q_DIR = "/q";
+static const char *const Q_ACK = "/q/ack";
+static const char *const Q_ACK_TMP = "/q/ack.tmp";
+static const char *const Q_NVS = "ps17";
 
-// ============================ queue ============================
-/*
- * Readings that could not be sent wait here, oldest first.
- *
- * A row of segment files, /q/00000001.jl, /q/00000002.jl ..., each up to
- * SEG_BYTES, and a cursor: the segment and byte offset of the next unsent
- * line, saved in /q/cursor. Sending moves the cursor. A segment is deleted
- * once every line in it is sent. Nothing is ever copied, so draining needs
- * no free space, and a power cut mid-drain re-sends at most a few lines,
- * which the server recognises and stores once.
- *
- * When flash runs short the oldest segment is dropped: about a day of the
- * oldest readings, where 1.4.0 tried to copy half the buffer, could not fit
- * the copy, and deleted the buffer anyway.
- */
-static String segPath(uint32_t n) {
-  char buf[24];
-  snprintf(buf, sizeof(buf), "/q/%08lu.jl", (unsigned long)n);
-  return String(buf);
+struct QueueStats {
+  uint32_t unacked, held, dropped_acked, dropped_unacked;
+  uint32_t oldestSeq, newestSeq;   // of the records held (newest: the highest ever taken)
+  uint32_t skipped;                // torn or corrupt lines in the segments held
+};
+
+// ------------------------------------------------------------ RAM state
+struct QSeg { uint32_t num, firstSeq, lastSeq, bytes, records, bad; };
+
+static QSeg qSegs[Q_MAX_SEGS];       // oldest first
+static int qNSeg = 0;
+static uint32_t qAck = 0, qNewest = 0, qSegNext = 1, qUnacked = 0, qSkipped = 0;
+static uint32_t qDropAcked = 0, qDropUnacked = 0;
+static bool qTailTorn = false;       // the last segment ends in a torn line
+static int qHintSeg = 0;             // where the first unacked record starts, or the end
+static uint32_t qHintPos = 0;
+static char qLine[Q_LINE_MAX + 1];
+static uint8_t qChunk[256];
+
+struct QLock {
+  QLock() { fsLock(); }
+  ~QLock() { fsUnlock(); }
+  QLock(const QLock &) = delete;
+  QLock &operator=(const QLock &) = delete;
+};
+
+// ------------------------------------------------------------ helpers (lock held)
+static void qSegPath(char *out, size_t cap, uint32_t num) { snprintf(out, cap, "/q/%08lu.jl", (unsigned long)num); }
+
+static const char *qBase(const char *name) {
+  const char *s = strrchr(name, '/');
+  return s ? s + 1 : name;
 }
 
-static size_t freeBytes() {
-  size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
-  return used < total ? total - used : 0;
-}
-
-/* Newlines in a file from a byte offset: fast block reads, no Strings. */
-static int32_t countLines(const char *path, uint32_t from) {
-  File f = LittleFS.open(path, "r");
-  if (!f) return 0;
-  if (from) f.seek(from);
-  uint8_t buf[256];
-  int32_t n = 0;
-  for (;;) {
-    int got = f.read(buf, sizeof(buf));
-    if (got <= 0) break;
-    for (int i = 0; i < got; i++) if (buf[i] == '\n') n++;
+// "%08lu.jl" exactly.
+static bool qSegName(const char *name, uint32_t *num) {
+  const char *b = qBase(name);
+  if (strlen(b) != 11 || strcmp(b + 8, ".jl") != 0) return false;
+  uint32_t v = 0;
+  for (int i = 0; i < 8; i++) {
+    if (b[i] < '0' || b[i] > '9') return false;
+    v = v * 10 + (uint32_t)(b[i] - '0');
   }
-  f.close();
-  return n;
-}
-
-static void cursorSave() {
-  File f = LittleFS.open(Q_CURSOR, "w");
-  if (!f) return;
-  f.printf("%lu %lu\n", (unsigned long)qHead, (unsigned long)qPos);
-  f.close();
-}
-
-static void cursorLoad() {
-  qPos = 0;
-  File f = LittleFS.open(Q_CURSOR, "r");
-  if (!f) return;
-  String s = f.readStringUntil('\n');
-  f.close();
-  int sp = s.indexOf(' ');
-  if (sp < 0) return;
-  uint32_t head = (uint32_t)s.substring(0, sp).toInt();
-  uint32_t pos  = (uint32_t)s.substring(sp + 1).toInt();
-  if (head != qHead) return;              // that segment is gone: start the next at its top
-  File seg = LittleFS.open(segPath(qHead), "r");
-  if (!seg) return;
-  size_t size = seg.size();
-  seg.close();
-  if (pos <= size) qPos = pos;
-}
-
-void queueBegin() {
-  if (!LittleFS.exists(Q_DIR)) LittleFS.mkdir(Q_DIR);
-
-  if (LittleFS.exists(LEGACY_OLD) && !LittleFS.exists(LEGACY)) {
-    LittleFS.rename(LEGACY_OLD, LEGACY);
-    Serial.println("[queue] 1.4.0 readings moved to /legacy.jsonl - never sent, printed by D");
-  }
-  legacyCount = 0;
-  if (LittleFS.exists(LEGACY))     legacyCount += countLines(LEGACY, 0);
-  if (LittleFS.exists(LEGACY_OLD)) legacyCount += countLines(LEGACY_OLD, 0);
-
-  // Find the oldest and newest segment.
-  uint32_t lo = 0, hi = 0;
-  File dir = LittleFS.open(Q_DIR);
-  if (dir && dir.isDirectory()) {
-    File f = dir.openNextFile();
-    while (f) {
-      String nm = f.name();                 // bare name on core 2.x, a path on 1.x
-      int slash = nm.lastIndexOf('/');
-      if (slash >= 0) nm = nm.substring(slash + 1);
-      if (nm.endsWith(".jl")) {
-        uint32_t n = (uint32_t)nm.toInt();
-        if (n > 0 && (lo == 0 || n < lo)) lo = n;
-        if (n > hi) hi = n;
-      }
-      f.close();
-      f = dir.openNextFile();
-    }
-    dir.close();
-  }
-  if (lo) { qHead = lo; qTail = hi; } else { qHead = qTail = 1; }
-  cursorLoad();
-
-  qCount = 0;
-  for (uint32_t n = qHead; n <= qTail; n++) {
-    String p = segPath(n);
-    if (LittleFS.exists(p)) qCount += countLines(p.c_str(), n == qHead ? qPos : 0);
-  }
-  Serial.printf("[queue] %ld waiting, %u KB of flash free\n", (long)qCount, (unsigned)(freeBytes() / 1024));
-  if (legacyCount) {
-    Serial.printf("[queue] %ld readings from 1.4.0 kept aside. Dump them with D, then C and Y to free the space.\n",
-                  (long)legacyCount);
-  }
-}
-
-static void dropOldestSegment() {
-  String p = segPath(qHead);
-  int32_t lost = LittleFS.exists(p) ? countLines(p.c_str(), qPos) : 0;
-  LittleFS.remove(p);
-  qHead++;
-  qPos = 0;
-  qCount -= lost;
-  if (qCount < 0) qCount = 0;
-  cursorSave();
-  Serial.printf("[queue] flash short: dropped the %ld oldest readings\n", (long)lost);
-}
-
-/* A short write (flash full) or a cut leaves a line with no newline. */
-static bool endsWithNewline(const String &p) {
-  if (!LittleFS.exists(p)) return true;
-  File f = LittleFS.open(p, "r");
-  if (!f) return true;
-  uint8_t c = '\n';
-  size_t n = f.size();
-  if (n) { f.seek(n - 1); f.read(&c, 1); }
-  f.close();
-  return c == '\n';
-}
-
-void queuePush(const String &body) {
-  size_t need = body.length() + 1;
-  while (freeBytes() < MIN_FREE + need && qHead < qTail) dropOldestSegment();
-  if (freeBytes() < need + 8192) {
-    Serial.println("[queue] flash full - this reading is lost");
-    return;
-  }
-
-  if (!endsWithNewline(segPath(qTail))) qTail++;   // torn last line: never glue a reading onto it
-  String p = segPath(qTail);
-  File f = LittleFS.open(p, "a");
-  if (f && f.size() >= SEG_BYTES) {          // this segment is full: start the next
-    f.close();
-    qTail++;
-    p = segPath(qTail);
-    f = LittleFS.open(p, "a");
-  }
-  if (!f) { Serial.println("[queue] could not open a segment"); return; }
-  size_t wrote = f.print(body);
-  wrote += f.print('\n');
-  f.close();
-  if (wrote != need) {
-    Serial.printf("[queue] short write, %u of %u bytes - flash full?\n", (unsigned)wrote, (unsigned)need);
-    return;
-  }
-  qCount++;
-  Serial.printf("[queue] stored, %ld waiting\n", (long)qCount);
-}
-
-void queueClear() {
-  for (uint32_t n = qHead; n <= qTail; n++) LittleFS.remove(segPath(n));
-  LittleFS.remove(Q_CURSOR);
-  LittleFS.remove(LEGACY);
-  LittleFS.remove(LEGACY_OLD);
-  qHead = qTail = 1;
-  qPos = 0;
-  qCount = 0;
-  legacyCount = 0;
-  Serial.println("[clear] queue and legacy readings deleted");
-}
-
-/* Mark a line as coming from the queue, so the server knows the time it
-   arrived is not the time it was taken. */
-static void markQueued(String &line) {
-  if (line.endsWith("}") && line.indexOf("\"queued\"") < 0) {
-    line.remove(line.length() - 1);
-    line += ",\"queued\":1}";
-  }
-}
-
-static bool permanentRefusal(int code) {
-  // The server read it and will never take it: a bad line, not a bad link.
-  return code == 400 || code == 413 || code == 422;
-}
-
-#if QUEUE_BATCH > 1
-/* Up to qBatch lines of the head segment per request, as one JSON array.
-   The cursor moves past a batch only once the server has answered 2xx, so a
-   batch lost on the way is sent again whole, and the server stores each
-   reading once. Returns false if the server refused a batch outright: the
-   caller then sends those lines one at a time, and the bad one is skipped
-   alone, never the eleven good ones with it. */
-static bool queueFlushBatches(unsigned long start, int &sent) {
-  int batches = 0;
-  while (qCount > 0 && batches < MAX_BATCHES_PER_LOOP && millis() - start < FLUSH_BUDGET_MS) {
-    String p = segPath(qHead);
-    File f;
-    if (LittleFS.exists(p)) f = LittleFS.open(p, "r");
-    if (!f) {                                 // segment missing: move on
-      if (qHead < qTail) { qHead++; qPos = 0; continue; }
-      qCount = 0;
-      break;
-    }
-    if (qPos > f.size()) qPos = f.size();
-    f.seek(qPos);
-    String body = "[";
-    int n = 0;
-    int32_t lines = 0;                        // newline-ended lines consumed (what qCount counts)
-    uint32_t endPos = qPos;
-    while (n < qBatch && f.available()) {
-      uint32_t at = f.position();
-      String line = f.readStringUntil('\n');
-      uint32_t next = f.position();
-      bool counted = next - at > line.length();
-      line.trim();
-      if (line.length() < 3 || line[0] != '{' || line[line.length() - 1] != '}') {   // blank or torn: dropped with this batch
-        endPos = next;
-        if (counted) lines++;
-        continue;
-      }
-      markQueued(line);
-      if (n > 0 && body.length() + line.length() + 2 > BATCH_MAX_BYTES) break;   // starts the next batch
-      if (n > 0) body += ",";
-      body += line;
-      n++;
-      endPos = next;
-      if (counted) lines++;
-    }
-    bool atEnd = endPos >= f.size();
-    f.close();
-    if (n > 0) {
-      body += "]";
-      int code = sendBatch(body);
-      if (code >= 200 && code < 300) {
-        sent += n;
-        batches++;
-      } else if (permanentRefusal(code)) {
-        Serial.printf("[queue] server refused a batch (HTTP %d): sending it one at a time\n", code);
-        return false;
-      } else {
-        return true;                          // the link failed: everything stays for next loop
-      }
-    }
-    qPos = endPos;
-    qCount -= lines;
-    if (qCount < 0) qCount = 0;
-    cursorSave();
-    if (atEnd) {                              // segment done: delete it
-      LittleFS.remove(p);
-      qPos = 0;
-      if (qHead < qTail) qHead++;
-      else qCount = 0;
-    }
-    queueIdle();                              // keep the camera answered
-  }
+  *num = v;
   return true;
 }
-#endif
 
-/* Send what is queued, oldest first. Stops at the first failure of the link
-   and keeps the rest; a line the server refuses outright is skipped, so one
-   torn line can never block everything behind it. */
-void queueFlush() {
-  if (qCount <= 0 || !linkUp()) return;
-  unsigned long start = millis();
-  int sent = 0, skipped = 0;
-  bool stop = false;
-#if QUEUE_BATCH > 1
-  if (qBatch > 1 && queueFlushBatches(start, sent)) {
-    if (qCount < 0) qCount = 0;
-    cursorSave();
-    if (sent) Serial.printf("[queue] sent %d in batches, %ld still waiting\n", sent, (long)qCount);
-    return;
+// The first "seq": in a record: 1 to 10 digits, 1..UINT32_MAX.
+static bool qSeqOf(const char *json, size_t jlen, uint32_t *seq) {
+  static const char key[] = "\"seq\":";
+  const size_t kl = sizeof key - 1;
+  for (size_t i = 0; i + kl < jlen; i++) {
+    if (memcmp(json + i, key, kl) != 0) continue;
+    uint64_t v = 0;
+    size_t j = i + kl, d = 0;
+    while (j < jlen && json[j] >= '0' && json[j] <= '9' && d <= 10) v = v * 10 + (uint64_t)(json[j++] - '0'), d++;
+    if (!d || d > 10 || !v || v > UINT32_MAX) return false;
+    *seq = (uint32_t)v;
+    return true;
   }
-#endif
-
-  while (!stop && qCount > 0 && sent + skipped < MAX_FLUSH_PER_LOOP && millis() - start < FLUSH_BUDGET_MS) {
-    String p = segPath(qHead);
-    File f;
-    if (LittleFS.exists(p)) f = LittleFS.open(p, "r");
-    if (!f) {                                 // segment missing: move on
-      if (qHead < qTail) { qHead++; qPos = 0; continue; }
-      qCount = 0;
-      break;
-    }
-    if (qPos > f.size()) qPos = f.size();
-    f.seek(qPos);
-
-    while (!stop && sent + skipped < MAX_FLUSH_PER_LOOP && millis() - start < FLUSH_BUDGET_MS && f.available()) {
-      uint32_t at = f.position();
-      String line = f.readStringUntil('\n');
-      uint32_t next = f.position();
-      bool counted = next - at > line.length();   // ended in '\n': qCount has it (a torn tail does not)
-      line.trim();
-      if (line.length() < 3 || line[0] != '{') {                           // blank or torn
-        qPos = next;
-        if (counted && qCount > 0) qCount--;
-        continue;
-      }
-      markQueued(line);
-      int code = sendBody(line, true);
-      if (code >= 200 && code < 300) {
-        qPos = next; if (counted) qCount--; sent++;
-      } else if (permanentRefusal(code)) {
-        qPos = next; if (counted) qCount--; skipped++;
-        Serial.printf("[queue] server refused a line (HTTP %d), skipped\n", code);
-      } else {
-        stop = true;
-      }
-      if ((sent + skipped) % 5 == 0) cursorSave();
-      queueIdle();                            // keep the camera answered
-    }
-    bool atEnd = !f.available();
-    f.close();
-    if (stop) break;
-    if (atEnd) {                              // segment done: delete it
-      LittleFS.remove(p);
-      qPos = 0;
-      if (qHead < qTail) qHead++;
-      else qCount = 0;                        // that was the newest: nothing left
-    }
-  }
-  if (qCount < 0) qCount = 0;
-  cursorSave();
-  if (sent || skipped) {
-    Serial.printf("[queue] sent %d, skipped %d, %ld still waiting\n", sent, skipped, (long)qCount);
-  }
+  return false;
 }
 
-static void dumpFile(const char *path, const char *prefix, uint32_t from, int &n) {
+struct QReader { File *f; uint32_t off; size_t bpos, blen; char last; };
+
+/* The next line of the file into qLine (with its '\n', if it has one). False
+   at the end. *start: the line's offset; *fits false when it is longer than
+   any record (then *len is 0). */
+static bool qNextLine(QReader &r, uint32_t *start, size_t *len, bool *fits) {
+  *start = r.off;
+  *len = 0;
+  *fits = true;
+  bool any = false;
+  for (;;) {
+    if (r.bpos == r.blen) {
+      int n = (int)r.f->read(qChunk, sizeof qChunk);
+      if (n <= 0) break;
+      r.bpos = 0;
+      r.blen = (size_t)n;
+    }
+    char c = (char)qChunk[r.bpos++];
+    r.off++;
+    r.last = c;
+    any = true;
+    if (*fits) {
+      if (*len < Q_LINE_MAX) qLine[(*len)++] = c;
+      else *fits = false;
+    }
+    if (c == '\n') break;
+  }
+  if (!*fits) *len = 0;
+  qLine[*len] = '\0';
+  return any;
+}
+
+// Is the line in qLine a whole record? Its seq, and the json inside qLine.
+static bool qRecord(size_t len, uint32_t *seq, const char **json, size_t *jlen) {
+  const char *j;
+  size_t jl;
+  if (!len || !recordParse(qLine, len, &j, &jl) || !qSeqOf(j, jl, seq)) return false;
+  if (json) *json = j;
+  if (jlen) *jlen = jl;
+  return true;
+}
+
+static uint32_t qPrevBefore(int i) {         // the last seq held before segment i
+  for (int k = i - 1; k >= 0; k--)
+    if (qSegs[k].records) return qSegs[k].lastSeq;
+  return 0;
+}
+
+/* Walk segment i from byte `from`, counting its rising, valid records at or
+   below ack (*le) and above it (*gt); *firstGt is where the first above starts. */
+static void qWalk(int i, uint32_t from, uint32_t ack, uint32_t *le, uint32_t *gt, uint32_t *firstGt) {
+  *le = *gt = 0;
+  *firstGt = qSegs[i].bytes;
+  char path[24];
+  qSegPath(path, sizeof path, qSegs[i].num);
   File f = LittleFS.open(path, "r");
   if (!f) return;
   if (from) f.seek(from);
-  while (f.available()) {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (line.length() > 2) { Serial.print(prefix); Serial.println(line); n++; }
-    delay(2);            // let the receiver keep up
+  QReader r = {&f, from, 0, 0, '\n'};
+  uint32_t prev = qPrevBefore(i), start, q;
+  size_t len;
+  bool fits;
+  while (qNextLine(r, &start, &len, &fits)) {
+    if (!fits || !qRecord(len, &q, nullptr, nullptr) || q <= prev) continue;
+    prev = q;
+    if (q <= ack) (*le)++;
+    else if (!(*gt)++) *firstGt = start;
   }
   f.close();
 }
 
-void dumpBuffer() {
-  int n = 0;
-  Serial.println("[dump] begin");
-  if (LittleFS.exists(LEGACY))     dumpFile(LEGACY, "[legacy] ", 0, n);
-  if (LittleFS.exists(LEGACY_OLD)) dumpFile(LEGACY_OLD, "[legacy] ", 0, n);
-  for (uint32_t s = qHead; s <= qTail; s++) {
-    String p = segPath(s);
-    if (LittleFS.exists(p)) dumpFile(p.c_str(), "[payload] ", s == qHead ? qPos : 0, n);
+/* Unacked count and the read hint, from the ack. `forward`: the ack only rose,
+   so the first unacked record is at or after the old hint. */
+static void qRecount(bool forward) {
+  int oldSeg = qHintSeg;
+  uint32_t oldPos = qHintPos;
+  qUnacked = 0;
+  qHintSeg = -1;
+  for (int i = 0; i < qNSeg; i++) {
+    const QSeg &s = qSegs[i];
+    if (!s.records || s.lastSeq <= qAck) continue;
+    if (qHintSeg >= 0) { qUnacked += s.records; continue; }
+    qHintSeg = i;
+    if (s.firstSeq > qAck) {
+      qHintPos = 0;
+      qUnacked += s.records;
+    } else {
+      uint32_t le, gt;
+      qWalk(i, forward && i == oldSeg ? oldPos : 0, qAck, &le, &gt, &qHintPos);
+      qUnacked += gt;
+    }
   }
-  Serial.printf("[dump] end, %d readings. Nothing was deleted.\n", n);
+  if (qHintSeg < 0) {                        // all acked: the end, where the next append lands
+    qHintSeg = qNSeg ? qNSeg - 1 : 0;
+    qHintPos = qNSeg ? qSegs[qNSeg - 1].bytes : 0;
+  }
+}
+
+static void qPutDropped(uint32_t acked, uint32_t unacked) {
+  Preferences p;
+  if (!p.begin(Q_NVS, false)) return;
+  p.putUInt("q_dru", unacked);
+  p.putUInt("q_dra", acked);
+  p.end();
+}
+
+// Delete the oldest segment, counting what it held. False if it could not be deleted.
+static bool qDropOldest() {
+  const QSeg &s = qSegs[0];
+  uint32_t le = 0, gt = 0, pos;
+  if (s.records) {
+    if (s.lastSeq <= qAck) le = s.records;
+    else if (s.firstSeq > qAck) gt = s.records;
+    else qWalk(0, 0, qAck, &le, &gt, &pos);
+  }
+  if (le || gt) qPutDropped(qDropAcked + le, qDropUnacked + gt);   // before: a cut can only over-count
+  char path[24];
+  qSegPath(path, sizeof path, s.num);
+  if (!LittleFS.remove(path) && LittleFS.exists(path)) {
+    if (le || gt) qPutDropped(qDropAcked, qDropUnacked);
+    return false;
+  }
+  qDropAcked += le;
+  qDropUnacked += gt;
+  qSkipped -= s.bad < qSkipped ? s.bad : qSkipped;
+  memmove(qSegs, qSegs + 1, sizeof(QSeg) * (size_t)(qNSeg - 1));
+  qNSeg--;
+  qRecount(false);
+  return true;
+}
+
+static size_t qFree() {
+  size_t t = LittleFS.totalBytes(), u = LittleFS.usedBytes();
+  return t > u ? t - u : 0;
+}
+
+// Room for a line of `len` bytes with Q_MIN_FREE still free after it.
+static void qMakeRoom(size_t len) {
+  while (qNSeg > 1 && qFree() < Q_MIN_FREE + len + Q_BLOCK)
+    if (!qDropOldest()) break;
+}
+
+// A new last segment. Its number is saved first: never used twice (F1).
+static bool qNewSeg() {
+  if (qNSeg == Q_MAX_SEGS && !qDropOldest()) return false;
+  uint32_t n = qSegNext++;
+  Preferences p;
+  if (p.begin(Q_NVS, false)) {               // if NVS fails, the files still set the floor at boot
+    p.putUInt("q_seg", n);
+    p.end();
+  }
+  qSegs[qNSeg++] = QSeg{n, 0, 0, 0, 0, 0};
+  qTailTorn = false;
+  return true;
+}
+
+static bool qWriteAck(uint32_t v) {
+  char b[16];
+  int n = snprintf(b, sizeof b, "%lu\n", (unsigned long)v);
+  File f = LittleFS.open(Q_ACK_TMP, "w");
+  if (!f) return false;
+  size_t w = f.write((const uint8_t *)b, (size_t)n);
+  f.close();
+  return w == (size_t)n && LittleFS.rename(Q_ACK_TMP, Q_ACK);
+}
+
+// Strictly "<1 to 10 digits>\n"; anything else is torn or foreign and reads as 0.
+static uint32_t qReadAck() {
+  File f = LittleFS.open(Q_ACK, "r");
+  if (!f) return 0;
+  char b[16];
+  int n = (int)f.read((uint8_t *)b, sizeof b);
+  f.close();
+  if (n < 2 || n > 11 || b[n - 1] != '\n') return 0;
+  uint64_t v = 0;
+  for (int i = 0; i < n - 1; i++) {
+    if (b[i] < '0' || b[i] > '9') return 0;
+    v = v * 10 + (uint64_t)(b[i] - '0');
+  }
+  return v > UINT32_MAX ? 0 : (uint32_t)v;
+}
+
+static void qReset() {
+  qNSeg = 0;
+  qAck = qNewest = qUnacked = qSkipped = qDropAcked = qDropUnacked = 0;
+  qSegNext = 1;
+  qTailTorn = false;
+  qHintSeg = 0;
+  qHintPos = 0;
+}
+
+// Keep the segment numbers sorted, and the newest Q_MAX_SEGS of them.
+static void qIndexSeg(uint32_t num) {
+  int at = qNSeg;
+  while (at > 0 && qSegs[at - 1].num > num) at--;
+  if (qNSeg == Q_MAX_SEGS) {
+    if (at == 0) return;
+    memmove(qSegs, qSegs + 1, sizeof(QSeg) * (size_t)(at - 1));
+    at--;
+  } else {
+    memmove(qSegs + at + 1, qSegs + at, sizeof(QSeg) * (size_t)(qNSeg - at));
+    qNSeg++;
+  }
+  qSegs[at] = QSeg{num, 0, 0, 0, 0, 0};
+}
+
+// ------------------------------------------------------------ the API
+inline void queueBegin() {
+  QLock lock;
+  qReset();
+  if (!LittleFS.exists(Q_DIR)) LittleFS.mkdir(Q_DIR);
+  uint32_t maxNum = 0;
+  File d = LittleFS.open(Q_DIR);
+  if (d && d.isDirectory()) {
+    for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+      uint32_t num;
+      bool seg = qSegName(f.name(), &num);
+      f.close();
+      if (!seg) continue;                    // ack, ack.tmp, anything else: not ours to judge
+      if (num > maxNum) maxNum = num;
+      qIndexSeg(num);
+    }
+  }
+  if (d) d.close();
+
+  uint32_t prev = 0;
+  for (int i = 0; i < qNSeg; i++) {
+    QSeg &s = qSegs[i];
+    char path[24];
+    qSegPath(path, sizeof path, s.num);
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    s.bytes = (uint32_t)f.size();
+    QReader r = {&f, 0, 0, 0, '\n'};
+    uint32_t start, q;
+    size_t len;
+    bool fits;
+    while (qNextLine(r, &start, &len, &fits)) {
+      if (fits && qRecord(len, &q, nullptr, nullptr) && q > prev) {
+        if (!s.records++) s.firstSeq = q;
+        s.lastSeq = prev = q;
+      } else {
+        s.bad++;
+      }
+    }
+    f.close();
+    qSkipped += s.bad;
+    if (i == qNSeg - 1) qTailTorn = r.last != '\n';
+  }
+  qNewest = prev;
+
+  uint32_t lastNum = 0;
+  Preferences p;
+  if (p.begin(Q_NVS, true)) {
+    lastNum = p.getUInt("q_seg", 0);
+    qDropAcked = p.getUInt("q_dra", 0);
+    qDropUnacked = p.getUInt("q_dru", 0);
+    p.end();
+  }
+  qSegNext = (lastNum > maxNum ? lastNum : maxNum) + 1;
+
+  qAck = qReadAck();
+  if (qAck > qNewest) qAck = qNewest;
+  qRecount(false);
+}
+
+/* json must hold "seq":<seq>, above every seq the queue has taken, with no raw
+   newline and at most Q_MAX_JSON bytes. False if refused or not written whole
+   (a short write leaves a torn line, skipped; the next append starts a segment). */
+inline bool queueAppend(const char *json, uint32_t seq) {
+  QLock lock;
+  if (!json || !seq || seq <= qNewest) return false;
+  size_t jl = strnlen(json, Q_MAX_JSON + 1);
+  uint32_t named;
+  if (!jl || jl > Q_MAX_JSON || memchr(json, '\n', jl) || !qSeqOf(json, jl, &named) || named != seq) return false;
+  size_t len = jl + 10;
+  qMakeRoom(len);
+  if ((!qNSeg || qTailTorn || qSegs[qNSeg - 1].bytes + len > Q_SEG_BYTES) && !qNewSeg()) return false;
+  if (recordLine(json, qLine, sizeof qLine) != len) return false;
+  QSeg &t = qSegs[qNSeg - 1];
+  char path[24];
+  qSegPath(path, sizeof path, t.num);
+  File f = LittleFS.open(path, "a");
+  if (!f) return false;
+  size_t w = f.write((const uint8_t *)qLine, len);
+  f.close();
+  t.bytes += (uint32_t)w;
+  if (w != len) {
+    if (w) {
+      qTailTorn = true;
+      t.bad++;
+      qSkipped++;
+    }
+    return false;
+  }
+  if (!t.records++) t.firstSeq = seq;
+  t.lastSeq = qNewest = seq;
+  qUnacked++;
+  return true;
+}
+
+/* "[json,json,...]" of up to maxRecords of the oldest unacked records, in at
+   most cap bytes with the NUL. Returns the count; 0 with "[]" when there is
+   nothing to send (or cap cannot take the next record). firstSeq/lastSeq: the
+   first and last seq in it, 0 if none. */
+inline int queueBuildBatch(char *out, size_t cap, uint8_t maxRecords, uint32_t *firstSeq, uint32_t *lastSeq) {
+  QLock lock;
+  if (firstSeq) *firstSeq = 0;
+  if (lastSeq) *lastSeq = 0;
+  if (!out || !cap) return 0;
+  out[0] = '\0';
+  if (cap < 3) return 0;
+  size_t n = 0;
+  out[n++] = '[';
+  int count = 0;
+  uint32_t prev = qAck;
+  bool full = false;
+  for (int i = qHintSeg; qUnacked && i < qNSeg && count < maxRecords && !full; i++) {
+    const QSeg &s = qSegs[i];
+    if (!s.records || s.lastSeq <= prev) continue;
+    char path[24];
+    qSegPath(path, sizeof path, s.num);
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    uint32_t from = i == qHintSeg ? qHintPos : 0;
+    if (from) f.seek(from);
+    QReader r = {&f, from, 0, 0, '\n'};
+    uint32_t start, q;
+    size_t len, jl;
+    bool fits;
+    const char *j;
+    while (count < maxRecords && qNextLine(r, &start, &len, &fits)) {
+      if (!fits || !qRecord(len, &q, &j, &jl) || q <= prev) continue;
+      if (n + (count ? 1 : 0) + jl + 2 > cap) { full = true; break; }   // + ']' and the NUL
+      if (count) out[n++] = ',';
+      memcpy(out + n, j, jl);
+      n += jl;
+      prev = q;
+      if (!count && firstSeq) *firstSeq = q;
+      if (lastSeq) *lastSeq = q;
+      count++;
+    }
+    f.close();
+  }
+  out[n++] = ']';
+  out[n] = '\0';
+  return count;
+}
+
+/* The server has stored everything up to ackThrough. Clamped to the newest
+   record; written only when it changes. A lower value re-opens records (the
+   safe direction). */
+inline void queueOnAck(uint32_t ackThrough) {
+  QLock lock;
+  if (ackThrough > qNewest) ackThrough = qNewest;
+  if (ackThrough == qAck) return;
+  bool forward = ackThrough > qAck;
+  qAck = ackThrough;
+  qWriteAck(qAck);                           // if it fails, a reboot re-sends from the old ack
+  qRecount(forward);
+}
+
+/* Records >= seq are unacked again, as far as they are still held (records
+   older than queueStats().oldestSeq are gone). 0 re-opens everything. */
+inline void queueResendFrom(uint32_t seq) {
+  QLock lock;
+  uint32_t to = seq ? seq - 1 : 0;
+  if (to >= qAck) return;
+  qAck = to;
+  qWriteAck(qAck);
+  qRecount(false);
+}
+
+inline QueueStats queueStats() {
+  QLock lock;
+  QueueStats st = {};
+  st.unacked = qUnacked;
+  for (int i = 0; i < qNSeg; i++) {
+    st.held += qSegs[i].records;
+    if (!st.oldestSeq && qSegs[i].records) st.oldestSeq = qSegs[i].firstSeq;
+  }
+  st.dropped_acked = qDropAcked;
+  st.dropped_unacked = qDropUnacked;
+  st.newestSeq = qNewest;
+  st.skipped = qSkipped;
+  return st;
+}
+
+/* Everything in /q and the queue's NVS keys. For the desk flash, before the
+   box goes out: segment numbers start again at 1 only here. */
+inline void queueFormat() {
+  QLock lock;
+  static char names[16][32];
+  for (int pass = 0; pass < 10000; pass++) {           // a pass removes up to 16 files
+    int n = 0;
+    File d = LittleFS.open(Q_DIR);
+    if (!d || !d.isDirectory()) break;
+    for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+      const char *b = qBase(f.name());
+      if (n < 16 && strlen(b) < sizeof names[0] - 4) snprintf(names[n++], sizeof names[0], "%s/%s", Q_DIR, b);
+      f.close();
+      if (n == 16) break;
+    }
+    d.close();
+    int removed = 0;
+    for (int k = 0; k < n; k++) removed += LittleFS.remove(names[k]) ? 1 : 0;
+    if (!removed) break;
+  }
+  Preferences p;
+  if (p.begin(Q_NVS, false)) {
+    p.remove("q_seg");
+    p.remove("q_dra");
+    p.remove("q_dru");
+    p.end();
+  }
+  qReset();
 }

@@ -6,6 +6,16 @@
  * The filesystem lives in memory and counts space the way LittleFS does on
  * the board's 1.4 MB partition: whole 4 KB blocks, two of them for its own
  * metadata, so the queue's "flash is short" paths can be exercised.
+ *
+ * Power cuts: set g_fs.cutAfterOps = n and the (n+1)-th change to flash or NVS
+ * (open for write, write, remove, rename, mkdir, NVS put/remove) throws
+ * PowerCut instead. A cut write first stores a prefix of 0..all of its bytes,
+ * as a torn write; the other changes are cut before they happen.
+ *
+ * fsLock()/fsUnlock() are the firmware's filesystem mutex. Here they do
+ * nothing, except that with g_fsCheckLock set every filesystem call made
+ * without the lock held, a nested fsLock() (the firmware's mutex is not
+ * recursive) or an unbalanced fsUnlock() adds one to g_fsLockViolations.
  */
 #include <cstdarg>
 #include <cstdint>
@@ -70,8 +80,35 @@ struct FsState {
   size_t total = 0x160000;              // the default partition on an esp32dev
   size_t blockSize = 4096;
   int failWritesAfter = -1;             // >= 0: bytes still writable before "flash full"
+  long cutAfterOps = -1;                // >= 0: changes still allowed before the power cut
+  uint32_t tearSeed = 1;                // picks how much of a cut write lands
 };
 static FsState g_fs;
+
+struct PowerCut {};
+
+// True when this change is the one the power cut lands on.
+inline bool shimCutNow() {
+  if (g_fs.cutAfterOps < 0) return false;
+  if (g_fs.cutAfterOps == 0) { g_fs.cutAfterOps = -1; return true; }
+  g_fs.cutAfterOps--;
+  return false;
+}
+
+static int  g_fsLockDepth = 0;
+static bool g_fsCheckLock = false;
+static int  g_fsLockViolations = 0;
+inline void fsLock() {
+  if (g_fsCheckLock && g_fsLockDepth > 0) g_fsLockViolations++;
+  g_fsLockDepth++;
+}
+inline void fsUnlock() {
+  if (g_fsCheckLock && g_fsLockDepth <= 0) g_fsLockViolations++;
+  if (g_fsLockDepth > 0) g_fsLockDepth--;
+}
+inline void shimFsTouch() {
+  if (g_fsCheckLock && g_fsLockDepth <= 0) g_fsLockViolations++;
+}
 
 class File {
  public:
@@ -84,11 +121,12 @@ class File {
 
   operator bool() const { return open; }
   std::string &data() { return g_fs.files[path]; }
-  size_t size() { return open && !dir ? data().size() : 0; }
-  bool seek(size_t p) { pos = p; return true; }
+  size_t size() { shimFsTouch(); return open && !dir ? data().size() : 0; }
+  bool seek(size_t p) { shimFsTouch(); pos = p; return true; }
   size_t position() const { return pos; }
-  int available() { return open && !dir && pos < data().size() ? (int)(data().size() - pos) : 0; }
+  int available() { shimFsTouch(); return open && !dir && pos < data().size() ? (int)(data().size() - pos) : 0; }
   int read(uint8_t *buf, size_t n) {
+    shimFsTouch();
     if (!available()) return 0;
     size_t k = std::min(n, data().size() - pos);
     memcpy(buf, data().data() + pos, k);
@@ -105,7 +143,14 @@ class File {
     return String(out);
   }
   size_t write(const char *p, size_t n) {
+    shimFsTouch();
     if (!open || mode == "r") return 0;
+    if (shimCutNow()) {                                  // a torn write, then the lights go out
+      g_fs.tearSeed = g_fs.tearSeed * 1103515245u + 12345u;
+      size_t k = (size_t)((g_fs.tearSeed >> 8) % (n + 1));
+      write(p, k);
+      throw PowerCut();
+    }
     if (g_fs.failWritesAfter >= 0) {
       size_t k = std::min(n, (size_t)g_fs.failWritesAfter);
       g_fs.failWritesAfter -= (int)k;
@@ -118,6 +163,7 @@ class File {
     pos += n;
     return n;
   }
+  size_t write(const uint8_t *p, size_t n) { return write((const char *)p, n); }   // the Arduino signature
   size_t print(const String &x) { return write(x.s.data(), x.s.size()); }
   size_t print(const char *x) { return write(x, strlen(x)); }
   size_t print(char c) { return write(&c, 1); }
@@ -126,7 +172,7 @@ class File {
     va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     return write(buf, n > 0 ? (size_t)n : 0);
   }
-  void close() { open = false; }
+  void close() { shimFsTouch(); open = false; }
   const char *name() const { size_t sl = path.rfind('/'); return path.c_str() + (sl == std::string::npos ? 0 : sl + 1); }
   bool isDirectory() const { return dir; }
   File openNextFile();
@@ -135,9 +181,10 @@ class File {
 class LittleFSShim {
  public:
   bool begin(bool) { return true; }
-  bool exists(const char *p) { return g_fs.files.count(p) || g_fs.dirs.count(p); }
+  bool exists(const char *p) { shimFsTouch(); return g_fs.files.count(p) || g_fs.dirs.count(p); }
   bool exists(const String &p) { return exists(p.c_str()); }
   File open(const char *p, const char *mode = "r") {
+    shimFsTouch();
     File f;
     std::string path(p);
     if (g_fs.dirs.count(path)) {
@@ -151,23 +198,36 @@ class LittleFSShim {
     }
     std::string m(mode);
     if (m == "r" && !g_fs.files.count(path)) return f;
+    if (m != "r" && shimCutNow()) throw PowerCut();
     if (m == "w") g_fs.files[path] = "";
     if (m == "a" && !g_fs.files.count(path)) g_fs.files[path] = "";
     f.path = path; f.mode = m; f.open = true; f.pos = 0;
     return f;
   }
   File open(const String &p, const char *mode = "r") { return open(p.c_str(), mode); }
-  bool remove(const char *p) { return g_fs.files.erase(p) > 0; }
+  bool remove(const char *p) {
+    shimFsTouch();
+    if (shimCutNow()) throw PowerCut();
+    return g_fs.files.erase(p) > 0;
+  }
   bool remove(const String &p) { return remove(p.c_str()); }
-  bool rename(const char *a, const char *b) {
+  bool rename(const char *a, const char *b) {                // atomic, replaces b (as littlefs)
+    shimFsTouch();
+    if (shimCutNow()) throw PowerCut();
     if (!g_fs.files.count(a)) return false;
     g_fs.files[b] = g_fs.files[a];
     g_fs.files.erase(a);
     return true;
   }
-  bool mkdir(const char *p) { g_fs.dirs.insert(p); return true; }
-  size_t totalBytes() { return g_fs.total; }
+  bool mkdir(const char *p) {
+    shimFsTouch();
+    if (shimCutNow()) throw PowerCut();
+    g_fs.dirs.insert(p);
+    return true;
+  }
+  size_t totalBytes() { shimFsTouch(); return g_fs.total; }
   size_t usedBytes() {
+    shimFsTouch();
     size_t blocks = 2;                                  // superblock and root directory
     for (auto &kv : g_fs.files) blocks += (kv.second.size() + g_fs.blockSize - 1) / g_fs.blockSize + 0;
     return blocks * g_fs.blockSize;
@@ -176,6 +236,7 @@ class LittleFSShim {
 static LittleFSShim LittleFS;
 
 inline File File::openNextFile() {
+  shimFsTouch();
   File f;
   if (!dir || listIndex >= listing.size()) return f;
   f.path = listing[listIndex++];
@@ -194,6 +255,7 @@ inline File File::openNextFile() {
  *                            full NVS partition does
  *   g_nvsWrites              number of successful put and remove calls, so a test
  *                            can check how often the firmware writes flash
+ *   g_fs.cutAfterOps         a power cut can land on a put or remove too (before it)
  */
 static std::map<std::string, std::string> g_nvs;
 static bool g_nvsFailWrites = false;
@@ -224,7 +286,9 @@ class Preferences {
   size_t putString(const char *k, const String &v) { return put(k, v.s) ? v.s.size() : 0; }
   size_t putString(const char *k, const char *v) { return putString(k, String(v)); }
   bool remove(const char *k) {
-    if (!open_ || ro_ || g_nvsFailWrites || !g_nvs.erase(full(k))) return false;
+    if (!open_ || ro_ || g_nvsFailWrites) return false;
+    if (shimCutNow()) throw PowerCut();
+    if (!g_nvs.erase(full(k))) return false;
     g_nvsWrites++;
     return true;
   }
@@ -235,6 +299,7 @@ class Preferences {
   std::string full(const char *k) const { return ns_ + "/" + k; }
   bool put(const char *k, const std::string &v) {
     if (!open_ || ro_ || g_nvsFailWrites) return false;
+    if (shimCutNow()) throw PowerCut();
     g_nvs[full(k)] = v;
     g_nvsWrites++;
     return true;
