@@ -65,7 +65,7 @@
             "s1": 12000,
             "s2": 11800,
             "s3": 11500,
-            "ota": 1
+            "ota_enabled": 1
           },
           "reason": "test",
           "signed_at": {
@@ -81,15 +81,15 @@
     "path": "/api/v1/sensors/readings/batch",
     "headers": {
       "Content-Type": "application/json",
-      "X-Sig": "1795586400.479da9a56937275aedab718f80eb962bbed0652f88f10b5f14327f0e88c9a5ce"
+      "X-Sig": "1795586400.907da56b5a843724b8ca2a6abac7c40edf64bdcc59365646be8cf86f10aba80a"
     },
-    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"ntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795584060,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"1.7.0\",\"idf\":\"5.3.1\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"buffered_count\":0,\"ota_state\":null}]"
+    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795584060,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":5,\"q_unacked\":0,\"ota_state\":null}]"
   },
   "expect": {
     "status": 200,
     "json": {
       "settings": {
-        "body": "seq=6;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota=1",
+        "body": "seq=6;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1",
         "seq": 6,
         "sig": {
           "$verifies_body_with": "settings.pub.pem"

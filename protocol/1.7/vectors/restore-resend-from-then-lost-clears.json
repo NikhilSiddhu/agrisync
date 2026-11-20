@@ -1,0 +1,91 @@
+{
+  "id": "restore-resend-from-then-lost-clears",
+  "kind": "http",
+  "description": "After a restore the server asks for 41: the box sends what it still holds (43, 44), declares 41..42 lost, and resend_from clears",
+  "task": 5,
+  "spec": "design 7.4",
+  "now": 1795586400,
+  "device": "TEST-BOX-1",
+  "signed_with": "TEST-BOX-1@2",
+  "sig_check": "valid",
+  "state": {
+    "env": {},
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 7,
+            "seq": 40
+          },
+          "ack_through": 40,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0,
+          "resend_from": 41
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ]
+    }
+  },
+  "setup": [
+    {
+      "method": "POST",
+      "path": "/api/v1/sensors/readings/batch",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Sig": "1795586400.5e7103ada517d9986b5299135aed2ebec4812d6cd9fde4f16a2e7a230a0d16ac"
+      },
+      "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":45,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":13500,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null},{\"device_id\":\"TEST-BOX-1\",\"seq\":46,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":13800,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null},{\"device_id\":\"TEST-BOX-1\",\"seq\":47,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":14100,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null},{\"device_id\":\"TEST-BOX-1\",\"seq\":48,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":14400,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]",
+      "signed_with": "TEST-BOX-1@2",
+      "sig_check": "valid"
+    }
+  ],
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/sensors/readings/batch",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sig": "1795586400.12b887c3fbddc0c57bef990dc4c3a1464ee06d57f276d8b614753787b5206811"
+    },
+    "body": "{\"device_id\":\"TEST-BOX-1\",\"readings\":[{\"device_id\":\"TEST-BOX-1\",\"seq\":43,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":12900,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null},{\"device_id\":\"TEST-BOX-1\",\"seq\":44,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":13200,\"sampled_at\":1795586340,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}],\"lost\":[[41,42]]}"
+  },
+  "expect": {
+    "status": 200,
+    "json": {
+      "ack_through": 48,
+      "resend_from": null,
+      "missing": []
+    },
+    "json_len": {
+      "missing": 0
+    },
+    "headers": [
+      "Date"
+    ]
+  }
+}

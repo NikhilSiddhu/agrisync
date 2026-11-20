@@ -90,7 +90,21 @@ def test_at_least_40_vectors_and_every_design_17_2_case_is_present():
         "ota-state-ok", "ota-state-rolled-back", "ota-state-fail-begin",
         "ota-state-fail-chunk", "ota-state-fail-fetch", "ota-state-fail-write",
         "ota-state-fail-sha", "ota-state-fail-end", "ota-state-fail-sig",
+        # review 1
+        "auth-unsynced-ts-zero-accepted", "auth-synced-window-edge-900", "clock-skew-401-then-ts0-accepted",
+        "enum-unknown-tq-flagged-stored", "enum-unknown-ts-src-flagged-stored", "rh-overshoot-stored",
+        "photo-same-name-different-bytes", "ota-chunk-served", "ota-chunk-wrong-path-signature-401",
+        "ota-halts-release-on-firmware-regression", "ota-halts-release-on-crash-loop",
+        "ota-offer-ignores-q_unacked", "ota-offer-without-optional-fields",
+        "settings-reoffered-until-set_seq", "settings-not-reoffered-when-set_seq-current",
+        "gap-stays-missing-without-lost", "lost-advances-ack", "lost-only-batch-empty-readings",
+        "lost-above-high-water-400", "lost-object-device-mismatch-400", "lost-does-not-hide-stored",
+        "lost-then-late-reading-stored", "restore-resend-from-then-lost-clears",
+        "object-body-without-lost-400", "object-body-empty-lost-400",
     }
+    # the void-gap inference was replaced by explicit `lost` declarations
+    assert not {"ack-through-skips-void-gap-after-reboot", "ack-through-void-gap-inside-batch",
+                "restore-sends-resend-from-before-voiding", "ota-no-offer-buffer-full"} & ids
     assert required <= ids, sorted(required - ids)
 
 
@@ -124,8 +138,8 @@ def _keys():
     return out
 
 
-def _expected_header(label, ts, body):
-    return f"{ts}." + hmac.new(_keys()[label], f"{ts}.".encode() + body.encode(), hashlib.sha256).hexdigest()
+def _expected_header(label, ts, signed):
+    return f"{ts}." + hmac.new(_keys()[label], f"{ts}.".encode() + signed.encode(), hashlib.sha256).hexdigest()
 
 
 def _hmac_requests(vec):
@@ -143,7 +157,8 @@ def test_x_sig_in_every_request_is_what_the_vector_says_it_is(vec):
             assert header is not None and not re.fullmatch(r"\d+\.[0-9a-f]{64}", header)
         else:
             ts = int(header.split(".", 1)[0])
-            matches = header == _expected_header(label, ts, step["body"])
+            signed = step["path"] if step["method"] == "GET" else step["body"]   # a GET signs path + query
+            matches = header == _expected_header(label, ts, signed)
             assert matches is (check == "valid"), (vec["id"], label, check)
 
 

@@ -5,7 +5,7 @@
   "task": null,
   "spec": "design 7.4, 8.2",
   "pub": "ota-k2.pub.pem",
-  "body": "fw=1.7.1;min=1.7.0;size=812345;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=8;exp=1798178400;hw=phytoplex-a-wroom32d",
-  "sig_hex": "9568015e859e691db0459e83efca9d05072f39be7f41c5e288a08f5efc8168ee01c56f3520e0df7812d426b90b0d231ac1f557fdc9b4fcce101eb669c1205c14",
+  "body": "fw=1.7.1;min=1.7.0;size=25;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=8;exp=1798178400;hw=phytoplex-a-wroom32d",
+  "sig_hex": "04ce10f46bae3e904c1d2195b9fb01cf33ad7221cf427e77131538725ee3f89b3b1d11bca6b96194bf45cf169f6f5b89f05e599f828f3e04c0dfe4185060cc33",
   "expect": true
 }

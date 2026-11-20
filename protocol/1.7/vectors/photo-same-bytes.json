@@ -54,7 +54,7 @@
   "setup": [
     {
       "method": "POST",
-      "path": "/api/v1/photos?name=img_00062_000004.jpg&enc=b64&device=TEST-BOX-1&aec=300&agc=4&mean=118&psram=1&t=1795586340&tq=synced",
+      "path": "/api/v1/photos?device=TEST-BOX-1&name=img_00062_000004.jpg&enc=b64&aec=300&agc=4&mean=118&tries=1&psram=1",
       "headers": {
         "Content-Type": "text/plain",
         "X-Sig": "1795586400.39be43ac100dd9fca2ca85fc00719ebd551c157fefdbf0dfe5475de92ab0df11"
@@ -66,7 +66,7 @@
   ],
   "request": {
     "method": "POST",
-    "path": "/api/v1/photos?name=img_00062_000005.jpg&enc=b64&device=TEST-BOX-1&aec=300&agc=4&mean=118&psram=1&t=1795586340&tq=synced",
+    "path": "/api/v1/photos?device=TEST-BOX-1&name=img_00062_000005.jpg&enc=b64&aec=300&agc=4&mean=118&tries=1&psram=1",
     "headers": {
       "Content-Type": "text/plain",
       "X-Sig": "1795586400.39be43ac100dd9fca2ca85fc00719ebd551c157fefdbf0dfe5475de92ab0df11"

@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import (
     decode_dss_signature, encode_dss_signature)
 
-_SIG_HEX = re.compile(r"[0-9a-fA-F]{128}")
+_SIG_HEX = re.compile(r"[0-9a-f]{128}")
 
 
 def _is_printable_ascii(text: str) -> bool:
@@ -112,7 +112,7 @@ def sign_body(private_key_pem: bytes, body: str) -> str:
 
 
 def verify_body(public_key_pem: bytes, body: str, sig_hex: str) -> bool:
-    """True only for a valid r||s signature of exactly 128 hex characters.
+    """True only for a valid r||s signature of exactly 128 lower-case hex characters.
 
     Anything else (DER, wrong length, non-hex, not a string, a bad signature)
     is False and never raises. A key of the wrong type or curve is still a

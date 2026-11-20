@@ -57,9 +57,9 @@
       "path": "/api/v1/sensors/readings/batch",
       "headers": {
         "Content-Type": "application/json",
-        "X-Sig": "1795586400.8c8dc01b981c0b1621cb12ab78c2e8c4c80ce6fe493c9b344a181f93f7b2d633"
+        "X-Sig": "1795586400.24166aa68b5b0296af6fb6d88d4ac9e152df48d615d133faad5db45731af9f5b"
       },
-      "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"ntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795585800,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"1.7.0\",\"idf\":\"5.3.1\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"buffered_count\":0,\"ota_state\":null}]",
+      "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795585800,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]",
       "signed_with": "TEST-BOX-1@2",
       "sig_check": "valid"
     }
@@ -69,9 +69,9 @@
     "path": "/api/v1/sensors/readings/batch",
     "headers": {
       "Content-Type": "application/json",
-      "X-Sig": "1795586400.7b54bf6558c88a1633b0b31fedaf6023a1371cf0c5296b6ee6d275bc82a48026"
+      "X-Sig": "1795586400.05fe12d8f30d9d85f17621602b431290b02ef534c51975d89902439b509f77a7"
     },
-    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":2,\"tq\":\"none\",\"ts_src\":\"none\",\"sync_age_s\":null,\"boot\":7,\"up_s\":600,\"sampled_at\":null,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"1.7.0\",\"idf\":\"5.3.1\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"buffered_count\":0,\"ota_state\":null}]"
+    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":2,\"tq\":\"none\",\"ts_src\":\"none\",\"sync_age_s\":null,\"boot\":7,\"up_s\":600,\"sampled_at\":null,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]"
   },
   "expect": {
     "status": 200,

@@ -91,6 +91,18 @@ def test_valid_signature_reencoded_as_der_is_rejected():
     assert kv.verify_body(TEST_PUB, "v=1", der) is False
 
 
+def test_upper_case_hex_signature_is_rejected():
+    # Lower-case only: the firmware emits it and the vectors pin it. Pick a
+    # signature that has at least one letter so upper-casing changes it.
+    for n in range(50):
+        sig = kv.sign_body(TEST_PRIV, f"v=1;n={n}")
+        if sig != sig.upper():
+            assert kv.verify_body(TEST_PUB, f"v=1;n={n}", sig)
+            assert kv.verify_body(TEST_PUB, f"v=1;n={n}", sig.upper()) is False
+            return
+    pytest.fail("no signature with a hex letter in 50 tries")
+
+
 @pytest.mark.parametrize("half", ["r", "s"])
 def test_r_or_s_with_leading_zero_byte_roundtrips_at_128_chars(half):
     # About 1 signature in 256 has a zero leading byte in r (likewise s). A
@@ -109,7 +121,7 @@ def test_r_or_s_with_leading_zero_byte_roundtrips_at_128_chars(half):
 
 def test_verify_never_raises_on_bad_signature_input():
     sig = kv.sign_body(TEST_PRIV, "v=1")
-    for junk in [None, 5, b"00" * 64, "", "0" * 128, "f" * 128, sig[:-1], sig + "0", " " + sig[1:], "g" * 128]:
+    for junk in [None, 5, b"00" * 64, "", "0" * 128, "f" * 128, "F" * 128, sig[:-1], sig + "0", " " + sig[1:], "g" * 128]:
         assert kv.verify_body(TEST_PUB, "v=1", junk) is False
 
 

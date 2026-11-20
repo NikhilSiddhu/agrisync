@@ -21,6 +21,9 @@ class FieldSpec(TypedDict, total=False):
     nullable: bool
     owner: str                     # sampler | supervisor | comms
     enum: list                     # str fields with a closed set of values
+    pattern: str                   # str fields with a fixed shape (regular expression)
+    optional: bool                 # the box may leave the key out (alerts-only fields)
+    doc: str
 
 
 @lru_cache(maxsize=None)
@@ -46,3 +49,9 @@ def manifest_order() -> list:
 
 def manifest_hw() -> str:
     return _load("manifest")["hw"]
+
+
+def batch_spec() -> dict:
+    """The two /batch body shapes: a plain array of readings, or the object form
+    that can also carry `lost` ranges."""
+    return copy.deepcopy(_load("fields")["batch"])

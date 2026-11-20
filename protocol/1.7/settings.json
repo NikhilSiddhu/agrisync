@@ -12,7 +12,7 @@
     "s1",
     "s2",
     "s3",
-    "ota"
+    "ota_enabled"
   ],
   "keys": {
     "seq": {
@@ -90,28 +90,28 @@
     "s1": {
       "type": "int",
       "min": 11800,
-      "max": 14400,
+      "max": null,
       "unit": "mV",
       "default": 12000,
-      "doc": "load-shed step 1"
+      "doc": "load-shed step 1 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
     },
     "s2": {
       "type": "int",
       "min": 11600,
-      "max": 14400,
+      "max": null,
       "unit": "mV",
       "default": 11800,
-      "doc": "load-shed step 2"
+      "doc": "load-shed step 2 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
     },
     "s3": {
       "type": "int",
       "min": 11300,
-      "max": 14400,
+      "max": null,
       "unit": "mV",
       "default": 11500,
-      "doc": "load-shed step 3"
+      "doc": "load-shed step 3 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
     },
-    "ota": {
+    "ota_enabled": {
       "type": "int",
       "min": 0,
       "max": 1,

@@ -10,8 +10,10 @@ keys/TEST-ONLY/signatures.json: re-running changes no file unless a vector
 changed (tests/box/test_vectors.py checks that).
 
 Each vector carries a `task` number when the current server cannot satisfy it
-yet. A task owner sets its group to None in TASKS below, re-runs this script,
-and the vectors become ordinary (non-xfail) tests. Format: protocol/1.7/PROTOCOL.md.
+yet: the first task after which it passes. A group has a default (TASKS below)
+and a vector can name its own with task=N. A task owner adds N to DONE_TASKS,
+re-runs this script, and every vector of that task becomes an ordinary
+(non-xfail) test. Format: protocol/1.7/PROTOCOL.md.
 """
 import base64
 import hashlib
@@ -41,12 +43,27 @@ README = ("TEST ONLY — never provisioned to a real box.\n\n"
           "verify test data only. Real keys are made by the provisioning tooling, live\n"
           "outside the repository, and are never copied here.\n")
 
-# Which task makes a group of vectors pass. None = passes on the current server.
+# The task that makes a group of vectors pass (a vector may name its own with
+# task=N). None = passes on the current server.
 TASKS = {"kv": None, "sign": None, "legacy": None,
          "auth": 3, "ingest": 4, "ack": 5, "settings": 6, "ota": 7, "crash": 8, "photo": 9}
+# Tasks that have landed: their vectors stop being xfail. A task owner adds its number.
+DONE_TASKS = set()
+# Vectors the current server satisfies as soon as Task 3 authenticates the request (the
+# old code already dedupes, or the thing asserted is simply absent). Each is marked with
+# the first task after which it passes, so no task meets a surprise XPASS. Checked by
+# running every vector against a server with Task 3's auth stubbed in.
+PASSES_AFTER = {"batch-partial-overlap": 3, "crash-none-no-doc": 3,
+                "reply-settings-absent-when-applied": 3, "settings-not-reoffered-when-set_seq-current": 3}
+
+
+def task_of(group, task=None):
+    n = TASKS[group] if task is None else task
+    return None if n in DONE_TASKS else n
 
 SETTINGS_DEFAULTS = {"i": 300, "u": 900, "b": 12, "ct": "630,735,840", "ce": 0, "cg": 4,
-                     "hr": 95, "hm": 30, "s1": 12000, "s2": 11800, "s3": 11500, "ota": 1}
+                     "hr": 95, "hm": 30, "s1": 12000, "s2": 11800, "s3": 11500,
+                     "ota_enabled": 1}
 OTA_IMAGE = b"TEST-FIRMWARE-IMAGE-1.7.1"
 JPEG1 = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
          b"TEST-PHOTO-1\xff\xd9")
@@ -166,9 +183,14 @@ class Builder:
             xsig=None, method="POST", content_type="application/json"):
         """A request as exact bytes. sig_body / sig_ts sign something other than
         what is sent (tampering); xsig="" omits the header, any other string
-        replaces it (malformed)."""
-        headers = {"Content-Type": content_type}
-        sig_body = body if sig_body is None else sig_body
+        replaces it (malformed). A GET has no body: its path and query are signed."""
+        headers = {"Content-Type": content_type} if method != "GET" else {}
+        if method == "GET":
+            assert body == ""
+            body_signed = path
+        else:
+            body_signed = body
+        sig_body = body_signed if sig_body is None else sig_body
         sig_ts = ts if sig_ts is None else sig_ts
         if xsig == "":
             check = "absent"
@@ -177,12 +199,20 @@ class Builder:
             check = "malformed"
         else:
             headers["X-Sig"] = f"{ts}." + self.xsig(label, sig_ts, sig_body).split(".", 1)[1]
-            check = "valid" if (sig_body, sig_ts) == (body, ts) else "mismatch"
+            check = "valid" if (sig_body, sig_ts) == (body_signed, ts) else "mismatch"
         return {"method": method, "path": path, "headers": headers, "body": body,
                 "signed_with": label, "sig_check": check}
 
     def batch(self, readings, **kw):
         return self.req(compact(readings), **kw)
+
+    def lost_batch(self, readings, lost, device="TEST-BOX-1", **kw):
+        """The object form of a /batch body: the only one that can declare lost seqs."""
+        return self.req(compact({"device_id": device, "readings": readings, "lost": lost}), **kw)
+
+    def chunk_get(self, version, off, length, **kw):
+        path = f"/api/v1/firmware/chunk?v={version}&off={off}&len={length}"
+        return self.req("", path=path, method="GET", **kw)
 
     @staticmethod
     def request_of(r):
@@ -211,35 +241,42 @@ class Builder:
     # -- vectors
 
     def add_http(self, vid, group, desc, spec, main, expect, setup=(), state=None, now=NOW,
-                 legacy=False):
+                 legacy=False, task=None):
         expect = dict(expect)
+        sent = expect.get("json") or {}
+        if sent.get("missing") == []:             # subset() would match any list
+            expect["json_len"] = {**expect.get("json_len", {}), "missing": 0}
         if not legacy:
             expect.setdefault("headers", ["Date"])
         self.vectors.append({
-            "id": vid, "kind": "http", "description": desc, "task": TASKS[group], "spec": spec,
+            "id": vid, "kind": "http", "description": desc, "task": task_of(group, task), "spec": spec,
             "now": now, "device": "TEST-BOX-1" if not legacy else "esp32-legacy-01",
             "signed_with": main["signed_with"], "sig_check": main["sig_check"],
             "state": state or self.state(),
             "setup": list(setup), "request": self.request_of(main), "expect": expect})
 
     def add_kv(self, vid, desc, spec, **fields):
-        self.vectors.append({"id": vid, "kind": "kv", "description": desc, "task": TASKS["kv"],
+        self.vectors.append({"id": vid, "kind": "kv", "description": desc, "task": task_of("kv"),
                              "spec": spec, **fields})
 
     def add_sign(self, vid, desc, label, body, sig_hex, expect, verify_with=None):
         self.vectors.append({
-            "id": vid, "kind": "sign", "description": desc, "task": TASKS["sign"],
+            "id": vid, "kind": "sign", "description": desc, "task": task_of("sign"),
             "spec": "design 7.4, 8.2", "pub": Keys.PUBLIC[verify_with or label],
             "body": body, "sig_hex": sig_hex, "expect": expect})
 
 
-TQ = {"synced": ("ntp", 120, True), "holdover": ("rtc", 7200, True),
-      "none": ("none", None, False), "stepped": ("http", 30, True)}
+# tq -> (ts_src, sync_age_s, has a wall-clock time). tq and ts_src are separate
+# vocabularies (firmware plan): synced|holdover|none|stepped and none|cntp|nitz|date.
+TQ = {"synced": ("cntp", 120, True), "holdover": ("cntp", 90000, True),
+      "none": ("none", None, False), "stepped": ("nitz", 30, True)}
 
 
 def rd(seq, boot=7, tq="synced", at="auto", device="TEST-BOX-1", firmware="1.7.0", **over):
-    """One 1.7 reading, every sensor present (null when not fitted)."""
-    src, age, has_time = TQ[tq]
+    """One 1.7 reading with every field the firmware always sends (null where a
+    sensor is not fitted). q_unacked and ota_state are optional on the wire, so a
+    vector that wants them absent deletes the keys."""
+    src, age, has_time = TQ.get(tq, TQ["synced"])      # an unknown tq is sent as given, with a synced clock
     if at == "auto":
         at = NOW - 60 * max(1, 40 - seq)
     doc = {
@@ -248,11 +285,13 @@ def rd(seq, boot=7, tq="synced", at="auto", device="TEST-BOX-1", firmware="1.7.0
         "sht_temp_c": 28.4, "sht_rh_pct": 61.2, "sht_heater_s_ago": 3600,
         "air_temp_c": 28.3, "humidity_pct": 61.0, "pressure_hpa": 1008.3,
         "canopy_temp_c": 27.1, "soil_temp_c": 24.6, "soil_kpa": 31.5, "leaf_wet_mv": 412,
-        "rain_tips": 0, "battery_v": 12.9, "power_state": 0,
+        "rain_tips": 0, "rain_wet": 0.0, "sky_temp_c": 12.5, "ir_amb_c": 27.0, "panel_v": None,
+        "battery_v": 12.9, "power_state": 0,
         "sens": {"sht": "ok", "bme": "ok", "mlx": "ok", "soil": "ok", "leaf": "ok", "rain": "ok"},
         "modem_steps": {"attach": 1, "pdp": 1, "http": 1},
-        "crash": None, "reset": None, "core": "1.7.0", "idf": "5.3.1", "firmware": firmware,
-        "rssi": -75, "buffered_count": 0, "ota_state": None}
+        "crash": None, "reset": None, "core": "3.3.13", "idf": "5.5.6", "firmware": firmware,
+        "rssi": -75, "free_heap": 182340, "min_heap": 150120, "flash_free_kb": 1920,
+        "interval_s": 300, "set_seq": 0, "q_unacked": 0, "ota_state": None}
     doc.update(over)
     return doc
 
@@ -263,7 +302,8 @@ def seqs(lo, hi, **kw):
 
 def photo_request(b, data, name="img_00062_000004.jpg", label="TEST-BOX-1@2", **kw):
     body = base64.b64encode(data).decode()
-    path = f"{PHOTOS}?name={name}&enc=b64&device=TEST-BOX-1&aec=300&agc=4&mean=118&psram=1&t={NOW - 60}&tq=synced"
+    # device selects the key; name and enc describe the body; the rest is diagnostics only.
+    path = f"{PHOTOS}?device=TEST-BOX-1&name={name}&enc=b64&aec=300&agc=4&mean=118&tries=1&psram=1"
     return b.req(body, label=label, path=path, content_type="text/plain", **kw)
 
 
@@ -277,20 +317,21 @@ def build(b: Builder):
     def settings_body(seq, **over):
         return kv.encode({"seq": seq, **{**SETTINGS_DEFAULTS, **over}}, s_order)
 
-    manifest_values = {"fw": "1.7.1", "min": "1.7.0", "size": 812345,
+    manifest_values = {"fw": "1.7.1", "min": "1.7.0", "size": len(OTA_IMAGE),
                        "sha256": hashlib.sha256(OTA_IMAGE).hexdigest(), "seq": 7,
                        "exp": NOW + 30 * DAY, "hw": registry.manifest_hw()}
     manifest = kv.encode(manifest_values, m_order)
-    release = {"fw": "1.7.1", "min": "1.7.0", "size": 812345, "sha256": manifest_values["sha256"],
+    release = {"fw": "1.7.1", "min": "1.7.0", "size": len(OTA_IMAGE), "sha256": manifest_values["sha256"],
                "seq": 7, "exp": manifest_values["exp"], "stage": "canary", "key": "k1",
-               "manifest_body": manifest, "manifest_sig": k.sign("ota-k1", manifest)}
+               "manifest_body": manifest, "manifest_sig": k.sign("ota-k1", manifest),
+               "image_b64": base64.b64encode(OTA_IMAGE).decode()}
     ok_json = {"status": "ok"}
 
     # ---------------- kv (passes now)
-    scrambled = {"ota": 1, "s3": 11500, "hm": 30, "seq": 1, "i": 300, "ct": "630,735,840"}
+    scrambled = {"ota_enabled": 1, "s3": 11500, "hm": 30, "seq": 1, "i": 300, "ct": "630,735,840"}
     b.add_kv("kv-encode-settings-scrambled-input", "Keys come out in registry order whatever the input order",
              "design 7.4", op="encode", order=s_order, values=scrambled,
-             expect="seq=1;i=300;ct=630,735,840;hm=30;s3=11500;ota=1")
+             expect="seq=1;i=300;ct=630,735,840;hm=30;s3=11500;ota_enabled=1")
     b.add_kv("kv-encode-settings-defaults", "The full default settings body, byte for byte",
              "design 7.4, 7.5", op="encode", order=s_order, values={"seq": 1, **SETTINGS_DEFAULTS},
              expect=settings_body(1))
@@ -338,6 +379,12 @@ def build(b: Builder):
                der_hex(good), False)
     b.add_sign("sign-wrong-length-rejected", "127 hex characters is rejected", "settings", sb,
                good[:-1], False)
+    ub = settings_body(1, i=299)
+    usig = k.sign("settings", ub)
+    assert usig != usig.upper()                 # it has a hex letter, so upper-casing changes it
+    b.add_sign("sign-upper-case-hex-rejected",
+               "A valid signature written in upper-case hex is rejected: lower-case only", "settings", ub,
+               usig.upper(), False)
 
     # ---------------- legacy 1.x (passes now: validates the harness itself)
     legacy_reading = {"device_id": "esp32-legacy-01", "sampled_at": NOW - 60, "air_temp_c": 28.4,
@@ -388,6 +435,18 @@ def build(b: Builder):
          b.batch([rd(1)], ts=NOW + 901), error="clock_skew")
     b.add_http("auth-synced-window-edge-899", "auth", "tq synced, 899 s off: inside the 900 s window",
                "design 7.2", b.batch([rd(1)], ts=NOW - 899), {"status": 200, "json": ok_json})
+    b.add_http("auth-synced-window-edge-900", "auth",
+               "tq synced, exactly 900 s off: still inside (the window is |skew| <= 900)",
+               "design 7.2", b.batch([rd(1)], ts=NOW - 900), {"status": 200, "json": ok_json})
+    b.add_http("auth-unsynced-ts-zero-accepted", "auth",
+               "A box with no clock signs with send time 0 and tq none: accepted, no window at all",
+               "design 7.2; firmware plan 4", b.batch([rd(1, tq="none")], ts=0),
+               {"status": 200, "json": ok_json})
+    b.add_http("clock-skew-401-then-ts0-accepted", "auth",
+               "A synced send an hour off is 401 clock_skew (with a Date header); the box then drops to tq none "
+               "and signs with ts 0: the same reading is accepted",
+               "design 7.2", b.batch([rd(1, tq="none")], ts=0), {"status": 200, "json": ok_json},
+               setup=[b.batch([rd(1)], ts=NOW - 3600)])
     b.add_http("auth-unsynced-outside-window-accepted", "auth",
                "tq none: the box has no clock, so the window does not apply (two days off)", "design 7.2",
                b.batch([rd(1, tq="none")], ts=NOW - 2 * DAY), {"status": 200, "json": ok_json})
@@ -399,8 +458,6 @@ def build(b: Builder):
     auth("auth-mixed-newest-synced-rejected",
          "Newest seq is synced and listed FIRST; the older unsynced one is last. Newest by seq decides: rejected",
          b.batch([rd(12), rd(11, tq="none")], ts=NOW - 3600), error="clock_skew")
-    b.add_http("batch-oversized-33", "auth", "33 readings: over the hard limit of 32", "design 7.3",
-               b.batch(seqs(1, 33)), {"status": 413})
 
     # ---------------- ingest (Task 4)
     def ingest(vid, desc, readings, expect_json, db=None, spec="design 7.3", setup=(), state=None, **kw):
@@ -475,6 +532,24 @@ def build(b: Builder):
            [rd(1, boot=9, tq="none", up_s=100)], {"stored": 1},
            stored_has(1, {"seq": 1, "$flags": ["ts:unknown"]}))
 
+    b.add_http("batch-oversized-33", "ingest", "33 readings: over the hard limit of 32", "design 7.3",
+               b.batch(seqs(1, 33)), {"status": 413, "db": {"readings": {"count": 0}}})
+    ingest("enum-unknown-tq-flagged-stored",
+           "tq is none|synced|holdover|stepped; any other value is flagged, never quarantined",
+           [rd(1, tq="drifting")], {"stored": 1, "quarantined": 0},
+           {**stored_has(1, {"seq": 1, "$flags": ["tq:enum"]}), "quarantine": {"count": 0}}, spec="firmware plan 4")
+    ingest("enum-unknown-ts-src-flagged-stored",
+           "ts_src is none|cntp|nitz|date; any other value is flagged, never quarantined",
+           [rd(1, ts_src="gps")], {"stored": 1, "quarantined": 0},
+           {**stored_has(1, {"seq": 1, "$flags": ["ts_src:enum"]}), "quarantine": {"count": 0}},
+           spec="firmware plan 4")
+    ingest("rh-overshoot-stored", "Humidity up to 105% is a real sensor overshoot: stored (and flagged censored)",
+           [rd(1, humidity_pct=104.2, sht_rh_pct=105.0)], {"stored": 1, "quarantined": 0},
+           stored_has(1, {"seq": 1, "$flags": ["humidity_pct:censored"]}), spec="firmware plan 4")
+    ingest("quarantine-rh-above-105", "Humidity above 105% is impossible: quarantined",
+           [rd(1, sht_rh_pct=105.1)], {"stored": 0, "quarantined": 1},
+           {**q(), "readings": {"count": 0}}, spec="firmware plan 4")
+
     # ---------------- acks (Task 5)
     def ack(vid, desc, readings, expect_json, setup=(), box1=None, db=None, json_len=None, **kw):
         exp = {"status": 200, "json": expect_json}
@@ -505,6 +580,102 @@ def build(b: Builder):
     ack("resend-from-cleared-when-gap-closed", "41..45 arrive: resend_from goes back to null",
         seqs(41, 45), {"ack_through": 45, "resend_from": None}, box1=resend)
 
+
+    # ---------------- lost ranges (design 7.4; firmware plan 3)
+    # The box declares seqs it will never send, in the object form of the /batch body. A
+    # gap without a declaration stays in `missing`. The vectors that assert ack_through or
+    # missing are Task 5's (that is where they are computed); the ones that are only a
+    # status code are Task 4's.
+    def lost_vec(vid, desc, main, expect, setup=(), box1=None, task=5):
+        b.add_http(vid, "ack", desc, "design 7.4", main, expect, setup=setup, task=task,
+                   state=b.state(box1=box1) if box1 else None)
+
+    def lost_rows(n, *docs):
+        return {"lost": {"count": n, "has": list(docs)}}
+
+    def lost_count(n):
+        return {"devices": {"count": 3, "has": [{"_id": "TEST-BOX-1", "lost_count": n}]}}
+
+    stored5, stored9_12 = b.batch(seqs(1, 5)), b.batch(seqs(9, 12))
+    lost_vec("gap-stays-missing-without-lost",
+             "No lost declaration: a gap below the batch and a gap inside it both stay in missing",
+             b.batch([rd(9), rd(10), rd(14)]),
+             {"status": 200, "json": {"ack_through": 5, "missing": [[6, 8], [11, 13]]},
+              "db": {**lost_rows(0), **lost_count(0)}}, setup=[stored5])
+    lost_vec("lost-advances-ack", "Readings 9..12 with 6..8 declared lost: nothing missing, ack_through 12",
+             b.lost_batch(seqs(9, 12), [[6, 8]]),
+             {"status": 200, "json": {"status": "ok", "stored": 4, "duplicate": 0, "quarantined": 0,
+                                      "ack_through": 12, "missing": []},
+              "db": {**lost_rows(1, {"device_id": "TEST-BOX-1", "from": 6, "through": 8}), **lost_count(3),
+                     **{"readings": {"count": 9}}}}, setup=[stored5])
+    lost_vec("lost-only-batch-empty-readings", "No readings, only a declaration: it still advances ack_through",
+             b.lost_batch([], [[6, 8]]),
+             {"status": 200, "json": {"stored": 0, "ack_through": 12, "missing": []},
+              "db": {**lost_rows(1, {"from": 6, "through": 8}), **lost_count(3)}},
+             setup=[stored5, stored9_12])
+    lost_vec("lost-at-high-water-ok",
+             "The range may end exactly at the high-water seq after this body's readings (9): ack_through 9",
+             b.lost_batch([rd(9)], [[6, 9]]),
+             {"status": 200, "json": {"stored": 1, "ack_through": 9, "missing": []},
+              "db": {**lost_rows(1, {"from": 6, "through": 9}), **lost_count(3)}}, setup=[stored5])
+    lost_vec("lost-above-high-water-400",
+             "Declaring 8..9 lost when the highest seq seen is 7: 400 lost_above_high_water, nothing stored",
+             b.lost_batch([rd(6), rd(7)], [[8, 9]]),
+             {"status": 400, "json": {"error": "lost_above_high_water"},
+              "db": {"readings": {"count": 5}, **lost_rows(0)}}, setup=[stored5], task=4)
+
+    def lost_400(vid, desc, main):
+        lost_vec(vid, desc, main, {"status": 400, "db": {"readings": {"count": 9}, **lost_rows(0)}},
+                 setup=[stored5, stored9_12], task=4)
+
+    lost_400("lost-malformed-range-400", "A range with a > b: 400, nothing stored",
+             b.lost_batch([rd(13)], [[8, 6]]))
+    lost_400("lost-nine-ranges-400", "Nine ranges: more than the 8 allowed, 400",
+             b.lost_batch([rd(13)], [[2 + 4 * i, 3 + 4 * i] for i in range(9)]))
+    lost_400("lost-zero-seq-400", "A range starting at 0: seqs start at 1, 400", b.lost_batch([rd(13)], [[0, 3]]))
+    lost_400("lost-non-integer-400", "A range of strings: 400", b.lost_batch([rd(13)], [["6", "8"]]))
+    lost_400("object-body-without-lost-400", "The object form with no lost key: 400 (a plain batch is a bare array)",
+             b.req(compact({"device_id": "TEST-BOX-1", "readings": [rd(13)]})))
+    lost_400("object-body-empty-lost-400", "The object form with lost []: 400",
+             b.lost_batch([rd(13)], []))
+    lost_vec("lost-object-device-mismatch-400",
+             "A reading whose device_id differs from the body's device_id: 400, nothing stored",
+             b.lost_batch([rd(1, device="TEST-BOX-2")], [[1, 1]]),
+             {"status": 400, "db": {"readings": {"count": 0}, **lost_rows(0)}}, task=4)
+    lost_vec("lost-below-ack-ignored", "A range entirely at or below ack_through changes nothing",
+             b.lost_batch([rd(13)], [[3, 8]]),
+             {"status": 200, "json": {"stored": 1, "ack_through": 13, "missing": []},
+              "db": {**lost_rows(0), **lost_count(0)}}, setup=[b.batch(seqs(1, 12))])
+    lost_vec("lost-partly-below-ack-trimmed",
+             "7..11 declared lost while ack_through is 9: only 10..11 count, then 12..13 are stored, 14..15 stay missing",
+             b.lost_batch([rd(16)], [[7, 11]]),
+             {"status": 200, "json": {"stored": 1, "ack_through": 13, "missing": [[14, 15]]},
+              "db": lost_rows(1, {"from": 10, "through": 11})},
+             setup=[b.batch(seqs(1, 9)), b.batch(seqs(12, 13))])
+    lost_vec("lost-does-not-hide-stored",
+             "4..7 declared lost but 6 and 7 are stored: they stay, and only 4 and 5 count as lost",
+             b.lost_batch([rd(9)], [[4, 7]]),
+             {"status": 200, "json": {"ack_through": 9, "missing": []},
+              "db": {"readings": {"count": 7, "has": [{"seq": 6}, {"seq": 7}]}, **lost_count(2)}},
+             setup=[b.batch(seqs(1, 3)), b.batch(seqs(6, 8))])
+    lost_vec("lost-then-late-reading-stored",
+             "6..8 declared lost, then 7 arrives after all: it is stored, and lost_count drops to 2",
+             b.batch([rd(7)]),
+             {"status": 200, "json": {"stored": 1, "duplicate": 0, "ack_through": 12, "missing": []},
+              "db": {"readings": {"count": 10, "has": [{"seq": 7}]}, **lost_count(2)}},
+             setup=[stored5, stored9_12, b.lost_batch([], [[6, 8]])])
+    lost_vec("restore-resend-from-then-lost-clears",
+             "After a restore the server asks for 41: the box sends what it still holds (43, 44), declares "
+             "41..42 lost, and resend_from clears",
+             b.lost_batch([rd(43), rd(44)], [[41, 42]]),
+             {"status": 200, "json": {"ack_through": 48, "resend_from": None, "missing": []}},
+             setup=[b.batch(seqs(45, 48))],
+             box1={"high_water": {"boot": 7, "seq": 40}, "ack_through": 40, "resend_from": 41})
+    lost_vec("lost-bad-sig-401", "A lost declaration signed with another device's key: 401, nothing recorded",
+             b.lost_batch([rd(13)], [[6, 8]], label="TEST-BOX-2@1"),
+             {"status": 401, "json": {"error": "unauthorized"}, "db": lost_rows(0)}, setup=[stored5, stored9_12],
+             task=3)
+
     # ---------------- settings (Task 6)
     def settings_vec(vid, desc, body, seq, box1=None, env=None, collections=None, readings=None):
         exp = {"status": 200, "json": {"settings": {"body": body, "seq": seq,
@@ -512,26 +683,43 @@ def build(b: Builder):
         b.add_http(vid, "settings", desc, "design 7.4, 7.5", b.batch(readings or [rd(1)]), exp,
                    state=b.state(box1=box1, env=env, collections=collections))
 
+    def settings_absent(vid, desc, box1, collections, readings):
+        b.add_http(vid, "settings", desc, "design 7.4", b.batch(readings),
+                   {"status": 200, "json_absent": ["settings"]}, state=b.state(box1=box1, collections=collections))
+
+    def log(hours, seq=5):
+        return {"settings_log": [{"device_id": "TEST-BOX-1", "seq": seq, "values": dict(SETTINGS_DEFAULTS),
+                                  "reason": "test", "signed_at": {"$ts": NOW - hours * 3600}}]}
+
     settings_vec("reply-settings-first", "A new device gets seq 1 with the defaults", settings_body(1), 1)
     applied = {"settings_seq": 5, "settings_applied_seq": 5}
-    log = lambda hours: {"settings_log": [{"device_id": "TEST-BOX-1", "seq": 5, "values": dict(SETTINGS_DEFAULTS),
-                                            "reason": "test", "signed_at": {"$ts": NOW - hours * 3600}}]}
-    b.add_http("reply-settings-absent-when-applied", "settings",
-               "Settings already applied and signed an hour ago: no settings in the reply", "design 7.4",
-               b.batch([rd(1)]), {"status": 200, "json_absent": ["settings"]},
-               state=b.state(box1=applied, collections=log(1)))
+    settings_absent("reply-settings-absent-when-applied",
+                    "The box reports set_seq 5, the current one, signed an hour ago: no settings in the reply",
+                    applied, log(1), [rd(1, set_seq=5)])
     settings_vec("reply-settings-daily-refresh", "Applied but signed 25 h ago: refreshed with seq 6",
-                 settings_body(6), 6, box1=applied, collections=log(25))
-    settings_vec("reply-settings-kill-switch", "OTA_ENABLED=0 on the server sends ota=0",
-                 settings_body(1, ota=0), 1, env={"OTA_ENABLED": "0"})
+                 settings_body(6), 6, box1=applied, collections=log(25), readings=[rd(1, set_seq=5)])
+    settings_vec("reply-settings-kill-switch", "OTA_ENABLED=0 on the server sends ota_enabled=0",
+                 settings_body(1, ota_enabled=0), 1, env={"OTA_ENABLED": "0"})
     settings_vec("reply-settings-power-state-1", "A box on reduced power is told a slower interval",
                  settings_body(1, i=600), 1, readings=[rd(1, power_state=1, battery_v=11.9)])
+    pending = {"settings_seq": 6, "settings_applied_seq": 5}
+    settings_vec("settings-reoffered-until-set_seq",
+                 "Settings seq 6 is current but the box still reports set_seq 5: offered again, "
+                 "however recently they were signed",
+                 settings_body(6), 6, box1=pending, collections=log(1, seq=6), readings=[rd(1, set_seq=5)])
+    settings_absent("settings-not-reoffered-when-set_seq-current",
+                    "The box now reports set_seq 6: nothing more to offer",
+                    {"settings_seq": 6, "settings_applied_seq": 6}, log(1, seq=6), [rd(1, set_seq=6)])
 
     # ---------------- OTA (Task 7)
+    # The Pi decides from what the box sends: firmware, reset, up_s, battery_v, power_state,
+    # sampled_at. It never reads q_unacked or ota_state (alerts only); the box gates itself.
     ota_env = {"OTA_ENABLED": "1"}
     ota_json = {"ota": {"body": manifest, "key": "k1", "sig": {"$verifies_body_with": "ota-k1.pub.pem"}}}
+    halted = [{"fw": "1.7.1", "stage": "halted"}]
+    live = [{"fw": "1.7.1", "stage": "canary"}]
 
-    def ota(vid, desc, readings, offered, now=NOW, rel=None, env=None, releases_expect=None):
+    def ota(vid, desc, readings, offered, now=NOW, rel=None, env=None, releases_expect=None, setup=()):
         exp = {"status": 200}
         if offered:
             exp["json"] = ota_json
@@ -539,7 +727,7 @@ def build(b: Builder):
             exp["json_absent"] = ["ota"]
         if releases_expect:
             exp["releases"] = releases_expect
-        b.add_http(vid, "ota", desc, "design 8.4", b.batch(readings, ts=now), exp, now=now,
+        b.add_http(vid, "ota", desc, "design 8.4", b.batch(readings, ts=now), exp, now=now, setup=setup,
                    state=b.state(env=env or ota_env, releases=[rel or release]))
 
     ota("reply-ota-offer", "Canary release, box in window, battery fine: the manifest is offered",
@@ -548,24 +736,43 @@ def build(b: Builder):
         False, now=NOW - 5 * 3600)
     ota("ota-no-offer-low-battery", "12.3 V is under the 12.4 V floor", [rd(1, battery_v=12.3)], False)
     ota("ota-no-offer-power-state-1", "power_state 1: not now", [rd(1, power_state=1)], False)
-    ota("ota-no-offer-buffer-full", "100 readings buffered: sort that out first", [rd(1, buffered_count=100)], False)
     ota("ota-no-offer-kill-switch", "OTA_ENABLED=0", [rd(1)], False, env={"OTA_ENABLED": "0"})
     ota("ota-no-offer-halted-release", "The release is halted", [rd(1)], False,
         rel={**release, "stage": "halted"})
     ota("ota-no-offer-already-running", "The box already runs 1.7.1", [rd(1, firmware="1.7.1")], False)
-    halted = [{"fw": "1.7.1", "stage": "halted"}]
-    live = [{"fw": "1.7.1", "stage": "canary"}]
-    ota("ota-state-ok", "ok:1.7.1 - installed; nothing more on offer", [rd(1, firmware="1.7.1", ota_state="ok:1.7.1")],
-        False, releases_expect=live)
-    ota("ota-state-rolled-back", "rolled_back:1.7.1 halts the release", [rd(1, ota_state="rolled_back:1.7.1")],
-        False, releases_expect=halted)
-    for step in ("begin", "chunk", "fetch", "write", "end"):
-        ota(f"ota-state-fail-{step}", f"fail:{step}:1.7.1 is transient: the offer stands",
+    ota("ota-offer-ignores-q_unacked", "A big unsent queue does not stop the offer: the box gates itself",
+        [rd(1, q_unacked=500)], True)
+    bare = rd(1)
+    del bare["q_unacked"], bare["ota_state"]
+    ota("ota-offer-without-optional-fields", "q_unacked and ota_state are optional: absent, still offered",
+        [bare], True)
+    ota("ota-state-ok", "ok:1.7.1 from a box now on 1.7.1: stored, nothing more on offer",
+        [rd(1, firmware="1.7.1", ota_state="ok:1.7.1")], False, releases_expect=live)
+    ota("ota-state-rolled-back", "rolled_back:1.7.1 is an alert, not a halt: the offer stands",
+        [rd(1, ota_state="rolled_back:1.7.1")], True, releases_expect=live)
+    for step in ("begin", "chunk", "fetch", "write", "end", "sha", "sig"):
+        ota(f"ota-state-fail-{step}", f"fail:{step}:1.7.1 is an alert only: the offer stands",
             [rd(1, ota_state=f"fail:{step}:1.7.1")], True, releases_expect=live)
-    ota("ota-state-fail-sha", "fail:sha:1.7.1 halts the release", [rd(1, ota_state="fail:sha:1.7.1")], False,
-        releases_expect=halted)
-    ota("ota-state-fail-sig", "fail:sig:1.7.1 halts the release", [rd(1, ota_state="fail:sig:1.7.1")], False,
-        releases_expect=halted)
+    ota("ota-halts-release-on-firmware-regression",
+        "The box ran 1.7.1 and now reports 1.7.0 after a reboot: it rolled back, so the release is halted",
+        [rd(3, boot=9, reset="software")], False, releases_expect=halted,
+        setup=[b.batch([rd(1, boot=7)]), b.batch([rd(2, boot=8, firmware="1.7.1", reset="software")])])
+    ota("ota-halts-release-on-crash-loop",
+        "Three panic resets in a row after installing 1.7.1 (a placeholder threshold, Task 7 confirms): halted",
+        [rd(5, boot=11, firmware="1.7.1", reset="panic")], False, releases_expect=halted,
+        setup=[b.batch([rd(1, boot=7)]), b.batch([rd(2, boot=8, firmware="1.7.1", reset="software")]),
+               b.batch([rd(3, boot=9, firmware="1.7.1", reset="panic")]),
+               b.batch([rd(4, boot=10, firmware="1.7.1", reset="panic")])])
+    chunk_path = "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9"
+    b.add_http("ota-chunk-served", "ota",
+               "A signed chunk GET (path and query signed) returns that slice of the image, base64",
+               "design 8.3", b.chunk_get("1.7.1", 5, 9),
+               {"status": 200, "text": base64.b64encode(OTA_IMAGE[5:14]).decode()},
+               state=b.state(env=ota_env, releases=[release]))
+    b.add_http("ota-chunk-wrong-path-signature-401", "auth",
+               "A chunk GET whose signature was made for another path (off=0): 401", "design 7.2",
+               b.chunk_get("1.7.1", 5, 9, sig_body=chunk_path.replace("off=5", "off=0")),
+               {"status": 401, "json": {"error": "unauthorized"}})
 
     # ---------------- crash (Task 8)
     crash = {"stage": "sampler", "pc": "0x400d1a2c", "task": "sampler", "bt": ["0x400d1a2c", "0x400d2b3c"]}
@@ -573,13 +780,14 @@ def build(b: Builder):
                "design 7.8", b.batch([rd(1, reset="panic", crash=crash)]),
                {"status": 200, "json": {"stored": 1},
                 "db": {"crashes": {"count": 1, "has": [{
-                    "device_id": "TEST-BOX-1", "boot": 7, "firmware": "1.7.0", "core": "1.7.0",
-                    "idf": "5.3.1", "reset": "panic", "crash": crash, "symbolized": False}]}}})
+                    "device_id": "TEST-BOX-1", "boot": 7, "firmware": "1.7.0", "core": "3.3.13",
+                    "idf": "5.5.6", "reset": "panic", "crash": crash, "symbolized": False}]}}})
     b.add_http("crash-none-no-doc", "crash", "No crash in the reading: no crashes doc", "design 7.8",
                b.batch([rd(1)]), {"status": 200, "json": {"stored": 1}, "db": {"crashes": {"count": 0}}})
 
-    # ---------------- photos (Task 9)
+    # ---------------- photos (Task 9; the auth and format checks pass once Task 3 authenticates)
     sha1 = hashlib.sha256(JPEG1).hexdigest()
+    sha2 = hashlib.sha256(JPEG2).hexdigest()
     good = photo_request(b, JPEG1)
     photo_doc = {"device_id": "TEST-BOX-1", "name": "img_00062_000004.jpg", "sha256": sha1}
     b.add_http("photo-good", "photo", "A signed base64 JPEG with exposure fields: stored", "design 7.7",
@@ -588,17 +796,19 @@ def build(b: Builder):
     b.add_http("photo-same-bytes", "photo", "The same bytes under another name: already here", "design 7.7",
                photo_request(b, JPEG1, name="img_00062_000005.jpg"),
                {"status": 200, "json": {"status": "already_here"}, "db": {"photos": {"count": 1}}}, setup=[good])
-    b.add_http("photo-same-name-different-bytes", "photo", "The same name, other bytes: already here",
-               "design 7.7", photo_request(b, JPEG2),
-               {"status": 200, "json": {"status": "already_here"}, "db": {"photos": {"count": 1}}}, setup=[good])
+    b.add_http("photo-same-name-different-bytes", "photo",
+               "The same name, other bytes: stored. Dedupe is by sha256 only", "design 7.7",
+               photo_request(b, JPEG2),
+               {"status": 201, "json": {"status": "stored"},
+                "db": {"photos": {"count": 2, "has": [{"sha256": sha1}, {"sha256": sha2}]}}}, setup=[good])
     b.add_http("photo-not-jpeg", "photo", "Signed, decodes, but is not a JPEG: 400", "design 7.7",
-               photo_request(b, b"hello world"), {"status": 400})
+               photo_request(b, b"hello world"), {"status": 400}, task=3)
     bad_b64 = b.req("not base64!!", path=photo_request(b, JPEG1)["path"], content_type="text/plain")
     b.add_http("photo-bad-base64", "photo", "Signed, but the body is not base64: 400", "design 7.7",
-               bad_b64, {"status": 400})
+               bad_b64, {"status": 400}, task=3)
     b.add_http("photo-bad-signature", "photo", "Signed with a key that is not this device's: 401",
                "design 7.7", photo_request(b, JPEG1, label="TEST-BOX-9@1"),
-               {"status": 401, "json": {"error": "unauthorized"}})
+               {"status": 401, "json": {"error": "unauthorized"}}, task=3)
 
 
 # ---------------------------------------------------------------- main
@@ -615,6 +825,8 @@ def main(root: Path = REPO / "protocol" / "1.7") -> int:
     for stale in vec_dir.glob("*.json"):
         stale.unlink()
     for vec in builder.vectors:
+        if vec["id"] in PASSES_AFTER:
+            vec["task"] = task_of(None, PASSES_AFTER[vec["id"]])
         (vec_dir / f"{vec['id']}.json").write_text(dump(vec), encoding="utf-8")
     keys.save_signatures()
     return len(ids)

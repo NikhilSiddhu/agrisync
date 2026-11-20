@@ -2,7 +2,7 @@
   "id": "photo-not-jpeg",
   "kind": "http",
   "description": "Signed, decodes, but is not a JPEG: 400",
-  "task": 9,
+  "task": 3,
   "spec": "design 7.7",
   "now": 1795586400,
   "device": "TEST-BOX-1",
@@ -54,7 +54,7 @@
   "setup": [],
   "request": {
     "method": "POST",
-    "path": "/api/v1/photos?name=img_00062_000004.jpg&enc=b64&device=TEST-BOX-1&aec=300&agc=4&mean=118&psram=1&t=1795586340&tq=synced",
+    "path": "/api/v1/photos?device=TEST-BOX-1&name=img_00062_000004.jpg&enc=b64&aec=300&agc=4&mean=118&tries=1&psram=1",
     "headers": {
       "Content-Type": "text/plain",
       "X-Sig": "1795586400.2cbe2e531e66843af58943a9b72ad501a5cfffc1499402e0e317624eab4f567a"

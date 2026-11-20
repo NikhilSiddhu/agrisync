@@ -30,8 +30,8 @@ def load_vectors(kinds=None):
 def pending_mark(vec):
     """Vectors the current server cannot satisfy yet carry the number of the
     task that will make them pass. They xfail strictly: when that task lands
-    the vector turns into an XPASS failure and the task clears its own marks
-    (tools/make_vectors.py, then regenerate)."""
+    the vector turns into an XPASS failure and the task adds its number to
+    DONE_TASKS in tools/make_vectors.py, then regenerates."""
     import pytest
     if vec.get("task") is None:
         return []
@@ -167,6 +167,8 @@ def check_response(resp, db, expect):
     body = resp.get_json(silent=True)
     if "json" in expect and not subset(body, expect["json"]):
         problems.append(f"json {body!r} does not contain {expect['json']!r}")
+    if "text" in expect and resp.get_data(as_text=True) != expect["text"]:
+        problems.append(f"text {resp.get_data(as_text=True)[:80]!r} != {expect['text'][:80]!r}")
     for k in expect.get("json_absent", []):
         if isinstance(body, dict) and k in body:
             problems.append(f"json has {k!r} but must not")

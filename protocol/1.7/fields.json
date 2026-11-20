@@ -39,12 +39,10 @@
       "nullable": false,
       "owner": "supervisor",
       "enum": [
-        "ntp",
-        "http",
+        "none",
+        "cntp",
         "nitz",
-        "gnss",
-        "rtc",
-        "none"
+        "date"
       ]
     },
     "sync_age_s": {
@@ -91,7 +89,7 @@
       "type": "float",
       "unit": "%",
       "min": 0.0,
-      "max": 100.0,
+      "max": 105.0,
       "nullable": true,
       "owner": "sampler"
     },
@@ -115,7 +113,7 @@
       "type": "float",
       "unit": "%",
       "min": 0.0,
-      "max": 100.0,
+      "max": 105.0,
       "nullable": true,
       "owner": "sampler"
     },
@@ -279,13 +277,15 @@
       "nullable": true,
       "owner": "comms"
     },
-    "buffered_count": {
+    "q_unacked": {
       "type": "int",
       "unit": "readings",
       "min": 0,
       "max": null,
       "nullable": false,
-      "owner": "comms"
+      "owner": "comms",
+      "optional": true,
+      "doc": "readings held and not yet acknowledged. Alerts only: the server never gates on it."
     },
     "free_heap": {
       "type": "int",
@@ -319,13 +319,59 @@
       "nullable": false,
       "owner": "supervisor"
     },
+    "set_seq": {
+      "type": "int",
+      "unit": "",
+      "min": 0,
+      "max": null,
+      "nullable": false,
+      "owner": "comms",
+      "doc": "seq of the settings the box last applied; 0 = none applied. The server re-offers settings while this is below the current settings seq."
+    },
     "ota_state": {
       "type": "str",
       "unit": "",
       "min": null,
       "max": null,
       "nullable": true,
-      "owner": "comms"
+      "owner": "comms",
+      "optional": true,
+      "doc": "null | ok:<ver> | fail:<stage>:<ver> | rolled_back:<ver>; stage is one of fetch|sig|sha|begin|chunk|write|end. Alerts only: the server never gates on it.",
+      "pattern": "^(ok:[^:;]+|fail:(fetch|sig|sha|begin|chunk|write|end):[^:;]+|rolled_back:[^:;]+)$"
+    }
+  },
+  "batch": {
+    "doc": "POST /api/v1/sensors/readings/batch body. Without a lost declaration it is a plain JSON array of readings. With one it is the object form. An object body with no lost, or an empty lost, is 400. The array form with no readings answers 401 (no device to name).",
+    "array_form": {
+      "max_items": 32,
+      "min_items": 1
+    },
+    "object_form": {
+      "device_id": {
+        "type": "str",
+        "required": true,
+        "doc": "selects the key, also for a lost-only body; every reading device_id must equal it, else 400"
+      },
+      "readings": {
+        "type": "list",
+        "required": true,
+        "min_items": 0,
+        "max_items": 32,
+        "doc": "[] for a lost-only body"
+      },
+      "lost": {
+        "type": "list",
+        "required": true,
+        "min_items": 1,
+        "max_ranges": 8,
+        "range": {
+          "type": "[a,b]",
+          "integers": true,
+          "min": 1,
+          "order": "a<=b"
+        },
+        "doc": "seq ranges the box declares it will never send; b may not exceed the high-water seq after this body readings (400 lost_above_high_water)"
+      }
     }
   }
 }

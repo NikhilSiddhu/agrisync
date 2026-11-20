@@ -18,15 +18,15 @@
     "s1",
     "s2",
     "s3",
-    "ota"
+    "ota_enabled"
   ],
   "values": {
-    "ota": 1,
+    "ota_enabled": 1,
     "s3": 11500,
     "hm": 30,
     "seq": 1,
     "i": 300,
     "ct": "630,735,840"
   },
-  "expect": "seq=1;i=300;ct=630,735,840;hm=30;s3=11500;ota=1"
+  "expect": "seq=1;i=300;ct=630,735,840;hm=30;s3=11500;ota_enabled=1"
 }

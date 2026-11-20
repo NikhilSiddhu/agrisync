@@ -1,0 +1,11 @@
+{
+  "id": "sign-upper-case-hex-rejected",
+  "kind": "sign",
+  "description": "A valid signature written in upper-case hex is rejected: lower-case only",
+  "task": null,
+  "spec": "design 7.4, 8.2",
+  "pub": "settings.pub.pem",
+  "body": "seq=1;i=299;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1",
+  "sig_hex": "9024FB6E990C01EBC8E46F6F3874C0A1AD78E12F0500B5414083276C07AA6165B1EA743D858A63650A36998E96E31CE5E5CA809D83CB3E759AB9C17568A322D5",
+  "expect": false
+}

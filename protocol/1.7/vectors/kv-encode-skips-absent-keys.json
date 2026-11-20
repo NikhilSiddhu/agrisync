@@ -18,7 +18,7 @@
     "s1",
     "s2",
     "s3",
-    "ota"
+    "ota_enabled"
   ],
   "values": {
     "seq": 4,

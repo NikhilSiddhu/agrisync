@@ -11,8 +11,10 @@ DESIGN_7_3 = {
     "sht_temp_c", "sht_rh_pct", "sht_heater_s_ago", "air_temp_c", "humidity_pct",
     "pressure_hpa", "canopy_temp_c", "soil_temp_c", "soil_kpa", "leaf_wet_mv",
     "rain_tips", "battery_v", "power_state", "sens", "modem_steps", "crash",
-    "reset", "core", "idf", "firmware", "rssi", "buffered_count",
+    "reset", "core", "idf", "firmware", "rssi",
 }
+# design 7.3 lists buffered_count; firmware 1.7 does not send it (q_unacked replaces it, alerts only),
+# and the Pi must not depend on it.
 
 
 def test_fields_cover_design_7_3():
@@ -50,9 +52,9 @@ def test_manifest_order_is_fixed():
     assert registry.manifest_hw() == "phytoplex-a-wroom32d"
 
 
-def test_settings_order_matches_firmware_body_keys_plus_ota():
+def test_settings_order_matches_firmware_body_keys_plus_ota_enabled():
     assert registry.settings_order() == [
-        "seq", "i", "u", "b", "ct", "ce", "cg", "hr", "hm", "s1", "s2", "s3", "ota"]
+        "seq", "i", "u", "b", "ct", "ce", "cg", "hr", "hm", "s1", "s2", "s3", "ota_enabled"]
 
 
 def test_settings_clamps_match_firmware_table():
@@ -66,8 +68,33 @@ def test_settings_clamps_match_firmware_table():
     assert (s["hm"]["min"], s["hm"]["max"]) == (10, 120)
     assert s["ct"]["max_items"] == 4
     assert (s["s1"]["min"], s["s2"]["min"], s["s3"]["min"]) == (11800, 11600, 11300)
-    assert (s["ota"]["min"], s["ota"]["max"]) == (0, 1)
+    assert (s["ota_enabled"]["min"], s["ota_enabled"]["max"]) == (0, 1)
     assert set(s) == set(registry.settings_order())
+
+
+def test_enums_and_humidity_ceiling():
+    f = registry.fields()
+    assert f["ts_src"]["enum"] == ["none", "cntp", "nitz", "date"]
+    assert f["tq"]["enum"] == ["synced", "holdover", "none", "stepped"]
+    assert f["sht_rh_pct"]["max"] == f["humidity_pct"]["max"] == 105.0
+
+
+def test_fields_firmware_sends_that_are_not_in_design_7_3():
+    f = registry.fields()
+    assert "buffered_count" not in f
+    assert f["q_unacked"]["optional"] and not f["q_unacked"]["nullable"] and f["q_unacked"]["min"] == 0
+    assert f["set_seq"]["type"] == "int" and f["set_seq"]["min"] == 0
+    assert f["ota_state"]["optional"] and f["ota_state"]["nullable"]
+    assert "pattern" in f["ota_state"]
+
+
+def test_batch_spec_describes_both_body_shapes():
+    bs = registry.batch_spec()
+    assert bs["array_form"] == {"max_items": 32, "min_items": 1}
+    obj = bs["object_form"]
+    assert obj["device_id"]["required"] and obj["lost"]["required"]
+    assert obj["lost"]["max_ranges"] == 8 and obj["lost"]["min_items"] == 1
+    assert obj["readings"]["min_items"] == 0 and obj["readings"]["max_items"] == 32
 
 
 def test_registry_orders_are_copies():

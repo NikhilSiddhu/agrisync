@@ -5,7 +5,7 @@
   "task": null,
   "spec": "design 7.4, 8.2",
   "pub": "settings.pub.pem",
-  "body": "seq=1;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota=1",
-  "sig_hex": "304502204566314cbe600a4b94272ab47a4c8d3211557dc80c9d36a76f9c2dff56e243de022100b57475a5a2789979eff44681732dda47fcb07ff1368fcf9a4bd61deaf4b30664",
+  "body": "seq=1;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1",
+  "sig_hex": "3045022100ecbf479e43d2838cd98d965b792a5aa6b18280271c7b4b467e67b66737580c3002207ad109f3b6fb5d503cc508e9f032357ba2e4f83bae56814c6957e6452f2d9126",
   "expect": false
 }

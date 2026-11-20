@@ -19,9 +19,9 @@
     "exp": 1798178400,
     "seq": 7,
     "sha256": "05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e",
-    "size": 812345,
+    "size": 25,
     "min": "1.7.0",
     "fw": "1.7.1"
   },
-  "expect": "fw=1.7.1;min=1.7.0;size=812345;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=7;exp=1798178400;hw=phytoplex-a-wroom32d"
+  "expect": "fw=1.7.1;min=1.7.0;size=25;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=7;exp=1798178400;hw=phytoplex-a-wroom32d"
 }

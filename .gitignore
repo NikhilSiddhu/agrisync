@@ -3,8 +3,20 @@
 *.pem
 *.key
 # ...except the shared protocol TEST keys (protocol/1.7/keys/TEST-ONLY/README).
+# Named files only: a stray key dropped in here stays ignored.
 !protocol/1.7/keys/
-!protocol/1.7/keys/**
+!protocol/1.7/keys/settings.pub.pem
+!protocol/1.7/keys/ota-k1.pub.pem
+!protocol/1.7/keys/ota-k2.pub.pem
+!protocol/1.7/keys/TEST-ONLY/
+!protocol/1.7/keys/TEST-ONLY/README
+!protocol/1.7/keys/TEST-ONLY/settings-key.pem
+!protocol/1.7/keys/TEST-ONLY/ota-k1.pem
+!protocol/1.7/keys/TEST-ONLY/ota-k2.pem
+!protocol/1.7/keys/TEST-ONLY/device-keys.json
+!protocol/1.7/keys/TEST-ONLY/extra-keys.json
+!protocol/1.7/keys/TEST-ONLY/legacy-secret.txt
+!protocol/1.7/keys/TEST-ONLY/signatures.json
 
 # python
 .venv/
