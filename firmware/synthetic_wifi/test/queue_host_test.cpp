@@ -9,8 +9,8 @@
  *
  * The brief's cases, then the 1.6 queue and batch scenarios that still mean
  * something with an acked ring (sending, HTTP codes, the 90 s budget and the
- * link now live in the sketch, Task 13; ,"queued":1, /legacy.jsonl and the
- * D dump are gone with the 1.6 format):
+ * link now live in the sketch, Task 13; ,"queued":1 and /legacy.jsonl are
+ * gone with the 1.6 format):
  *   append_then_batch_order        oldest first, 12/5/1 per batch, unanswered
  *                                  batches repeat (link down, refused, no reply)
  *   ack_moves_window               ack persists, clamps, writes only on change
@@ -25,6 +25,15 @@
  *   short_write_append_fails_cleanly, append_rejects_bad_input,
  *   ack_file_tolerant, rollover_600_readings, foreign_files_ignored, format,
  *   fs_lock_discipline (every LittleFS call made under fsLock, never nested)
+ * Fix-loop:
+ *   dump_emits_all_held_including_acked, dump_changes_nothing,
+ *   dump_skips_torn_line           the serial D dump, as a queue function
+ *   batch_starts_at_oldest_unacked the server voids any gap below a batch's
+ *                                  lowest seq, so that seq must be the lowest
+ *                                  unacked one held
+ *   unheld_after_drop, unheld_reboot_gap, unheld_partial, unheld_interleaved,
+ *   unheld_skips_corrupt, unheld_cap, unheld_none
+ *                                  the box's lost-range report: what it no longer holds
  */
 #include <algorithm>
 #include <cstdio>
@@ -933,6 +942,296 @@ static void t_format() {
   CHECK_EQ(queueStats().held, 1);
 }
 
+// ------------------------------------------------------------ fix-loop: dump, batch start, unheld ranges
+struct DumpOut { std::vector<std::string> lines; };
+static void dumpEmit(const char *l, size_t n, void *ctx) {
+  static_cast<DumpOut *>(ctx)->lines.push_back(std::string(l, n));
+}
+static DumpOut dump(size_t *count) {
+  DumpOut d;
+  *count = queueDump(dumpEmit, &d);
+  return d;
+}
+static std::string stored(uint32_t seq) {           // the record line as written, without its LF
+  std::string l = line(g_body[seq]);
+  if (!l.empty() && l.back() == '\n') l.pop_back();
+  return l;
+}
+static bool sameStats(const QueueStats &a, const QueueStats &b) {
+  return a.unacked == b.unacked && a.held == b.held && a.oldestSeq == b.oldestSeq &&
+         a.newestSeq == b.newestSeq && a.dropped_acked == b.dropped_acked &&
+         a.dropped_unacked == b.dropped_unacked && a.skipped == b.skipped;
+}
+// A segment with records 1 and 3 whole, 2 with one bit flipped, and 4 torn.
+static void corruptSegment() {
+  wipe();
+  g_fs.dirs.insert("/q");
+  std::string seg = lineOf(1);
+  std::string flipped = lineOf(2);
+  flipped[14] ^= 0x04;
+  seg += flipped + lineOf(3);
+  std::string torn = lineOf(4);
+  torn.resize(torn.size() / 2);
+  g_fs.files["/q/00000001.jl"] = seg + torn;
+  queueBegin();
+}
+
+static void t_dump_emits_all_held_including_acked() {
+  beginCase("dump_emits_all_held_including_acked");
+  fresh();
+  size_t n = 99;
+  CHECK(dump(&n).lines.empty());
+  CHECK_EQ(n, 0);
+  for (uint32_t s = 1; s <= 50; s++) add(s, 3000);   // ~21 to a segment: three segments
+  CHECK_EQ(segNames().size(), 3);
+  queueOnAck(30);
+  DumpOut d = dump(&n);
+  CHECK_EQ(n, 50);
+  CHECK_EQ(d.lines.size(), 50);
+  bool exact = d.lines.size() == 50;
+  for (size_t i = 0; exact && i < 50; i++) exact = d.lines[i] == stored((uint32_t)i + 1);
+  CHECK(exact);                                       // oldest first, acked too, byte for byte
+  queueOnAck(50);
+  CHECK_EQ(queueDump(dumpEmit, &d), 50);              // everything acked: all still held, all dumped
+  reboot();
+  CHECK_EQ(queueDump(dumpEmit, &d), 50);
+}
+
+static void t_dump_changes_nothing() {
+  beginCase("dump_changes_nothing");
+  fresh();
+  for (uint32_t s = 1; s <= 50; s++) add(s, s % 2 ? 40 : 3000);   // small and large: two segments
+  queueOnAck(12);
+  QueueStats st = queueStats();
+  std::map<std::string, std::string> files = g_fs.files;
+  std::string ack = fileOr("/q/ack");
+  auto nvs = g_nvs;
+  int nvsWrites = g_nvsWrites;
+  size_t n = 0;
+  CHECK_EQ(segNames().size(), 2);
+  dump(&n);
+  dump(&n);
+  CHECK_EQ(n, 50);
+  CHECK(sameStats(queueStats(), st));
+  CHECK(g_fs.files == files);                         // the file list and every byte
+  CHECK_STR(fileOr("/q/ack"), ack);
+  CHECK(g_nvs == nvs);
+  CHECK_EQ(g_nvsWrites, nvsWrites);
+  Batch b = batch(1);                                 // sending carries on where it was
+  CHECK(b.ok);
+  CHECK(b.seqs == range(13, 13));
+}
+
+static void t_dump_skips_torn_line() {
+  beginCase("dump_skips_torn_line");
+  corruptSegment();
+  QueueStats st = queueStats();
+  CHECK_EQ(st.skipped, 2);
+  size_t n = 0;
+  DumpOut d = dump(&n);
+  CHECK_EQ(n, 2);
+  CHECK(d.lines == std::vector<std::string>({stored(1), stored(3)}));
+  CHECK(sameStats(queueStats(), st));                 // counted once, by the boot read, not again
+
+  // a whole line whose seq does not rise (an old record copied in) is passed over, as the boot read does
+  wipe();
+  g_fs.dirs.insert("/q");
+  std::string again = lineOf(2);
+  g_fs.files["/q/00000001.jl"] = lineOf(1) + lineOf(3) + again + lineOf(4);
+  queueBegin();
+  CHECK_EQ(queueStats().skipped, 1);
+  d = dump(&n);
+  CHECK_EQ(n, 3);
+  CHECK(d.lines == std::vector<std::string>({stored(1), stored(3), stored(4)}));
+}
+
+// The lowest unacked seq still held, from the files themselves (a valid line, seqs rising).
+static uint32_t lowestUnackedOnFlash(uint32_t ack) {
+  uint32_t prev = 0;
+  for (const std::string &p : segNames())
+    for (const std::string &l : fileLines(p)) {
+      const char *j;
+      size_t jl;
+      if (!recordParse(l.c_str(), l.size(), &j, &jl)) continue;
+      std::string js(j, jl);
+      size_t k = js.find("\"seq\":");
+      if (k == std::string::npos) continue;
+      uint32_t q = (uint32_t)strtoul(js.c_str() + k + 6, nullptr, 10);
+      if (!q || q <= prev) continue;
+      prev = q;
+      if (q > ack) return q;
+    }
+  return 0;
+}
+
+static void t_batch_starts_at_oldest_unacked() {
+  beginCase("batch_starts_at_oldest_unacked");
+  // after acks: the first record is the one just above the ack, at every batch size
+  fresh();
+  for (uint32_t s = 1; s <= 40; s++) add(s);
+  queueOnAck(17);
+  for (uint8_t m : {1, 5, 12}) {
+    Batch b = batch(m);
+    CHECK(b.ok);
+    CHECK_EQ(b.first, 18);
+  }
+  reboot();
+  CHECK_EQ(batch(12).first, 18);
+  queueResendFrom(5);
+  CHECK_EQ(batch(12).first, 5);
+
+  // a drop of the oldest unacked segment: the first record is the new oldest
+  fresh(0x40000);
+  uint32_t s = 0;
+  while (s < 5000 && !queueStats().dropped_unacked) add(++s, 250);
+  QueueStats st = queueStats();
+  CHECK(st.dropped_unacked > 0);
+  Batch b = batch(12);
+  CHECK(b.ok);
+  CHECK_EQ(b.first, st.oldestSeq);
+  CHECK_EQ(b.first, lowestUnackedOnFlash(0));
+  queueOnAck(b.last);
+  while (queueStats().dropped_unacked == st.dropped_unacked && s < 10000) add(++s, 250);
+  st = queueStats();
+  b = batch(12);                                      // dropped past the ack: starts at the oldest held
+  CHECK_EQ(b.first, st.oldestSeq);
+  CHECK_EQ(b.first, lowestUnackedOnFlash(0));
+
+  // a corrupt line mid-queue: the first record is the next valid one, never past it
+  fresh();
+  for (s = 1; s <= 30; s++) add(s);
+  queueOnAck(10);
+  std::string seg = segNames().front();
+  std::string good11 = lineOf(11), bad11 = good11;
+  bad11[14] ^= 0x04;
+  size_t at = g_fs.files[seg].find(good11);
+  CHECK(at != std::string::npos);
+  g_fs.files[seg].replace(at, good11.size(), bad11);
+  reboot();
+  b = batch(12);
+  CHECK(b.ok);
+  CHECK_EQ(b.first, 12);
+  CHECK_EQ(b.first, lowestUnackedOnFlash(10));
+  queueOnAck(b.last);
+  CHECK_EQ(batch(12).first, b.last + 1);
+}
+
+typedef std::vector<std::pair<uint32_t, uint32_t>> Ranges;
+// queueUnheld into an exact-size heap array, so AddressSanitizer catches a write past maxOut.
+static Ranges unheld(uint32_t a, uint32_t b, int maxOut = 16, int *ret = nullptr) {
+  uint32_t (*out)[2] = new uint32_t[maxOut > 0 ? maxOut : 1][2];
+  int n = queueUnheld(a, b, out, maxOut);
+  if (ret) *ret = n;
+  Ranges r;
+  for (int i = 0; i < n && i < maxOut; i++) r.push_back({out[i][0], out[i][1]});
+  delete[] out;
+  return r;
+}
+
+static void t_unheld_after_drop() {
+  beginCase("unheld_after_drop");
+  fresh(0x40000);
+  uint32_t s = 0;
+  while (s < 5000 && !queueStats().dropped_unacked) add(++s, 250);
+  QueueStats st = queueStats();
+  CHECK(st.dropped_unacked > 0);
+  CHECK(st.oldestSeq > 1);
+  CHECK(unheld(1, s) == Ranges({{1, st.oldestSeq - 1}}));   // the dropped range, whole
+  CHECK(unheld(1, st.oldestSeq - 1) == Ranges({{1, st.oldestSeq - 1}}));
+  CHECK(unheld(st.oldestSeq, s).empty());
+  reboot();
+  CHECK(unheld(1, s + 3) == Ranges({{1, st.oldestSeq - 1}, {s + 1, s + 3}}));
+}
+
+static void t_unheld_reboot_gap() {
+  beginCase("unheld_reboot_gap");
+  fresh();
+  for (uint32_t s = 1; s <= 5; s++) add(s);
+  reboot();
+  for (uint32_t s = 20; s <= 25; s++) add(s);         // seqs jumped over the reboot
+  for (int pass = 0; pass < 2; pass++) {
+    CHECK_EQ(segNames().size(), 1);                   // the index spans 1..25: only a scan sees the gap
+    CHECK(unheld(1, 25) == Ranges({{6, 19}}));
+    CHECK(unheld(6, 19) == Ranges({{6, 19}}));
+    CHECK(unheld(5, 20) == Ranges({{6, 19}}));
+    reboot();
+  }
+}
+
+static void t_unheld_partial() {
+  beginCase("unheld_partial");
+  fresh();
+  for (uint32_t s = 150; s <= 183; s++) add(s);
+  CHECK(unheld(120, 183) == Ranges({{120, 149}}));
+  queueOnAck(183);                                    // acked records are still held
+  CHECK(unheld(120, 183) == Ranges({{120, 149}}));
+  CHECK(unheld(170, 190) == Ranges({{184, 190}}));
+  CHECK(unheld(0, 0) == Ranges({{0, 0}}));
+  CHECK(unheld(0xFFFFFFF0u, 0xFFFFFFFFu) == Ranges({{0xFFFFFFF0u, 0xFFFFFFFFu}}));
+}
+
+static void t_unheld_interleaved() {
+  beginCase("unheld_interleaved");
+  fresh();
+  for (uint32_t s = 1; s <= 10; s++) add(s);
+  for (uint32_t s = 15; s <= 20; s++) add(s);
+  for (uint32_t s = 25; s <= 30; s++) add(s);
+  CHECK(unheld(1, 30) == Ranges({{11, 14}, {21, 24}}));
+  CHECK(unheld(12, 27) == Ranges({{12, 14}, {21, 24}}));
+  CHECK(unheld(28, 35) == Ranges({{31, 35}}));
+  CHECK(unheld(12, 22) == Ranges({{12, 14}, {21, 22}}));   // b inside a hole: clipped to b
+
+  // a hole at a segment boundary, and one inside the second segment
+  fresh();
+  for (uint32_t s = 1; s <= 20; s++) add(s, 3000);
+  for (uint32_t s = 25; s <= 40; s++) add(s, 3000);
+  for (uint32_t s = 43; s <= 50; s++) add(s, 3000);
+  CHECK_EQ(segNames().size(), 3);
+  CHECK(unheld(1, 50) == Ranges({{21, 24}, {41, 42}}));
+  reboot();
+  CHECK(unheld(1, 50) == Ranges({{21, 24}, {41, 42}}));
+}
+
+static void t_unheld_skips_corrupt() {
+  beginCase("unheld_skips_corrupt");
+  corruptSegment();                                   // 1 whole, 2 CRC-bad, 3 whole, 4 torn
+  CHECK(unheld(1, 4) == Ranges({{2, 2}, {4, 4}}));
+  CHECK(unheld(2, 2) == Ranges({{2, 2}}));
+}
+
+static void t_unheld_cap() {
+  beginCase("unheld_cap");
+  fresh();
+  for (uint32_t s = 1; s <= 21; s += 2) add(s);       // holes at 2, 4, .., 20: ten of them
+  int n = 0;
+  Ranges r = unheld(1, 21, 8, &n);
+  CHECK_EQ(n, 8);
+  Ranges want;
+  for (uint32_t h = 2; h <= 16; h += 2) want.push_back({h, h});
+  CHECK(r == want);                                   // the lowest eight
+  r = unheld(1, 21, 10, &n);
+  CHECK_EQ(n, 10);
+  CHECK_EQ(r.back().first, 20);
+  unheld(1, 21, 0, &n);
+  CHECK_EQ(n, 0);
+  CHECK_EQ(queueUnheld(1, 21, nullptr, 8), 0);
+}
+
+static void t_unheld_none() {
+  beginCase("unheld_none");
+  fresh();
+  for (uint32_t s = 1; s <= 30; s++) add(s);
+  queueOnAck(12);
+  CHECK(unheld(1, 30).empty());
+  CHECK(unheld(5, 5).empty());
+  CHECK(unheld(30, 1).empty());                       // an empty range
+  QueueStats st = queueStats();
+  std::map<std::string, std::string> files = g_fs.files;
+  unheld(1, 100);
+  CHECK(sameStats(queueStats(), st));                 // read-only
+  CHECK(g_fs.files == files);
+}
+
 static void t_fs_lock_discipline() {
   beginCase("fs_lock_discipline");
   CHECK_EQ(g_fsLockViolations, 0);                    // over every case above
@@ -968,6 +1267,17 @@ int main() {
   t_rollover_600_readings();
   t_foreign_files_ignored();
   t_format();
+  t_dump_emits_all_held_including_acked();
+  t_dump_changes_nothing();
+  t_dump_skips_torn_line();
+  t_batch_starts_at_oldest_unacked();
+  t_unheld_after_drop();
+  t_unheld_reboot_gap();
+  t_unheld_partial();
+  t_unheld_interleaved();
+  t_unheld_skips_corrupt();
+  t_unheld_cap();
+  t_unheld_none();
   t_fs_lock_discipline();
   if (getenv("QTEST_CANARY")) t_canary();
   printf("queue_host_test: %d checks passed, %d failed\n", g_pass, g_fail);

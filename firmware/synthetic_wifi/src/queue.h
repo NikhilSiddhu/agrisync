@@ -10,6 +10,8 @@
  *   queueOnAck(ackThrough)          after a 2xx with ack_through
  *   queueResendFrom(seq)            the server lost readings (a Pi restore): send >= seq again
  *   queueStats()                    counts for the heartbeat; oldestSeq tells the server how far back
+ *   queueUnheld(a, b, out, max)     the parts of [a,b] the box no longer holds (lost-range report)
+ *   queueDump(emit, ctx)            every held record line, for the serial D dump; read-only
  *   queueFormat()                   the desk flash only: empties the queue and its counters
  *
  * On flash, all under /q:
@@ -516,6 +518,84 @@ inline QueueStats queueStats() {
   st.newestSeq = qNewest;
   st.skipped = qSkipped;
   return st;
+}
+
+/* The sub-ranges of [a,b] (inclusive) with no valid record on flash, acked or
+   not, lowest first, as out[i][0]..out[i][1]. A torn or corrupt line is not a
+   record, so its seq counts as not held. Returns how many were written; with
+   more than maxOut, the lowest maxOut. For the link's lost-range report.
+   Segments are skipped by their index (firstSeq/lastSeq); one that overlaps
+   [a,b] is read, since a hole can sit anywhere inside it. Read-only. */
+inline int queueUnheld(uint32_t a, uint32_t b, uint32_t out[][2], int maxOut) {
+  QLock lock;
+  if (!out || maxOut <= 0 || a > b) return 0;
+  int n = 0;
+  uint64_t next = a;                                   // lowest seq not yet known held; b + 1 when done
+  for (int i = 0; i < qNSeg && n < maxOut && next <= b; i++) {
+    const QSeg &s = qSegs[i];
+    if (!s.records || s.lastSeq < next) continue;
+    if (s.firstSeq > b) break;                         // seqs rise from segment to segment
+    char path[24];
+    qSegPath(path, sizeof path, s.num);
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    QReader r = {&f, 0, 0, 0, '\n'};
+    uint32_t prev = qPrevBefore(i), start, q;
+    size_t len;
+    bool fits;
+    while (n < maxOut && qNextLine(r, &start, &len, &fits)) {
+      if (!fits || !qRecord(len, &q, nullptr, nullptr) || q <= prev) continue;
+      prev = q;
+      if (q < next) continue;
+      if (q > b) break;
+      if (q > next) {
+        out[n][0] = (uint32_t)next;
+        out[n][1] = q - 1;
+        n++;
+      }
+      next = (uint64_t)q + 1;
+    }
+    f.close();
+  }
+  if (n < maxOut && next <= b) {
+    out[n][0] = (uint32_t)next;
+    out[n][1] = b;
+    n++;
+  }
+  return n;
+}
+
+/* The serial D dump: every record still on flash, oldest first, acked ones
+   too, passed to emit exactly as stored ("%08x\t<json>", without the LF; the
+   text is only valid during the call). Torn and corrupt lines are passed over
+   by the same rule as the boot read; they are already in queueStats().skipped
+   (counted when the boot read or a failed append met them), so they are not
+   counted again. Returns the number emitted, for the caller's
+   "[dump] end, N readings". Deletes nothing, writes nothing, changes no state.
+   emit runs with fsLock held: it must not call the queue or the filesystem. */
+inline size_t queueDump(void (*emit)(const char *line, size_t len, void *ctx), void *ctx) {
+  QLock lock;
+  size_t count = 0;
+  uint32_t prev = 0;
+  for (int i = 0; i < qNSeg; i++) {
+    char path[24];
+    qSegPath(path, sizeof path, qSegs[i].num);
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    QReader r = {&f, 0, 0, 0, '\n'};
+    uint32_t start, q;
+    size_t len;
+    bool fits;
+    while (qNextLine(r, &start, &len, &fits)) {
+      if (!fits || !qRecord(len, &q, nullptr, nullptr) || q <= prev) continue;
+      prev = q;
+      size_t n = qLine[len - 1] == '\n' ? len - 1 : len;
+      if (emit) emit(qLine, n, ctx);
+      count++;
+    }
+    f.close();
+  }
+  return count;
 }
 
 /* Everything in /q and the queue's NVS keys. For the desk flash, before the
