@@ -43,13 +43,12 @@
  * ESP_ERR_OTA_ROLLBACK_FAILED: the IDF sees no other valid image). Then this image is the only
  * one the box has, and it is left PENDING_VERIFY, any reset would strand it: it is marked valid
  * (esp_ota_mark_app_valid_cancel_rollback; retried every 60 s if that fails), the trial ends, ota_bad
- * stays as it was, and the report is "x,<ver>". Any OTHER error (ESP_FAIL...) is retried every
+ * stays as it was, and the report keeps its kind (r for a blamed version: the Pi halts rolled_back; u for a first unproven one). Any OTHER error (ESP_FAIL...) is retried every
  * 5 min with the report withdrawn, and the box stays on trial. Never esp_restart().
  *
  * THE REPORT. The ota_state list agreed with the Pi has no slot for "refused" or "unproven", so
  * the fail: family is used, with stages that already exist (the Pi flags, never halts, on them):
- *   r,<ver> -> rolled_back:<ver>        (the Pi halts that release)
- *   x,<ver> -> fail:end:<ver>           (rollback impossible; box stays on the image)
+ *   r,<ver> -> rolled_back:<ver>        (the Pi halts that release; also a refused or 2nd-unproven rollback)
  *   u,<ver> -> fail:fetch:<ver>         (never got a link to prove itself; not blamed)
  *
  * ON THE OLD IMAGE (the one rolled back to), from trialBegin(): a crash, panic, brownout or
@@ -92,7 +91,7 @@ static const size_t TRIAL_PATH_BYTES = 256;
 static const uint8_t TRIAL_ALL = TRIAL_ACKED_UPLOAD | TRIAL_HEALTHY_SAMPLE | TRIAL_OTA_PATH_OK;
 
 namespace trial_detail {
-enum RepKind : char { REP_ROLLED = 'r', REP_REFUSED = 'x', REP_UNPROVEN = 'u' };
+enum RepKind : char { REP_ROLLED = 'r', REP_UNPROVEN = 'u' };
 
 struct State {
   bool active = false;
@@ -102,6 +101,7 @@ struct State {
   uint32_t upSinceMs = 0, upAccumMs = 0;     // link-up time so far (saturating)
   bool due = false;                          // latched: the link limit or the cap was reached
   bool counted = false;                      // this trial's unproven rollback is already counted
+  bool blamed = false;                       // the version is marked bad: proven failure, or the 2nd unproven
   bool haveMark = false, haveRb = false;
   uint32_t lastMarkMs = 0, lastRbMs = 0;
   char repKind = 0;                          // RAM copy of the pending report (NVS rb_rep)
@@ -149,7 +149,7 @@ inline bool nvsGetRep(char &kind, char ver[16]) {
   ver[0] = 0;
   if (!nvsGetStr("rb_rep", v) || v.length() < 5 || v.length() > 17 || v[1] != ',') return false;
   char k = v[0];
-  if (k != REP_ROLLED && k != REP_REFUSED && k != REP_UNPROVEN) return false;
+  if (k != REP_ROLLED && k != REP_UNPROVEN) return false;
   String rest = v.substring(2);
   if (!isVersion(rest)) return false;
   kind = k;
@@ -284,17 +284,18 @@ inline void trialRollbackNow(uint32_t msSinceBoot, bool proven) {
   s.lastRbMs = msSinceBoot;
   if (s.ver[0]) {
     if (proven) {
+      s.blamed = true;
       otaMarkBad(s.ver);                                  // 1. never retried
       setReport(REP_ROLLED, s.ver);                       // 2. the old image reports rolled_back:<ver>
     } else {
       if (!s.counted) {
         unsigned n = unprovenCount(s.ver) + 1;
         putUnprovenCount(s.ver, n);                       // 1. counter
-        if (n >= 2) otaMarkBad(s.ver);                    //    the second unproven rollback: blame it
+        if (n >= 2) { otaMarkBad(s.ver); s.blamed = true; }   // the second unproven rollback: blame it
         s.counted = true;
       }
-      setReport(REP_UNPROVEN, s.ver);                     // 2. report
-      nvsPutStr("trial_up", s.ver);                       // 3. "unproven" flag for the old image
+      setReport(s.blamed ? REP_ROLLED : REP_UNPROVEN, s.ver);   // 2. report (blamed: the Pi must halt it)
+      if (!s.blamed) nvsPutStr("trial_up", s.ver);        // 3. "unproven" flag for the old image; absent = blamed
     }
   }
   Serial.printf("[trial] %s: rolling back to the previous image\n", proven ? "30 min of link without proof" : "cap reached, unproven");
@@ -302,8 +303,12 @@ inline void trialRollbackNow(uint32_t msSinceBoot, bool proven) {
   if (e == ESP_OK) { s.active = false; return; }
   if (e == ESP_ERR_OTA_ROLLBACK_FAILED) {
     // No other valid image: this one is all there is, and while it is PENDING_VERIFY any reset
-    // strands it. Make it permanent; ota_bad stays as it is; report that it could not be rolled back.
-    if (s.ver[0]) setReport(REP_REFUSED, s.ver);
+    // strands it. Make it permanent; ota_bad stays as it is. The report keeps its kind: a version
+    // that failed its trial (blamed) is still "rolled_back:<ver>", because the Pi halts a release on
+    // fail:sig, fail:sha and rolled_back (plan.md:97) and a failed trial must halt it, even though
+    // this box could not leave it (the payload's firmware field shows that it still runs it).
+    // A first unproven refusal stays fail:fetch:<ver> (nothing is blamed).
+    if (s.ver[0]) setReport(s.blamed ? REP_ROLLED : REP_UNPROVEN, s.ver);
     nvsDel("trial_up");
     s.mask = TRIAL_ALL;                                   // the trial is over; the mark-valid retry loop takes it from here
     tryMarkValid(msSinceBoot);
@@ -331,7 +336,7 @@ inline void trialTickAt(uint32_t nowMs, uint32_t bootMs) { trialTick((uint32_t)(
 
 /* ---------------------------------------------------------------- the report */
 
-/* The pending ota_state ("rolled_back:<ver>", "fail:end:<ver>" or "fail:fetch:<ver>") into out.
+/* The pending ota_state ("rolled_back:<ver>", or "fail:fetch:<ver>") into out.
    Returns its length, or 0 (out emptied) when there is nothing to say. Keeps returning it until
    trialReportSent(). */
 inline size_t trialReportState(char *out, size_t cap) {
@@ -342,7 +347,6 @@ inline size_t trialReportState(char *out, size_t cap) {
   if (!kind && !nvsGetRep(kind, ver)) return 0;
   switch (kind) {
     case REP_ROLLED: return otaStateFormat(out, cap, OTA_ST_ROLLED_BACK, OTA_STG_FETCH, ver);
-    case REP_REFUSED: return otaStateFormat(out, cap, OTA_ST_FAIL, OTA_STG_END, ver);
     case REP_UNPROVEN: return otaStateFormat(out, cap, OTA_ST_FAIL, OTA_STG_FETCH, ver);
   }
   return 0;

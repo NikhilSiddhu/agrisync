@@ -151,7 +151,7 @@ int main() {
     trialTick(MIN30);
     CHECK(g_ota.rollbackCalls == 1 && !g_ota.rebootRequested);
     CHECK(g_ota.markValidCalls == 1 && g_ota.state[1] == ESP_OTA_IMG_VALID && !trialActive());   // cancelled, not stranded
-    CHECK(nvs("ota_bad") == "1.7.1" && nvs("rb_rep") == "x,1.7.1" && report() == "fail:end:1.7.1");
+    CHECK(nvs("ota_bad") == "1.7.1" && nvs("rb_rep") == "r,1.7.1" && report() == "rolled_back:1.7.1");
     CHECK(nvs("trial_ver") == "<none>" && nvs("trial_up") == "<none>" && nvs("trial_un") == "<none>");
     trialTick(MIN30 + 10u * 60u * 1000u); CHECK(g_ota.rollbackCalls == 1);                       // over
     trialReportSent(); CHECK(report().empty());
@@ -166,12 +166,12 @@ int main() {
       if (why == 2) g_ota.state[0] = ESP_OTA_IMG_INVALID;
       trialTick(MIN30);
       CHECK(g_ota.rollbackCalls == 1 && !g_ota.rebootRequested && !trialActive() && g_ota.markValidCalls == 1);
-      CHECK(report() == "fail:end:1.7.1");
+      CHECK(report() == "rolled_back:1.7.1");
     }
     // the unproven flavour of the refusal: cap, no link. Not blamed, counter not left behind
     toTrial(true, false, true); trialTick(CAP);
     CHECK(g_ota.rollbackCalls == 1 && !trialActive() && g_ota.state[1] == ESP_OTA_IMG_VALID);
-    CHECK(nvs("ota_bad") == "<none>" && nvs("trial_un") == "<none>" && report() == "fail:end:1.7.1");
+    CHECK(nvs("ota_bad") == "<none>" && nvs("trial_un") == "<none>" && report() == "fail:fetch:1.7.1");
     // marking valid fails after a refusal: retried every 60 s (not every tick), never rolled back
     toTrial(true, true, true); g_ota.markValidErr = ESP_FAIL;
     trialTick(MIN30);
@@ -353,9 +353,9 @@ int main() {
     CHECK(trialActive() && nvs("trial_un") == "1.7.1,1");                        // the count survives the re-expect
     trialTick(CAP);
     CHECK(g_ota.rollbackCalls == 1 && nvs("trial_un") == "1.7.1,2" && nvs("ota_bad") == "1.7.1");
-    CHECK(nvs("rb_rep") == "u,1.7.1");
+    CHECK(nvs("rb_rep") == "r,1.7.1" && nvs("trial_up") == "<none>");          // blamed: the Pi must halt it
     crashAndBootOld();
-    CHECK(report() == "fail:fetch:1.7.1" && badVer() == "1.7.1");
+    CHECK(report() == "rolled_back:1.7.1" && badVer() == "1.7.1");
     // a retry that does not time out clears the counter on mark-valid
     toTrial(true, false); trialTick(CAP); crashAndBootOld();
     retryInstall("1.7.1");
