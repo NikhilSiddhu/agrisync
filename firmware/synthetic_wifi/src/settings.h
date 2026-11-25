@@ -21,10 +21,11 @@
  * Bounds (the box enforces these whatever the Pi sends; they match Rootstock settings.json):
  *   i 60..1800 s   u 300..3600 s   b 1..12   ce -2..2   cg 0..6   hr 90..99   hm 10..120
  *   ota_enabled 0..1 (0 is the OTA kill switch; absent keeps the current value)
- *   s1 >= 11800, s2 >= 11600, s3 >= 11300 mV (hard floors; only the 16-bit field width above)
+ *   s1, s2, s3 <= 14000 mV (ceiling, applied first), then s1 >= 11800, s2 >= 11600, s3 >= 11300 mV (hard floors)
  *
  * Decisions where the plan was silent:
- *   - Shed order. After the floors, s1 > s2 > s3 must hold on the merged set. A step that is not
+ *   - Shed order (the Pi's signer is expected to send descending values, so the box never needs
+ *     this rule; it is a backstop and reports CLAMPED). After the ceiling and the floors, s1 > s2 > s3 must hold on the merged set. A step that is not
  *     at least 200 mV (the shed hysteresis) under the one before is lowered to (earlier - 200),
  *     s2 first, then s3. The floors always leave room (s1 >= 11800 -> s2 >= 11600; s2 >= 11600 ->
  *     s3 >= 11400 >= 11300), and an earlier step is never raised. This counts as a clamp.
@@ -32,6 +33,10 @@
  *     and out-of-range minutes clamp to 0..1439 (both SET_CLAMPED, like every other range). An empty
  *     value is a valid empty list (camera schedule off, cam_n 0). A non-number or an empty item
  *     ("1,,2", "1,") is SET_PARSE.
+ *   - A second NVS key, set_flr = "seq,ota_enabled", is written after a good set_kv write. When set_kv
+ *     is missing or corrupt and set_flr is valid, load gives the defaults with ota_enabled = floor.ota and
+ *     seq = floor.seq - 1 (0 when 0): the Pi re-offers its current seq and the box takes it, while anything
+ *     older than the floor is still refused and a kill switch survives a lost store.
  *   - The NVS copy is one k=v string, so a save is one atomic NVS write. A load takes it only if
  *     all 13 keys are present, none clamps and the string is well formed; otherwise (also when the
  *     store is missing or torn) the defaults.
@@ -50,6 +55,7 @@
 
 static const size_t SETTINGS_BODY_MAX = 383;               // same cap as the reply parser's REPLY_BODY_MAX
 static const int SHED_HYSTERESIS_MV = 200;
+static const long long SHED_CEIL_MV = 14000;   // above any 12 V battery; 14000 - 3300 leaves room for 3 steps 200 mV apart
 
 struct BoxSettings {
   uint16_t interval_s = 300, upload_s = 900;
@@ -124,9 +130,9 @@ inline bool parse(const char *body, const BoxSettings &base, BoxSettings &out, b
   SET_NUM("cg", 0, 6, t.cam_gain)
   SET_NUM("hr", 90, 99, t.heat_rh)
   SET_NUM("hm", 10, 120, t.heat_min)
-  SET_NUM("s1", 11800, 65535, t.shed1_mv)
-  SET_NUM("s2", 11600, 65535, t.shed2_mv)
-  SET_NUM("s3", 11300, 65535, t.shed3_mv)
+  SET_NUM("s1", 11800, SHED_CEIL_MV, t.shed1_mv)
+  SET_NUM("s2", 11600, SHED_CEIL_MV, t.shed2_mv)
+  SET_NUM("s3", 11300, SHED_CEIL_MV, t.shed3_mv)
   SET_NUM("ota_enabled", 0, 1, t.ota_enabled)
 #undef SET_NUM
   if (kvGet(body, "ct", val, sizeof val)) {               // minutes of day, comma separated
@@ -205,25 +211,44 @@ inline SetVerdict settingsApply(const char *body, const char *sigHex, uint32_t s
   return settingsApply(body, sigHex, seq, cur, SETTINGS_PUB);
 }
 
-/* NVS ("ps17", key "set_kv"): defaults when missing, torn or out of range. */
+/* NVS ("ps17"): set_kv holds the settings, set_flr holds "seq,ota_enabled" (the replay / kill-switch floor). */
+inline bool settingsParseFloor(const char *s, uint32_t &seq, uint8_t &ota) {
+  const char *c = strchr(s, ',');
+  if (!c || c - s > 18) return false;
+  char a[20];
+  memcpy(a, s, (size_t)(c - s)); a[c - s] = 0;
+  long long q, o;
+  if (!settingsInt(a, q) || !settingsInt(c + 1, o) || q < 0 || q > 4294967295LL || (o != 0 && o != 1)) return false;
+  seq = (uint32_t)q; ota = (uint8_t)o;
+  return true;
+}
+
 inline void settingsLoad(BoxSettings &out) {
   BoxSettings def, got;
   out = def;
   Preferences p;
   if (!p.begin("ps17", true)) return;
   String s = p.getString("set_kv", "");
+  String f = p.getString("set_flr", "");
   p.end();
   bool clamped = true;
-  if (s.length() == 0 || s.length() > SETTINGS_BODY_MAX) return;
-  if (!settings_detail::parse(s.c_str(), def, got, &clamped, true) || clamped) return;
-  out = got;
+  if (s.length() > 0 && s.length() <= SETTINGS_BODY_MAX &&
+      settings_detail::parse(s.c_str(), def, got, &clamped, true) && !clamped) { out = got; return; }
+  uint32_t fs; uint8_t fo;
+  if (f.length() > 0 && f.length() <= 24 && settingsParseFloor(f.c_str(), fs, fo)) {
+    out.ota_enabled = fo;
+    out.seq = fs > 0 ? fs - 1 : 0;
+  }
 }
 
-inline void settingsSave(const BoxSettings &s) {
-  char buf[SETTINGS_BODY_MAX + 1];
-  if (!settingsEncode(s, buf, sizeof buf)) return;
+/* False when NVS refused a write. The floor is written only after the main store succeeded. */
+inline bool settingsSave(const BoxSettings &s) {
+  char buf[SETTINGS_BODY_MAX + 1], flr[32];
+  if (!settingsEncode(s, buf, sizeof buf)) return false;
+  snprintf(flr, sizeof flr, "%lu,%u", (unsigned long)s.seq, (unsigned)s.ota_enabled);
   Preferences p;
-  if (!p.begin("ps17", false)) return;
-  p.putString("set_kv", buf);
+  if (!p.begin("ps17", false)) return false;
+  bool ok = p.putString("set_kv", buf) != 0 && p.putString("set_flr", flr) != 0;
   p.end();
+  return ok;
 }

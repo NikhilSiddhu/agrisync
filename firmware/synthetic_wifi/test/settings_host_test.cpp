@@ -7,7 +7,7 @@
  *
  *   firmware/synthetic_wifi/test/run_all.sh settings
  *
- * Cases: apply_valid, absent_keys_keep_current, reject_bad_sig,
+ * Cases: defaults, apply_valid, absent_keys_keep_current, reject_bad_sig,
  * default_key_is_settings_pub, reject_replay_same_seq, reject_older_seq,
  * clamp_interval_59_to_60, clamp_all_ranges, clamp_shed_below_hard_floor,
  * shed_descending_rule, ct_list_rules, body_seq_mismatch_rejected,
@@ -183,7 +183,13 @@ int main() {
     CHECK(ap1("seq=1;s1=11800;s2=11600;s3=11300", d) == SET_OK);               // exactly the floors, descending
     CHECK(d.shed1_mv == 11800 && d.shed2_mv == 11600 && d.shed3_mv == 11300);
     BoxSettings e;
-    CHECK(ap1("seq=1;s1=70000", e) == SET_CLAMPED && e.shed1_mv == 65535); }   // no upper bound in the contract: only the field width
+    CHECK(ap1("seq=1;s1=70000", e) == SET_CLAMPED && e.shed1_mv == 14000); }   // ceiling 14000 mV
+  { BoxSettings c;
+    CHECK(ap1("seq=1;s1=65535;s2=14000;s3=14000", c) == SET_CLAMPED);       // ceiling first, then the order rule
+    CHECK(c.shed1_mv == 14000 && c.shed2_mv == 13800 && c.shed3_mv == 13600);
+    BoxSettings d;
+    CHECK(ap1("seq=1;s3=14000", d) == SET_CLAMPED);                          // alone: s3 comes down under s2
+    CHECK(d.shed1_mv == 12000 && d.shed2_mv == 11800 && d.shed3_mv == 11600); }
 
   beginCase("shed_descending_rule");
   /* After the floors, s1 > s2 > s3 must hold on the merged set. Rule: a later step that is not at
@@ -361,8 +367,8 @@ int main() {
     s.cam_min[0] = 1; s.cam_min[1] = 2; s.cam_min[2] = 1439; s.cam_min[3] = 700;
     s.cam_ev = -2; s.cam_gain = 6; s.heat_rh = 99; s.heat_min = 120;
     s.shed1_mv = 12500; s.shed2_mv = 12100; s.shed3_mv = 11700; s.seq = 4000000000u; s.ota_enabled = 0;
-    settingsSave(s);
-    CHECK(g_nvs.size() >= 1);
+    CHECK(settingsSave(s));
+    CHECK(g_nvs.size() == 2);
     for (auto &kvp : g_nvs) CHECK(kvp.first.compare(0, 5, "ps17/") == 0);
     BoxSettings back; back.interval_s = 61;
     settingsLoad(back);
@@ -370,9 +376,9 @@ int main() {
     BoxSettings z; z.cam_n = 0; memset(z.cam_min, 0, sizeof z.cam_min); settingsSave(z); BoxSettings zb; zb.cam_n = 3; settingsLoad(zb);
     CHECK(eq(zb, z));                                                          // cam_n 0 survives
     unsigned w = g_nvsWrites;
-    settingsSave(s);
-    CHECK(g_nvsWrites == w + 1);                                               // one atomic NVS write per save
-    g_nvsFailWrites = true; settingsSave(z); g_nvsFailWrites = false;          // a refused write is not a crash
+    CHECK(settingsSave(s));
+    CHECK(g_nvsWrites == w + 2);                                               // main store then floor
+    g_nvsFailWrites = true; CHECK(!settingsSave(z)); g_nvsFailWrites = false;          // a refused write is not a crash
     settingsLoad(back); CHECK(eq(back, s));
     settingsLoad(back);                                                        // atomic apply + save + reload
     BoxSettings live; CHECK(ap1("seq=3;i=222;s3=11000", live) == SET_CLAMPED);
@@ -385,8 +391,9 @@ int main() {
     CHECK(eq(c, def));                                                         // missing store
     BoxSettings good; good.seq = 5; good.interval_s = 200;
     settingsSave(good);
-    std::string key; for (auto &kvp : g_nvs) key = kvp.first;                  // the one stored value
+    std::string key = "ps17/set_kv";
     std::string goodv = g_nvs[key];
+    g_nvs.erase("ps17/set_flr");                                               // no floor here: plain defaults (floor cases below)
     const char *bad[] = { "garbage", "", "seq=5;i=200", "seq=5;i=5;u=900;b=12;ct=630;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1",
       "seq=5;i=200;u=900;b=12;ct=630;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=", "\xff\xfe;;==",
       "seq=5;i=200;u=900;b=12;ct=630;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1;ota_enabled=1" };
@@ -403,6 +410,53 @@ int main() {
     }
     g_nvs[key] = goodv;
     BoxSettings x; settingsLoad(x); CHECK(eq(x, good)); }
+
+  beginCase("checked_save_and_floor");
+  { g_nvs.clear();
+    BoxSettings s; s.seq = 5; s.ota_enabled = 0;
+    g_nvsFailAfter = 0;                                                        // the main write fails
+    CHECK(!settingsSave(s));
+    CHECK(g_nvs.empty());                                                      // and the floor is not written
+    g_nvsFailAfter = 1;                                                        // main ok, floor write fails
+    CHECK(!settingsSave(s));
+    CHECK(g_nvs.count("ps17/set_kv") == 1 && g_nvs.count("ps17/set_flr") == 0);
+    CHECK(settingsSave(s) && g_nvs["ps17/set_flr"] == "5,0");
+    BoxSettings x; settingsLoad(x); CHECK(eq(x, s));                           // a valid main store ignores the floor
+    g_nvs["ps17/set_flr"] = "9,1"; settingsLoad(x); CHECK(eq(x, s));
+    g_nvs["ps17/set_flr"] = "5,0";
+    g_nvs["ps17/set_kv"] = "corrupt";                                          // corrupt main + floor (5,0)
+    BoxSettings y; settingsLoad(y);
+    BoxSettings def;
+    CHECK(y.seq == 4 && y.ota_enabled == 0);
+    y.seq = 4; y.ota_enabled = 0; CHECK(eq(y, [&] { BoxSettings e = def; e.seq = 4; e.ota_enabled = 0; return e; }()));
+    CHECK(ap1("seq=3;i=200", y) == SET_OLD);
+    CHECK(ap1("seq=5;i=200", y) == SET_OK && y.seq == 5 && y.ota_enabled == 0);
+    g_nvs.erase("ps17/set_kv");                                                // missing main + floor (0,1): plain defaults
+    g_nvs["ps17/set_flr"] = "0,1";
+    BoxSettings z; settingsLoad(z); CHECK(eq(z, def));
+    const char *badf[] = { "garbage", "", "5", "5,", ",1", "5,2", "5,-1", "-1,0", "4294967296,0", "5,0,1", "5;0", "a,b" };
+    for (const char *b : badf) {
+      g_nvs["ps17/set_flr"] = b; BoxSettings w; w.seq = 77; settingsLoad(w);
+      if (!eq(w, def)) printf("  floor '%s' not ignored\n", b);
+      CHECK(eq(w, def));
+    }
+    g_nvs["ps17/set_flr"] = "0,0";                                             // floor seq 0: seq stays 0, kill switch kept
+    BoxSettings v; settingsLoad(v); CHECK(v.seq == 0 && v.ota_enabled == 0);
+    g_nvs.clear();                                                             // neither store
+    settingsLoad(v); CHECK(eq(v, def));
+    // torn inside a number that then clamps: "i=9" corrupted to "i=99999"
+    BoxSettings good; good.interval_s = 900; good.seq = 7;
+    settingsSave(good);
+    std::string gv = g_nvs["ps17/set_kv"];
+    size_t at = gv.find("i=900");
+    g_nvs["ps17/set_kv"] = gv.substr(0, at) + "i=99999" + gv.substr(at + 5);
+    BoxSettings t; settingsLoad(t);                                            // clamps, so refused; floor (7,1) applies
+    CHECK(t.interval_s == 300 && t.seq == 6 && t.ota_enabled == 1);
+    g_nvs["ps17/set_kv"] = gv.substr(0, at) + "i=9";                           // really cut short inside the number
+    BoxSettings t2; settingsLoad(t2); CHECK(t2.interval_s == 300 && t2.seq == 6);
+    g_nvs.erase("ps17/set_flr");
+    g_nvs["ps17/set_kv"] = gv.substr(0, at) + "i=99999" + gv.substr(at + 5);
+    BoxSettings t3; settingsLoad(t3); CHECK(eq(t3, def)); }
 
   if (getenv("SETTEST_CANARY")) { beginCase("canary"); CHECK(false); }
   delete K; delete K2;

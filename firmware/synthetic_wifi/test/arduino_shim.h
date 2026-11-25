@@ -259,6 +259,7 @@ inline File File::openNextFile() {
  */
 static std::map<std::string, std::string> g_nvs;
 static bool g_nvsFailWrites = false;
+static int g_nvsFailAfter = -1;      // >= 0: that many more puts succeed, then ONE put fails (and it disarms)
 static unsigned g_nvsWrites = 0;
 
 class Preferences {
@@ -299,6 +300,8 @@ class Preferences {
   std::string full(const char *k) const { return ns_ + "/" + k; }
   bool put(const char *k, const std::string &v) {
     if (!open_ || ro_ || g_nvsFailWrites) return false;
+    if (g_nvsFailAfter == 0) { g_nvsFailAfter = -1; return false; }
+    if (g_nvsFailAfter > 0) g_nvsFailAfter--;
     if (shimCutNow()) throw PowerCut();
     g_nvs[full(k)] = v;
     g_nvsWrites++;
