@@ -1,0 +1,355 @@
+/*
+ * Host test for src/mainlogic.h: the pure decisions main.cpp makes (load
+ * interlock, wrap-safe deadlines, brownout boot gate, RTC heartbeat, upload
+ * backoff, restart veto, OTA window, PROV_SEQ0 seeding, reset strings).
+ *
+ *   firmware/synthetic_wifi/test/run_all.sh mainlogic
+ */
+#include <cstdio>
+#include <cstring>
+
+#include "arduino_shim.h"
+#include <ArduinoJson.h>
+#include "crashlog.h"
+#include "record.h"
+#include "mainlogic.h"
+
+static int g_pass = 0, g_fail = 0;
+static const char *g_case = "";
+#define CHECK(c) do { if (c) g_pass++; else { g_fail++; printf("  FAIL [%s] %s:%d: %s\n", g_case, __FILE__, __LINE__, #c); } } while (0)
+static void beginCase(const char *n) { g_case = n; printf("== %s\n", n); }
+
+static const uint32_t MIN_MS = 60000, HOUR_MS = 3600000;
+
+int main() {
+  beginCase("camera_and_modem_never_overlap");
+  {
+    CHECK(loadsAllowed(false, false));   // plan.md G3: the one decision
+    CHECK(loadsAllowed(true, false));
+    CHECK(loadsAllowed(false, true));
+    CHECK(!loadsAllowed(true, true));
+    Loads l;
+    CHECK(loadsModemOn(l));
+    CHECK(!loadsCamOn(l));               // modem powered: the camera may not start
+    CHECK(l.modem && !l.cam);
+    loadsModemOff(l);                    // G3 order: modem down, cam, cam cut, modem up
+    CHECK(loadsCamOn(l));
+    CHECK(!loadsModemOn(l));             // camera powered: the modem may not start
+    CHECK(l.cam && !l.modem);
+    loadsCamOff(l);
+    CHECK(loadsModemOn(l));
+    // every interleaving of requests keeps them apart
+    for (unsigned m = 0; m < 256; m++) {
+      Loads x;
+      for (int i = 0; i < 8; i++) {
+        switch ((m >> i) & 1 ? (i % 2) * 2 : (i % 2) * 2 + 1) {
+          case 0: loadsCamOn(x); break;
+          case 1: loadsCamOff(x); break;
+          case 2: loadsModemOn(x); break;
+          default: loadsModemOff(x); break;
+        }
+        CHECK(!(x.cam && x.modem));
+      }
+    }
+  }
+
+  beginCase("scheduler_across_millis_wrap");
+  {
+    Deadline d;
+    CHECK(deadlineDue(d, 12345, 300000));          // never run: due at once
+    uint32_t t = 0xFFFFFFFFu - 60000;
+    deadlineMark(d, t);
+    CHECK(!deadlineDue(d, t + 1, 300000));
+    CHECK(!deadlineDue(d, t + 299999, 300000));     // wrapped past 0, not yet due
+    CHECK(deadlineDue(d, t + 300000, 300000));      // == 239999 after the wrap
+    CHECK(deadlineDue(d, t + 900000, 300000));
+    deadlineMark(d, t + 300000);
+    CHECK(!deadlineDue(d, t + 300001, 300000));
+    CHECK(deadlineDue(d, t + 600000, 300000));
+  }
+
+  beginCase("modem_held_off_below_floor_at_boot");
+  {
+    BrownoutRtc rtc;
+    memset(&rtc, 0xA5, sizeof rtc);                 // garbage: treated as empty
+    BootGate g = bootGateBegin(rtc, false, 0, 11500);
+    CHECK(g.gateMv == 11500 && g.holdMs == 0);
+    CHECK(!bootGateOpen(g, 11400, 1000, 0));         // below the shedding floor
+    CHECK(!bootGateOpen(g, 11500, 2000, 0));         // at the floor is not above it
+    CHECK(!bootGateOpen(g, 0, 3000, 1000));          // unknown battery, not for long
+    CHECK(bootGateOpen(g, 11501, 4000, 0));
+    CHECK(bootGateOpen(g, 11000, 5000, 0));          // latched: later sags are power-state work
+    BootGate u = bootGateBegin(rtc, false, 0, 11500);
+    CHECK(bootGateOpen(u, 0, 7 * HOUR_MS, 6 * HOUR_MS));   // ADC dead for 6 h: do not go dark forever
+  }
+
+  beginCase("brownout_backoff_holds_modem");
+  {
+    BrownoutRtc rtc;
+    memset(&rtc, 0, sizeof rtc);
+    BootGate g = bootGateBegin(rtc, true, 0, 11500);   // first brownout
+    CHECK(g.gateMv == 11900 && g.holdMs == 0);
+    CHECK(!bootGateOpen(g, 11800, 1000, 0));
+    CHECK(bootGateOpen(g, 11901, 2000, 0));
+    // second brownout 20 min later: hold 60 min whatever the battery says
+    g = bootGateBegin(rtc, true, 20 * 60, 11500);
+    CHECK(g.gateMv == 11900 && g.holdMs == 60 * MIN_MS);
+    CHECK(!bootGateOpen(g, 12800, 59 * MIN_MS, 0));
+    CHECK(bootGateOpen(g, 12800, 60 * MIN_MS, 0));
+    // a third boot that is not a brownout, still inside the hour: gate back at the floor
+    g = bootGateBegin(rtc, false, 10 * 60, 11500);
+    CHECK(g.gateMv == 11500);
+    CHECK(g.holdMs == 60 * MIN_MS);                   // two brownouts in the hour still hold
+    // an hour after the first, the counter clears
+    BrownoutRtc r2;
+    memset(&r2, 0, sizeof r2);
+    bootGateBegin(r2, true, 0, 11500);
+    BootGate h = bootGateBegin(r2, true, 3700, 11500);   // previous boot ran 61 min
+    CHECK(h.holdMs == 0);
+    CHECK(h.gateMv == 11900);
+    // cleared at run time too, so a long boot then one brownout does not hold
+    BrownoutRtc r3;
+    memset(&r3, 0, sizeof r3);
+    bootGateBegin(r3, true, 0, 11500);
+    brownoutTick(r3, 3599);
+    CHECK(r3.count == 1);
+    brownoutTick(r3, 3600);
+    CHECK(r3.count == 0);
+    BootGate k = bootGateBegin(r3, true, 3700, 11500);
+    CHECK(k.holdMs == 0);
+  }
+
+  beginCase("heartbeat_survives_reset");
+  {
+    HeartbeatRtc hb;
+    memset(&hb, 0x5A, sizeof hb);
+    CHECK(hbRead(hb) == 0);
+    hbWrite(hb, 86400 * 3 + 17);
+    // a panic or watchdog reset keeps RTC_NOINIT as raw bytes: model that by copying them
+    unsigned char raw[sizeof hb];
+    memcpy(raw, &hb, sizeof hb);
+    HeartbeatRtc after;
+    memcpy(&after, raw, sizeof after);
+    CHECK(hbRead(after) == 86400 * 3 + 17);
+    hbWrite(after, 5);
+    CHECK(hbRead(after) == 5);
+  }
+
+  beginCase("heartbeat_rejects_garbage");
+  {
+    HeartbeatRtc hb;
+    hbWrite(hb, 1234);
+    for (size_t byte = 0; byte < sizeof hb; byte++) {
+      for (int bit = 0; bit < 8; bit++) {
+        HeartbeatRtc x = hb;
+        reinterpret_cast<unsigned char *>(&x)[byte] ^= (unsigned char)(1u << bit);
+        CHECK(hbRead(x) == 0);
+      }
+    }
+    HeartbeatRtc z;
+    memset(&z, 0, sizeof z);
+    CHECK(hbRead(z) == 0);
+    memset(&z, 0xFF, sizeof z);
+    CHECK(hbRead(z) == 0);
+    unsigned s = 1;
+    for (int i = 0; i < 1000; i++) {                 // power-on RTC contents
+      for (size_t b = 0; b < sizeof z; b++) { s = s * 1103515245u + 12345u; reinterpret_cast<unsigned char *>(&z)[b] = (unsigned char)(s >> 16); }
+      CHECK(hbRead(z) == 0);
+    }
+  }
+
+  beginCase("prov_seq0_seeds_first_seq");
+  {
+    g_nvs.clear();
+    {
+      Preferences p; p.begin("ps17", true);
+      CHECK(provSeqSeed(p.isKey("seq_hi"), p.getUInt("seq_hi", 0), 5000) == 5000);
+      p.end();
+    }
+    SeqAllocator a;
+    a.begin(provSeqSeed(false, 0, 5000));
+    CHECK(a.next() == 5000);                          // the first seq this box ever sends
+    CHECK(a.next() == 5001);
+    {
+      Preferences p; p.begin("ps17", true);
+      CHECK(p.isKey("seq_hi"));
+      uint32_t stored = p.getUInt("seq_hi", 0);
+      CHECK(stored == 5064);
+      // a reboot: the stored counter wins, PROV_SEQ0 is ignored from now on
+      CHECK(provSeqSeed(true, stored, 5000) == 5064);
+      p.end();
+    }
+    SeqAllocator b;
+    b.begin(provSeqSeed(true, 5064, 5000));
+    CHECK(b.next() == 5064);
+    CHECK(provSeqSeed(false, 0, 0) == 0);             // 0 would mean "start at 1"; PROV_SEQ0 must be >= 1
+  }
+
+  beginCase("reset_strings_match_contract");
+  {
+    const char *want[] = {"poweron", "brownout", "panic", "watchdog", "software", "deepsleep", "external", "other", "ota"};
+    for (const char *w : want) CHECK(resetStringValid(w));
+    CHECK(!resetStringValid(""));
+    CHECK(!resetStringValid(nullptr));
+    CHECK(!resetStringValid("unknown"));
+    CHECK(!resetStringValid("Panic"));
+    CHECK(!resetStringValid("brownou"));
+    bool seen[9] = {};
+    for (int r = -1; r <= 20; r++) {
+      for (int ota = 0; ota < 2; ota++) {
+        const char *s = crashResetString(r, ota);
+        CHECK(resetStringValid(s));
+        for (int i = 0; i < 9; i++) if (!strcmp(s, want[i])) seen[i] = true;
+      }
+    }
+    for (int i = 0; i < 9; i++) CHECK(seen[i]);       // every contract string is reachable
+  }
+
+  beginCase("upload_backoff_never_tight");
+  {
+    CHECK(commsNextDelayMs(true, true, 900, 0) == 5000);       // more queued: drain soon
+    CHECK(commsNextDelayMs(true, false, 900, 0) == 900000);
+    CHECK(commsNextDelayMs(false, true, 900, 1) == 60000);     // EBIG / unparsed / transport
+    CHECK(commsNextDelayMs(false, true, 900, 2) == 120000);
+    CHECK(commsNextDelayMs(false, true, 900, 4) == 480000);
+    CHECK(commsNextDelayMs(false, true, 900, 6) == 900000);    // capped at the upload period
+    CHECK(commsNextDelayMs(false, true, 900, 60) == 900000);
+    CHECK(commsNextDelayMs(false, false, 30, 1) == 30000);     // never below 30 s
+    CHECK(commsNextDelayMs(false, false, 0, 1) == 30000);
+    CHECK(commsNextDelayMs(true, false, 0, 0) == 30000);
+    for (uint32_t n = 0; n < 100; n++) CHECK(commsNextDelayMs(false, true, 900, n) >= 30000);
+  }
+
+  beginCase("restart_vetoed_during_trial");
+  {
+    CHECK(!restartAllowed(true));
+    CHECK(restartAllowed(false));
+  }
+
+  beginCase("fs_lock_wait_bounded");
+  {
+    CHECK(fsWaitFeed(0));
+    CHECK(fsWaitFeed(9 * MIN_MS));
+    CHECK(!fsWaitFeed(10 * MIN_MS));          // a stuck holder: stop feeding, let the TWDT act
+  }
+
+  beginCase("ota_window");
+  {
+    // 2027-01-15 04:30 UTC = 10:00 IST
+    const int64_t morning = 1799987400;
+    CHECK(otaWindowOpen(morning, true, 12600, 10));
+    CHECK(!otaWindowOpen(morning, false, 12600, 10));          // clock not synced
+    CHECK(!otaWindowOpen(morning, true, 12399, 10));           // battery under 12.4 V
+    CHECK(otaWindowOpen(morning, true, 12400, 99));
+    CHECK(!otaWindowOpen(morning, true, 12400, 100));          // queue backlog
+    CHECK(!otaWindowOpen(morning - 3600 - 1, true, 12600, 0)); // 08:59:59 IST
+    CHECK(otaWindowOpen(morning - 3600, true, 12600, 0));      // 09:00 IST
+    CHECK(otaWindowOpen(morning + 6 * 3600 - 1, true, 12600, 0));   // 15:59:59
+    CHECK(!otaWindowOpen(morning + 6 * 3600, true, 12600, 0));      // 16:00
+    CHECK(!otaWindowOpen(morning + 12 * 3600, true, 12600, 0));     // 22:00
+    CHECK(!otaWindowOpen(0, true, 12600, 0));
+  }
+
+  beginCase("power_unknown");
+  {
+    CHECK(powerUnknown(0, true, 0, 1000));                       // no resting reading
+    CHECK(!powerUnknown(12500, true, 1000, 1000 + 6 * HOUR_MS - 1));
+    CHECK(powerUnknown(12500, true, 1000, 1000 + 6 * HOUR_MS));  // stale for 6 h
+    CHECK(powerUnknown(12500, false, 0, 10));                    // never accepted one
+    uint32_t t = 0xFFFFFFFFu - 1000;
+    CHECK(!powerUnknown(12500, true, t, t + 5 * HOUR_MS));       // across the wrap
+    CHECK(powerUnknown(12500, true, t, t + 6 * HOUR_MS));
+  }
+
+  beginCase("get_path_device_last_exact");
+  {
+    // Rootstock 1.7 GET rule: &device=<id> is the LAST query parameter, inside the
+    // signed path_and_query; the Pi verifies these exact bytes (no re-encoding).
+    char out[160];
+    int n = mlGetPath("/api/v1/firmware/chunk?v=1.7.1&off=5&len=9", "box-01", out, sizeof out);
+    CHECK(strcmp(out, "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9&device=box-01") == 0);
+    CHECK(n == (int)strlen(out));
+    n = mlGetPath("/api/v1/firmware/chunk?v=1.7.0&off=0&len=256", "PS_17", out, sizeof out);
+    CHECK(strcmp(out, "/api/v1/firmware/chunk?v=1.7.0&off=0&len=256&device=PS_17") == 0);
+    n = mlGetPath("/api/v1/ping", "a", out, sizeof out);     // a bare path gets '?'
+    CHECK(strcmp(out, "/api/v1/ping?device=a") == 0 && n == 21);
+    // exactly fits, and one byte short
+    const char *want = "/x?device=ab";
+    CHECK(mlGetPath("/x", "ab", out, strlen(want) + 1) == (int)strlen(want));
+    CHECK(mlGetPath("/x", "ab", out, strlen(want)) == ML_ELONG && out[0] == 0);
+    CHECK(ML_ELONG == -7 && ML_EARG == -10);                 // == MODEM_ELONG / MODEM_EARG
+  }
+
+  beginCase("get_path_rejects_unsafe_device");
+  {
+    char out[64];
+    const char *bad[] = {"", "box 01", "a&b", "a/b", "a.b", "a?b", "a%20", "a=b", "\xc3\xa9", "a#"};
+    for (const char *b : bad) {
+      strcpy(out, "junk");
+      CHECK(mlGetPath("/p?x=1", b, out, sizeof out) == ML_EARG);
+      CHECK(out[0] == 0);
+    }
+    CHECK(mlGetPath("/p", nullptr, out, sizeof out) == ML_EARG);
+    CHECK(mlGetPath(nullptr, "a", out, sizeof out) == ML_EARG);
+    CHECK(mlGetPath("p", "a", out, sizeof out) == ML_EARG);           // not a path
+    CHECK(mlDeviceIdOk("AZaz09_-"));
+    char longId[66]; memset(longId, 'a', 65); longId[65] = 0;
+    CHECK(!mlDeviceIdOk(longId));                                    // 64 at most
+    longId[64] = 0;
+    CHECK(mlDeviceIdOk(longId));
+  }
+
+  beginCase("get_retry_once_after_dated_401");
+  {
+    int calls = 0;
+    int seq[4];
+    bool dated = true;
+    auto get = [&]() { return seq[calls++]; };
+    auto hadDate = [&]() { return dated; };
+    seq[0] = 401; seq[1] = 200;
+    CHECK(mlGetRetry(get, hadDate) == 200 && calls == 2);           // the Date was adopted: once more
+    calls = 0; seq[0] = 401; seq[1] = 401; seq[2] = 200;
+    CHECK(mlGetRetry(get, hadDate) == 401 && calls == 2);           // never twice
+    calls = 0; dated = false; seq[0] = 401;
+    CHECK(mlGetRetry(get, hadDate) == 401 && calls == 1);           // no Date: no retry
+    calls = 0; dated = true; seq[0] = 500;
+    CHECK(mlGetRetry(get, hadDate) == 500 && calls == 1);
+    calls = 0; seq[0] = -9;                                          // ENOCLOCK: nothing sent
+    CHECK(mlGetRetry(get, hadDate) == -9 && calls == 1);
+  }
+
+  beginCase("link_verdict_from_status");
+  {
+    // trialLinkUp: any HTTP response from the Pi is link up; a transport failure is
+    // down; a call that sent nothing (no key, too big, too long, no clock, bad arg) says nothing.
+    CHECK(mlLinkVerdict(200) == 1);
+    CHECK(mlLinkVerdict(401) == 1);
+    CHECK(mlLinkVerdict(503) == 1);
+    CHECK(mlLinkVerdict(100) == 1 && mlLinkVerdict(599) == 1);
+    CHECK(mlLinkVerdict(-8) == 1);                                   // EBIG: a reply came, too big
+    CHECK(mlLinkVerdict(713) == 0 && mlLinkVerdict(715) == 0);       // DNS, TLS
+    CHECK(mlLinkVerdict(-1) == 0 && mlLinkVerdict(-5) == 0);         // EFAIL, EDNS
+    CHECK(mlLinkVerdict(0) == 0);
+    CHECK(mlLinkVerdict(-3) == -1 && mlLinkVerdict(-6) == -1 && mlLinkVerdict(-7) == -1);
+    CHECK(mlLinkVerdict(-9) == -1 && mlLinkVerdict(-10) == -1);
+  }
+
+  beginCase("photo_query_exact");
+  {
+    char out[160];
+    int n = mlPhotoQuery("box-01", "p_20271115_1030.jpg", "aec=300&agc=2&mean=118&tries=1&psram=0", out, sizeof out);
+    CHECK(strcmp(out, "device=box-01&name=p_20271115_1030.jpg&enc=b64&aec=300&agc=2&mean=118&tries=1&psram=0") == 0);
+    CHECK(n == (int)strlen(out));
+    CHECK(mlPhotoQuery("box-01", "a.jpg", "", out, sizeof out) > 0);
+    CHECK(strcmp(out, "device=box-01&name=a.jpg&enc=b64") == 0);
+    CHECK(mlPhotoQuery("box 1", "a.jpg", "", out, sizeof out) == ML_EARG && out[0] == 0);
+    CHECK(mlPhotoQuery("b", "a/b.jpg", "", out, sizeof out) == ML_EARG);
+    CHECK(mlPhotoQuery("b", "", "", out, sizeof out) == ML_EARG);
+    CHECK(mlPhotoQuery("b", "a.jpg", "x=1 2", out, sizeof out) == ML_EARG);
+    CHECK(mlPhotoQuery("b", "a.jpg", "x=1#", out, sizeof out) == ML_EARG);
+    CHECK(mlPhotoQuery("b", "a.jpg", "", out, 10) == ML_ELONG && out[0] == 0);
+  }
+
+  printf("\nmainlogic: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}
