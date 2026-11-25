@@ -17,11 +17,12 @@
  *
  * WHAT COUNTS. Only THIS boot's reset string, panic or watchdog (crashReason(), the payload's top-level
  * `reset`). ota (first boot of a new image), software (planned, and the trial's rollback restart), poweron,
- * brownout, deepsleep, external and other never count. A crash record that is re-reported on later boots
+ * brownout, deepsleep, external (the TPL5010's reset) and other never count. A task hang is caught first by
+ * the 60 s TWDT, which is a `watchdog` reset and does count; the TPL5010 only fires when that fails. A crash record that is re-reported on later boots
  * (crashlog keeps it until the Pi acks) arrives on a boot whose reset is NOT panic|watchdog, so it is
  * never counted twice: a crash counts once, on the boot that follows it.
- * Caveat for Task 13: stage/sub come from crashInfo(); a watchdog reset while an older record is still
- * unacked reports the OLDER record's stage (crashDecide keeps it). See the report.
+ * stage/sub are the dead boot's OWN breadcrumb (crashBootStage()/crashBootSub(), 0 = unknown -> G_NONE),
+ * not the carried unacked record's.
  *
  * ARMING. Every counted crash (including G_NONE ones) is pushed on a 4-entry ring, oldest first. The guard
  * arms for one Guardable when the THREE most recent counted crashes are all that Guardable and the oldest
@@ -37,21 +38,31 @@
  *
  * CLOCK. Each boot restarts up_s at 0 and the wall clock is not synced at boot, so neither serves.
  * The state carries `accumS`, accumulated UPTIME in seconds: every boot adds the previous boot's
- * up_s at its end (the caller reads it from its RTC heartbeat, 0 when unknown) plus 1 s, so a loop of
- * zero-uptime boots still moves the clock. Now = accumS + this boot's up_s (guardBlocks' nowUpS). All
- * comparisons are modular uint32 differences, so the 2^32 s wrap is harmless. Uptime is the honest
- * measure for a crash loop (boots seconds apart). Time with the power off is not counted, so after a
- * power cut the windows stretch (the safe direction); a boot whose state came from NVS may be missing
- * the last boot's uptime for the same reason.
+ * up_s at its end (the caller reads it from its RTC heartbeat, 0 when unknown; capped at 25 h so a
+ * garbage value cannot push the clock around) plus 1 s, so a loop of zero-uptime boots still moves the
+ * clock. Now = accumS + this boot's up_s (guardBlocks' nowUpS). Comparisons are modular uint32 differences.
+ * A guard whose end is more than 24 h ahead of now (corrupt or hostile state) counts as expired and is
+ * cleared, and ring entries from the future are dropped, on load and at every boot: nothing can hold a
+ * subsystem off for longer than 24 h.
+ * Power cuts: RTC is lost, so the previous boot's uptime is unknown. guardTick() (the sampler loop calls
+ * it) checkpoints accumS + up to NVS at most once per hour of uptime while a guard runs or a crash is
+ * inside the 6 h window. A boot that restores from NVS adds one checkpoint interval (GUARD_CKPT_S), the
+ * most uptime a cut can lose, so uptime is never under-counted: a guard is held for at most 24 h of
+ * real uptime (and a little less per power cut), never longer.
+ * up_s comes from esp_timer_get_time() (64-bit, monotonic, thread-safe, no shared state), so hooks may be
+ * called from either task. The only mutable state is g_cg, written at boot (guardBegin) and by the
+ * sampler's guardTick (one word, nvsS); everything else reads it.
  *
- * PERSISTENCE. 38-byte blob: magic "CG17", ring, n, active, untilUpS, accumS, CRC32. It lives in
- * RTC_NOINIT (g_guardRtc) and is mirrored to NVS ps17/cg (hex) on every change (guardSave, once per
- * boot). At boot: RTC if magic and CRC and ranges are valid, else NVS, else empty.
+ * PERSISTENCE. 42-byte blob: magic "CG17", ring, n, active, untilUpS, accumS, nvsS, CRC32. It lives in
+ * RTC_NOINIT (g_guardRtc), rewritten on every boot, and is mirrored to NVS ps17/cg (hex) only when the
+ * guard changes (arm, re-arm, clear), or the ring changes and the last NVS write is over an hour of
+ * accumulated uptime old (or never), or on the guardTick checkpoint: a 100-boot crash loop at the core is a
+ * handful of writes. RTC survives panic and watchdog resets; NVS only matters across power cuts. At boot:
+ * RTC if magic, CRC and ranges are valid, else NVS, else empty.
  *
  * TASK 13 WIRING. guardBegin(prevBootUpS) once at boot after crashBegin(); sensorsSetBlockHook(guardBlockHook);
  * camRun checks guardCamBlocked(); the payload's crash.guard is guardToJson(crashObject) (name or null);
- * the guarded sensor reports sens.<x>="guarded" through sensors.h. guardUpS() is this boot's up_s,
- * robust to the 49-day millis wrap provided it is called at least every ~49 days (the hooks do).
+ * the guarded sensor reports sens.<x>="guarded" through sensors.h; the sampler loop calls guardTick().
  */
 #include <stdint.h>
 #include <string.h>
@@ -66,9 +77,13 @@
 
 #ifdef ARDUINO
 #include <esp_attr.h>
+#include <esp_timer.h>
 #define GUARD_RTC RTC_NOINIT_ATTR
+inline uint64_t guardMonoUs() { return (uint64_t)esp_timer_get_time(); }   // since boot, 64-bit, thread-safe
 #else
 #define GUARD_RTC
+static uint64_t g_guardMonoUs = 0;                                          // host fake: the test sets it
+inline uint64_t guardMonoUs() { return g_guardMonoUs; }
 #endif
 
 constexpr Guardable G_NONE = (Guardable)0;
@@ -88,6 +103,8 @@ static const uint32_t GUARD_REARM_S = 6 * 3600u;
 static const uint8_t GUARD_RING = 4;
 static const uint8_t GUARD_NEED = 3;
 static const uint8_t GUARD_MAX_ID = 7;
+static const uint32_t GUARD_PREV_MAX_S = 25 * 3600u;   // a boot's reported uptime is capped here
+static const uint32_t GUARD_CKPT_S = 3600u;            // NVS checkpoint interval; also the bonus on an NVS restore
 
 struct CrashGuard {
   uint8_t ring[GUARD_RING];        // counted crashes, oldest first, [0..n)
@@ -96,6 +113,7 @@ struct CrashGuard {
   Guardable active;                // G_NONE, or the guarded one (remembered 6 h past expiry for the re-arm)
   uint32_t untilUpS;               // accumulated-uptime second the guard ends
   uint32_t accumS;                 // accumulated uptime at the start of this boot
+  uint32_t nvsS;                   // accumulated uptime at the last NVS write (0 = never)
 };
 
 inline void guardInit(CrashGuard &g) { memset(&g, 0, sizeof g); }
@@ -119,13 +137,28 @@ inline const char *guardName(Guardable g) {
   }
 }
 
-inline bool guardExpired(const CrashGuard &g, uint32_t now) { return (int32_t)(now - g.untilUpS) >= 0; }
+/* A guard is on only while its end is 1..24 h ahead of now: past, or further than 24 h ahead (corrupt), is expired. */
+inline bool guardExpired(const CrashGuard &g, uint32_t now) { return (uint32_t)(g.untilUpS - now - 1u) >= GUARD_HOLD_S; }
 
 inline bool guardIsCrashReset(const char *r) { return r && (!strcmp(r, "panic") || !strcmp(r, "watchdog")); }
 
+/* Clear a guard that ends more than 24 h ahead and drop ring entries from the future. */
+inline void guardSanitise(CrashGuard &g) {
+  if (g.n > GUARD_RING) g.n = 0;
+  if (g.active != G_NONE && (int32_t)(g.untilUpS - g.accumS) > (int32_t)GUARD_HOLD_S) { g.active = G_NONE; g.untilUpS = 0; }
+  uint8_t k = 0;
+  for (uint8_t i = 0; i < g.n; i++) {
+    if ((int32_t)(g.accumS - g.ringUpS[i]) < 0) continue;
+    g.ring[k] = g.ring[i]; g.ringUpS[k] = g.ringUpS[i]; k++;
+  }
+  g.n = k;
+}
+
 /* One boot. `prevBootUpS` = the previous boot's up_s at its end (0 if unknown). */
 inline void guardOnBoot(CrashGuard &g, const char *reset, uint8_t stage, uint8_t sub, uint32_t prevBootUpS) {
+  if (prevBootUpS > GUARD_PREV_MAX_S) prevBootUpS = GUARD_PREV_MAX_S;
   g.accumS += prevBootUpS + 1;
+  guardSanitise(g);
   uint32_t now = g.accumS;
   if (g.active != G_NONE && guardExpired(g, now) && (uint32_t)(now - g.untilUpS) >= GUARD_REARM_S) {
     g.active = G_NONE; g.untilUpS = 0;                 // re-arm window over
@@ -155,9 +188,9 @@ inline bool guardBlocks(const CrashGuard &g, Guardable who, uint32_t nowUpS) {
   return who != G_NONE && g.active == who && !guardExpired(g, g.accumS + nowUpS);
 }
 
-// ---- persistence: blob = magic, n, active, ring[4], ringUpS[4], until, accum, crc32 ----
+// ---- persistence: blob = magic, n, active, ring[4], ringUpS[4], until, accum, nvsS, crc32 ----
 static const uint32_t GUARD_MAGIC = 0x43473137u;   // "CG17"
-static const size_t GUARD_BLOB = 38;
+static const size_t GUARD_BLOB = 42;
 struct GuardBlob { uint8_t b[GUARD_BLOB]; };
 
 inline uint32_t guardCrc32(const uint8_t *p, size_t n) {
@@ -174,20 +207,21 @@ inline GuardBlob guardPack(const CrashGuard &g) {
   guardPut32(p, GUARD_MAGIC); p[4] = g.n; p[5] = (uint8_t)g.active;
   memcpy(p + 6, g.ring, GUARD_RING);
   for (int i = 0; i < GUARD_RING; i++) guardPut32(p + 10 + 4 * i, g.ringUpS[i]);
-  guardPut32(p + 26, g.untilUpS); guardPut32(p + 30, g.accumS);
-  guardPut32(p + 34, guardCrc32(p, 34));
+  guardPut32(p + 26, g.untilUpS); guardPut32(p + 30, g.accumS); guardPut32(p + 34, g.nvsS);
+  guardPut32(p + 38, guardCrc32(p, 38));
   return o;
 }
 
 inline bool guardUnpack(const uint8_t *p, CrashGuard &out) {
-  if (guardGet32(p) != GUARD_MAGIC || guardGet32(p + 34) != guardCrc32(p, 34)) return false;
+  if (guardGet32(p) != GUARD_MAGIC || guardGet32(p + 38) != guardCrc32(p, 38)) return false;
   if (p[4] > GUARD_RING || p[5] > GUARD_MAX_ID) return false;
   for (int i = 0; i < GUARD_RING; i++) if (p[6 + i] > GUARD_MAX_ID) return false;
   guardInit(out);
   out.n = p[4]; out.active = (Guardable)p[5];
   memcpy(out.ring, p + 6, GUARD_RING);
   for (int i = 0; i < GUARD_RING; i++) out.ringUpS[i] = guardGet32(p + 10 + 4 * i);
-  out.untilUpS = guardGet32(p + 26); out.accumS = guardGet32(p + 30);
+  out.untilUpS = guardGet32(p + 26); out.accumS = guardGet32(p + 30); out.nvsS = guardGet32(p + 34);
+  guardSanitise(out);
   return true;
 }
 
@@ -214,17 +248,19 @@ inline bool guardNvsRead(CrashGuard &out) {
   return guardUnpack(b, out);
 }
 
-/* RTC if valid, else the NVS mirror, else empty. */
-inline void guardLoad(CrashGuard &out) {
-  if (guardUnpack(g_guardRtc, out)) return;
-  if (guardNvsRead(out)) return;
+/* RTC if valid, else the NVS mirror (plus one checkpoint interval: what a cut can have lost), else empty. */
+inline bool guardLoad(CrashGuard &out) {   // true when it came from NVS (the caller must write the bonus back)
+  if (guardUnpack(g_guardRtc, out)) return false;
+  if (guardNvsRead(out)) { out.accumS += GUARD_CKPT_S; guardSanitise(out); return true; }
   guardInit(out);
+  return false;
 }
 
-/* RTC always; NVS mirror too. False when NVS refused the write (RTC still holds the state). */
-inline bool guardSave(const CrashGuard &g) {
+inline void guardSaveRtc(const CrashGuard &g) { GuardBlob b = guardPack(g); memcpy(g_guardRtc, b.b, GUARD_BLOB); }
+
+/* The NVS mirror. False when NVS refused the write. */
+inline bool guardSaveNvs(const CrashGuard &g) {
   GuardBlob b = guardPack(g);
-  memcpy(g_guardRtc, b.b, GUARD_BLOB);
   char hex[GUARD_BLOB * 2 + 1];
   for (size_t i = 0; i < GUARD_BLOB; i++) snprintf(hex + i * 2, 3, "%02x", b.b[i]);
   Preferences p;
@@ -234,30 +270,51 @@ inline bool guardSave(const CrashGuard &g) {
   return ok;
 }
 
-// ---- this boot's up_s: accumulates millis deltas as u32, so the 49-day millis wrap is harmless ----
-static uint32_t g_guardLastMs = 0;
-static uint64_t g_guardUpMs = 0;
-inline uint32_t guardUpS() {
-  uint32_t m = (uint32_t)millis();
-  g_guardUpMs += (uint32_t)(m - g_guardLastMs);
-  g_guardLastMs = m;
-  return (uint32_t)(g_guardUpMs / 1000u);
-}
+/* RTC always; NVS too. False when NVS refused the write (RTC still holds the state). */
+inline bool guardSave(const CrashGuard &g) { guardSaveRtc(g); return guardSaveNvs(g); }
 
-/* Test hook and cold start: empty state, RTC blob invalid, clock anchored now. */
+/* This boot's up_s: 64-bit, monotonic, no state. */
+inline uint32_t guardUpS() { return (uint32_t)(guardMonoUs() / 1000000ull); }
+
+static uint32_t g_guardLastCkptUp = 0;   // up_s of the last checkpoint this boot (sampler task only)
+
+/* Cold start / test hook: empty state, RTC blob invalid. */
 inline void guardBootReset() {
   guardInit(g_cg);
   memset(g_guardRtc, 0, sizeof g_guardRtc);
-  g_guardUpMs = 0; g_guardLastMs = (uint32_t)millis();
+  g_guardLastCkptUp = 0;
 }
 
 /* Once per boot, after crashBegin(). prevBootUpS: the previous boot's up_s at its end (0 if unknown). */
 inline void guardBegin(uint32_t prevBootUpS) {
-  guardLoad(g_cg);
-  bool crashed = crashPending();
-  guardOnBoot(g_cg, crashReason(), crashed ? crashInfo().stage : 0, crashed ? crashInfo().sub : 0, prevBootUpS);
-  guardSave(g_cg);
-  g_guardUpMs = 0; g_guardLastMs = (uint32_t)millis();
+  bool fromNvs = guardLoad(g_cg);
+  CrashGuard before = g_cg;
+  guardOnBoot(g_cg, crashReason(), crashBootStage(), crashBootSub(), prevBootUpS);
+  bool guardChanged = before.active != g_cg.active || before.untilUpS != g_cg.untilUpS;
+  bool ringChanged = before.n != g_cg.n || memcmp(before.ring, g_cg.ring, sizeof before.ring) != 0 ||
+                     memcmp(before.ringUpS, g_cg.ringUpS, sizeof before.ringUpS) != 0;
+  bool nvs = guardChanged || fromNvs || (ringChanged && (g_cg.nvsS == 0 || (uint32_t)(g_cg.accumS - g_cg.nvsS) >= GUARD_CKPT_S));
+  if (nvs) g_cg.nvsS = g_cg.accumS;
+  guardSaveRtc(g_cg);
+  if (nvs) guardSaveNvs(g_cg);
+  g_guardLastCkptUp = 0;
+}
+
+/* Sampler loop, any rate. While a guard runs or a crash is inside the 6 h window, checkpoint the
+ * accumulated uptime to NVS at most once per hour of uptime (what a power cut would otherwise lose). */
+inline void guardTick() {
+  uint32_t up = guardUpS();
+  if ((uint32_t)(up - g_guardLastCkptUp) < GUARD_CKPT_S) return;
+  g_guardLastCkptUp = up;
+  uint32_t now = g_cg.accumS + up;
+  bool need = g_cg.active != G_NONE && !guardExpired(g_cg, now);
+  for (uint8_t i = 0; i < g_cg.n && !need; i++) if ((uint32_t)(now - g_cg.ringUpS[i]) < GUARD_WINDOW_S) need = true;
+  if (!need) return;
+  CrashGuard c = g_cg;
+  c.accumS = now; c.nvsS = now;
+  g_cg.nvsS = now;
+  guardSaveRtc(g_cg);
+  guardSaveNvs(c);
 }
 
 // ---- hooks and payload ----
@@ -266,8 +323,7 @@ inline bool guardCamBlocked() { return guardBlockHook((uint8_t)G_CAM); }
 
 /* Name of the subsystem currently blocked, or nullptr. */
 inline const char *guardPayloadName() {
-  uint32_t up = guardUpS();
-  if (g_cg.active == G_NONE || guardExpired(g_cg, g_cg.accumS + up)) return nullptr;
+  if (g_cg.active == G_NONE || guardExpired(g_cg, g_cg.accumS + guardUpS())) return nullptr;
   return guardName(g_cg.active);
 }
 inline void guardToJson(JsonObject crash) {
