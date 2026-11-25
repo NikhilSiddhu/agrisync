@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "guard_ids.h"
 #include "health.h"
 
 static int g_pass = 0, g_fail = 0;
@@ -171,7 +172,9 @@ static void plausible_ranges_and_jump() {
   CHECK(plausible(K_SKY, -60.0f, NAN, 0) && plausible(K_SKY, 60.0f, NAN, 0));
   CHECK(!plausible(K_SKY, -60.1f, NAN, 0) && !plausible(K_SKY, 60.1f, NAN, 0));
   CHECK(plausible(K_MV, 0.0f, NAN, 0) && plausible(K_MV, 4096.0f, NAN, 0));
-  CHECK(!plausible(K_MV, -0.5f, NAN, 0) && !plausible(K_MV, 4096.5f, NAN, 0));
+  CHECK(!plausible(K_MV, -10.5f, NAN, 0) && !plausible(K_MV, 4096.5f, NAN, 0));
+  // plausible() itself still rejects any negative; near-zero ADS noise is cleaned first (adsCleanMv)
+  CHECK(!plausible(K_MV, -0.5f, NAN, 0));
 }
 
 static void health_names() {
@@ -302,6 +305,120 @@ static void sht_heater_across_millis_wrap() {
   CHECK(s.sAgo(now) == (int32_t)(total / 1000));
 }
 
+static void ads_near_zero_negatives() {
+  beginCase("ads_near_zero_negatives");
+  CHECK(adsCleanMv(-0.125f) == 0.0f && adsCleanMv(-0.375f) == 0.0f);   // -1..-3 LSB at 0 V
+  CHECK(adsCleanMv(-10.0f) == 0.0f);
+  CHECK(adsCleanMv(-10.1f) == -10.1f);                                 // still rejected below
+  CHECK(plausible(K_MV, adsCleanMv(-0.375f), NAN, 0));
+  CHECK(!plausible(K_MV, adsCleanMv(-10.1f), NAN, 0));
+  CHECK(adsCleanMv(1234.5f) == 1234.5f && adsCleanMv(0.0f) == 0.0f);
+}
+
+static void reprobe_just_before_wrap() {
+  beginCase("reprobe_just_before_wrap");
+  uint32_t t = 0xFFFFFFFFu - 30000u;                 // probe 30 s before the wrap: t + 1 h overflows
+  Health a; healthOnResult(a, false, t);
+  CHECK(!healthShouldReprobe(a, t));
+  CHECK(!healthShouldReprobe(a, t + 10000));         // wrapped region just after the probe
+  CHECK(!healthShouldReprobe(a, t + 3600000UL - 1));
+  CHECK(healthShouldReprobe(a, t + 3600000UL));
+  CHECK(withinMs(t + 249, t, 250) && !withinMs(t + 250, t, 250));
+  CHECK(withinMs(5, 0xFFFFFFFFu - 10, 250));         // across the wrap
+}
+
+static void guard_ids_match_12b() {
+  beginCase("guard_ids_match_12b");
+  CHECK(GD_BME == 2 && GD_SHT == 3 && GD_ADS == 4 && GD_MLX == 5 && GD_DS == 6 && GD_RAIN == 7);
+}
+
+static void sens_state_names() {
+  beginCase("sens_state_names");
+  CHECK(!strcmp(sensName(S_OK, false, false), "ok"));
+  CHECK(!strcmp(sensName(S_OK, true, false), "heating"));
+  CHECK(!strcmp(sensName(S_SUSPECT, true, false), "suspect"));       // heating only qualifies an OK sensor
+  CHECK(!strcmp(sensName(S_OK, false, true), "guarded"));
+  CHECK(!strcmp(sensName(S_DEAD, true, true), "guarded"));           // guarded wins
+  CHECK(!strcmp(sensName(S_ABSENT, false, false), "absent"));
+}
+
+static void skipped_powercycle_keeps_step() {
+  beginCase("skipped_powercycle_keeps_step");
+  Health h; healthOnResult(h, true, 0);
+  for (int i = 0; i < 5; i++) healthOnResult(h, false, 10 + i);       // POWERCYCLE handed out
+  CHECK(h.step == R_POWERCYCLE);
+  healthUnconsume(h);                                                 // glue skipped it: already cycled this sample
+  CHECK(h.step == R_BUSCLEAR && h.st == S_RECOVERING);
+  CHECK(healthOnResult(h, false, 100) == R_POWERCYCLE && h.st == S_RECOVERING);   // handed out again, not DEAD
+  CHECK(healthOnResult(h, false, 200) == R_GIVEUP && h.st == S_DEAD);
+  Health g; healthOnResult(g, true, 0);
+  for (int i = 0; i < 4; i++) healthOnResult(g, false, 10 + i);       // BUSCLEAR
+  healthUnconsume(g); CHECK(g.step == R_SOFTRESET);
+  Health k; healthOnResult(k, true, 0); healthOnResult(k, false, 1); healthOnResult(k, false, 2);
+  healthUnconsume(k); CHECK(k.step == R_RECONFIG && k.st == S_SUSPECT);   // other steps untouched
+}
+
+static bool eq8(const uint8_t *a, const uint8_t *b) { return !memcmp(a, b, 8); }
+static void rom(uint8_t *r, uint8_t id) { for (int i = 0; i < 8; i++) r[i] = (uint8_t)(0x28 + id * 16 + i); }
+
+static void ds_rom_pinning() {
+  beginCase("ds_rom_pinning");
+  uint8_t A[2][8], B[2][8], R[3][8];
+  rom(A[0], 1); rom(A[1], 2);
+  DsPins p;
+  // first discovery: first = canopy, second = soil, pinned
+  DsMatch m = dsAssign(p, A, 2);
+  CHECK(m.canopy == 0 && m.soil == 1 && m.changed && p.hasCanopy && p.hasSoil);
+  CHECK(eq8(p.canopy, A[0]) && eq8(p.soil, A[1]));
+  // enumeration order flips: roles follow the ROM, not the index
+  rom(B[0], 2); rom(B[1], 1);
+  m = dsAssign(p, B, 2);
+  CHECK(m.canopy == 1 && m.soil == 0 && !m.changed);
+  // canopy probe dead: only the soil ROM answers; it stays soil, canopy is null
+  rom(R[0], 2);
+  m = dsAssign(p, R, 1);
+  CHECK(m.canopy == -1 && m.soil == 0 && !m.changed);
+  // soil dead: canopy stays canopy
+  rom(R[0], 1);
+  m = dsAssign(p, R, 1);
+  CHECK(m.canopy == 0 && m.soil == -1);
+  // nothing answers
+  m = dsAssign(p, R, 0); CHECK(m.canopy == -1 && m.soil == -1 && !m.changed);
+  // only one probe ever seen: pin only that one (as canopy)
+  DsPins q; rom(R[0], 5);
+  m = dsAssign(q, R, 1);
+  CHECK(m.canopy == 0 && m.soil == -1 && m.changed && q.hasCanopy && !q.hasSoil);
+  // a second probe plugged in later becomes soil and is pinned; the canopy keeps its role either way round
+  rom(R[0], 6); rom(R[1], 5);
+  m = dsAssign(q, R, 2);
+  CHECK(m.canopy == 1 && m.soil == 0 && m.changed && q.hasSoil);
+  // a stranger probe next to two pinned ones is ignored
+  rom(R[0], 9); rom(R[1], 5); rom(R[2], 6);
+  m = dsAssign(q, R, 3);
+  CHECK(m.canopy == 1 && m.soil == 2 && !m.changed);
+  // empty bus never pins
+  DsPins e; m = dsAssign(e, R, 0); CHECK(!m.changed && !e.hasCanopy && !e.hasSoil);
+  // NVS blob round trip and validation
+  uint8_t blob[DS_PINS_BLOB]; dsPinsPack(p, blob);
+  DsPins u; CHECK(dsPinsUnpack(u, blob, DS_PINS_BLOB));
+  CHECK(u.hasCanopy && u.hasSoil && eq8(u.canopy, p.canopy) && eq8(u.soil, p.soil));
+  CHECK(!dsPinsUnpack(u, blob, DS_PINS_BLOB - 1));
+  blob[0] = 7; CHECK(!dsPinsUnpack(u, blob, DS_PINS_BLOB));
+  DsPins one; one.hasCanopy = true; memcpy(one.canopy, A[0], 8);
+  dsPinsPack(one, blob); DsPins v; CHECK(dsPinsUnpack(v, blob, DS_PINS_BLOB) && v.hasCanopy && !v.hasSoil);
+  p.clear(); CHECK(!p.hasCanopy && !p.hasSoil);
+}
+
+static void sht_failed_read_restarts_clock() {
+  beginCase("sht_failed_read_restarts_clock");
+  ShtHeater s; uint32_t t = 0;
+  s.update(98.0f, 95, 30, t); s.update(98.0f, 95, 30, t + 20 * MIN);
+  s.update(NAN, 95, 30, t + 25 * MIN);                      // what the glue now sends on a failed read
+  CHECK(!s.update(98.0f, 95, 30, t + 35 * MIN));
+  CHECK(!s.update(98.0f, 95, 30, t + 64 * MIN));
+  CHECK(s.update(98.0f, 95, 30, t + 65 * MIN));
+}
+
 int main() {
   bme_garbage_rejected();
   two_fails_to_suspect();
@@ -321,6 +438,13 @@ int main() {
   sht_heater_trigger();
   sht_heater_flags_and_ago();
   sht_heater_across_millis_wrap();
+  ads_near_zero_negatives();
+  reprobe_just_before_wrap();
+  guard_ids_match_12b();
+  sens_state_names();
+  skipped_powercycle_keeps_step();
+  ds_rom_pinning();
+  sht_failed_read_restarts_clock();
   if (getenv("HEALTH_CANARY")) { beginCase("canary"); CHECK(false); }
   printf("\nhealth_host_test: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

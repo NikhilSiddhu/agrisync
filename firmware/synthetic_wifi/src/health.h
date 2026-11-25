@@ -40,6 +40,11 @@
  */
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
+
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
 
 static const int32_t HEALTH_NO_INT = INT32_MIN;      // same value as READING_NO_INT in record.h
 static const uint32_t HEALTH_REPROBE_MS = 3600000UL; // ABSENT / DEAD reprobe period
@@ -77,6 +82,13 @@ inline bool plausible(Kind k, float v, float last, uint32_t dtMs) {
   }
   return false;
 }
+
+/* Wrap-safe "still inside dur ms of then". */
+inline bool withinMs(uint32_t now, uint32_t then, uint32_t dur) { return (uint32_t)(now - then) < dur; }
+
+/* ADS1115 at 0 V reads a few LSB negative (1 LSB = 0.125 mV at +-4.096 V). -10..0 mV is
+ * noise and becomes 0; anything below -10 mV is left alone so plausible() rejects it. */
+inline float adsCleanMv(float mv) { return (mv >= -10.0f && mv < 0.0f) ? 0.0f : mv; }
 
 /* Feed one probe/read result. Returns the recovery step to perform now (see header comment). */
 inline RStep healthOnResult(Health &h, bool ok, uint32_t nowMs) {
@@ -124,6 +136,59 @@ inline const char *healthName(SState s) {
   return "absent";
 }
 
+/* sens{} name: "guarded" (driver skipped by the 12b block hook) wins; "heating" qualifies only an OK sensor. */
+inline const char *sensName(SState st, bool heating, bool guarded) {
+  if (guarded) return "guarded";
+  if (st == S_OK && heating) return "heating";
+  return healthName(st);
+}
+
+/* The glue skipped a BUSCLEAR/POWERCYCLE (already ran this sample): give the step back so the
+ * next failure hands it out again instead of burning a rung of the ladder. */
+inline void healthUnconsume(Health &h) {
+  if (h.step == R_BUSCLEAR || h.step == R_POWERCYCLE) h.step = (RStep)(h.step - 1);
+}
+
+// ---------------------------------------------------------------- DS18B20 ROM pinning
+/* Canopy = first probe ever discovered, soil = second; pinned by ROM so a dead probe never
+ * promotes the other one into its role. Persisted in NVS ps17/ds_rom as a 17-byte blob. */
+struct DsPins {
+  bool hasCanopy = false, hasSoil = false;
+  uint8_t canopy[8] = {0}, soil[8] = {0};
+  void clear() { hasCanopy = hasSoil = false; memset(canopy, 0, 8); memset(soil, 0, 8); }
+};
+struct DsMatch { int canopy = -1, soil = -1; bool changed = false; };   // indices into the scanned list
+
+inline DsMatch dsAssign(DsPins &p, const uint8_t (*roms)[8], int n) {
+  DsMatch m;
+  for (int i = 0; i < n; i++) {
+    if (p.hasCanopy && m.canopy < 0 && !memcmp(roms[i], p.canopy, 8)) m.canopy = i;
+    else if (p.hasSoil && m.soil < 0 && !memcmp(roms[i], p.soil, 8)) m.soil = i;
+  }
+  if (n >= 1 && !p.hasCanopy && !p.hasSoil) {          // first discovery
+    memcpy(p.canopy, roms[0], 8); p.hasCanopy = true; m.canopy = 0; m.changed = true;
+    if (n >= 2) { memcpy(p.soil, roms[1], 8); p.hasSoil = true; m.soil = 1; }
+    return m;
+  }
+  if (p.hasCanopy && !p.hasSoil) {                      // a second probe appears later
+    for (int i = 0; i < n; i++)
+      if (i != m.canopy) { memcpy(p.soil, roms[i], 8); p.hasSoil = true; m.soil = i; m.changed = true; break; }
+  }
+  return m;
+}
+
+static const size_t DS_PINS_BLOB = 17;                  // flags byte (1=canopy, 2=soil) + 8 + 8
+inline void dsPinsPack(const DsPins &p, uint8_t out[DS_PINS_BLOB]) {
+  out[0] = (uint8_t)((p.hasCanopy ? 1 : 0) | (p.hasSoil ? 2 : 0));
+  memcpy(out + 1, p.canopy, 8); memcpy(out + 9, p.soil, 8);
+}
+inline bool dsPinsUnpack(DsPins &p, const uint8_t *in, size_t len) {
+  if (!in || len != DS_PINS_BLOB || in[0] > 3) return false;
+  p.hasCanopy = in[0] & 1; p.hasSoil = in[0] & 2;
+  memcpy(p.canopy, in + 1, 8); memcpy(p.soil, in + 9, 8);
+  return true;
+}
+
 template <typename T> inline T median3(T a, T b, T c) {
   if (a > b) { T t = a; a = b; b = t; }
   if (b > c) { T t = b; b = c; c = t; }
@@ -155,7 +220,7 @@ struct PulseCounter {
   volatile uint32_t count = 0;
   volatile uint32_t lastMs = 0;
   volatile bool seen = false;       // armed flag: false until the first tip
-  void onEdge(uint32_t nowMs) {
+  void IRAM_ATTR onEdge(uint32_t nowMs) {
     if (seen && (uint32_t)(nowMs - lastMs) < 200) return;
     seen = true; lastMs = nowMs; count = count + 1;
   }
