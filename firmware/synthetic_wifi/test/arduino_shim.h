@@ -373,9 +373,20 @@ inline esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
   g_ota.state[g_ota.running] = ESP_OTA_IMG_VALID;
   return ESP_OK;
 }
+// Is the slot other than the running one something a rollback may return to? (My reading of IDF
+// esp_ota_mark_app_invalid_rollback_and_reboot: it looks up the previous app slot and returns
+// ESP_ERR_OTA_ROLLBACK_FAILED when there is none that is bootable and whose otadata state is not
+// UNDEFINED / INVALID / ABORTED. Task 19 bench-verifies.)
+inline bool shimOtaRollbackTarget() {
+  int o = 1 - g_ota.running;
+  if (!g_ota.bootable[o]) return false;
+  esp_ota_img_states_t s = g_ota.state[o];
+  return !(s == ESP_OTA_IMG_UNDEFINED || s == ESP_OTA_IMG_INVALID || s == ESP_OTA_IMG_ABORTED);
+}
 inline esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot() {
   g_ota.rollbackCalls++;
   if (g_ota.rollbackErr != ESP_OK) return g_ota.rollbackErr;
+  if (!shimOtaRollbackTarget()) return ESP_ERR_OTA_ROLLBACK_FAILED;
   g_ota.state[g_ota.running] = ESP_OTA_IMG_INVALID;
   g_ota.rebootRequested = true;
   return ESP_OK;
@@ -403,18 +414,30 @@ inline void shimOtaInstall(const std::string &ver, const std::string &bytes) {
   g_ota.version[o] = ver; g_ota.bytes[o] = bytes;
   g_ota.state[o] = ESP_OTA_IMG_NEW; g_ota.bootable[o] = true;
 }
-// A reset (any cause) as the rollback-enabled bootloader sees it.
+// A box flashed over the serial cable: the image sits in ota_0, there is no otadata, so its state
+// is UNDEFINED (esp_ota_get_state_partition fails: trialBegin does nothing) and ota_1 holds nothing.
+// My reading of IDF: with no otadata the bootloader boots the first OTA slot (ota_0); the runtime
+// rollback call finds no previous slot with a usable state and returns ESP_ERR_OTA_ROLLBACK_FAILED,
+// while a RESET of a pending ota_1 image still falls back to ota_0 because the bootloader only needs
+// a bootable image there. So after the first OTA a refused runtime rollback does NOT mean a reset
+// would strand the box. Task 19 bench-verifies this.
+inline void shimOtaSerialFlashed(const std::string &ver = "1.7.0") {
+  shimOtaReset();
+  g_ota.state[0] = ESP_OTA_IMG_UNDEFINED; g_ota.state[1] = ESP_OTA_IMG_UNDEFINED;
+  g_ota.version[0] = ver; g_ota.bootable[0] = true; g_ota.bootable[1] = false; g_ota.running = 0;
+}
+// A reset (any cause) as the rollback-enabled bootloader sees it. Never runs a non-bootable slot.
 inline void shimOtaBootloaderReboot() {
   shimReboot();
   g_ota.rebootRequested = false;
   int r = g_ota.running, o = 1 - r;
-  if (g_ota.state[r] == ESP_OTA_IMG_INVALID) { g_ota.running = o; return; }   // explicit rollback
+  if (g_ota.state[r] == ESP_OTA_IMG_INVALID) { if (g_ota.bootable[o]) g_ota.running = o; return; }   // explicit rollback
   if (g_ota.state[r] == ESP_OTA_IMG_PENDING_VERIFY) {                         // never validated: aborted
     g_ota.state[r] = ESP_OTA_IMG_ABORTED;
     if (g_ota.bootable[o]) g_ota.running = o;
     return;
   }
-  if (g_ota.state[o] == ESP_OTA_IMG_NEW) {                                    // an installed update boots
+  if (g_ota.state[o] == ESP_OTA_IMG_NEW && g_ota.bootable[o]) {               // an installed update boots
     g_ota.running = o;
     g_ota.state[o] = ESP_OTA_IMG_PENDING_VERIFY;
   }
