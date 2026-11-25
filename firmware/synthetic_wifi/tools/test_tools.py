@@ -216,6 +216,8 @@ from mock_server import hmac_sig  # noqa: E402
 
 PROTO = Path(os.environ.get("ROOTSTOCK_PROTOCOL_DIR",
                             HERE.parents[3] / "rootstock-2" / "protocol" / "1.7"))
+NOT_REPLAYED = ("Rootstock vectors NOT REPLAYED: ROOTSTOCK_PROTOCOL_DIR is unset and the default "
+                "../rootstock-2/protocol/1.7 is missing; set it to replay the protocol vectors")
 NOW = 1795586400
 DEV = "TEST-BOX-1"
 KEY = bytes.fromhex("aa" * 32)
@@ -456,7 +458,7 @@ def test_every_reply_has_a_date_header(c):
 def _vector(name):
     p = PROTO / "vectors" / name
     if not p.exists():
-        pytest.skip("Rootstock protocol vectors not found")
+        pytest.skip(NOT_REPLAYED)
     return json.loads(p.read_text())
 
 
@@ -537,7 +539,7 @@ def test_chunk_range_and_version(mock):
 def _test_keys():
     d = PROTO / "keys" / "TEST-ONLY"
     if not d.exists():
-        pytest.skip("Rootstock TEST keys not found")
+        pytest.skip(NOT_REPLAYED)
     load = lambda n: serialization.load_pem_private_key((d / n).read_bytes(), None)
     return load("settings-key.pem"), load("ota-k1.pem")
 
@@ -587,7 +589,7 @@ def test_settings_offered_signed_then_absent_when_applied(full):
 def test_settings_body_matches_the_rootstock_defaults():
     p = PROTO / "settings.json"
     if not p.exists():
-        pytest.skip("no Rootstock protocol dir")
+        pytest.skip(NOT_REPLAYED)
     reg = json.loads(p.read_text())
     assert [k for k, _ in mock_server.SETTINGS_DEFAULTS] == [k for k in reg["order"] if k != "seq"]
     for k, v in mock_server.SETTINGS_DEFAULTS:
@@ -1015,3 +1017,114 @@ def test_vector_replay_resend_from(name):
         j = json.loads(data)
         for k, want in v["expect"]["json"].items():
             assert j[k] == want, k
+
+
+# =====================================================================================
+# Re-review fixes: per-field types, settings guards, env errors, visible skips
+# =====================================================================================
+def _post_one(c, **kw):
+    return c.batch(body=body_of([1], **kw))[1]
+
+
+@pytest.mark.parametrize("field,bad", [("air_temp_c", "warm"), ("soil_kpa", True), ("rain_tips", 1.5),
+                                       ("power_state", "0"), ("sens", "ok"), ("firmware", 170),
+                                       ("rssi", [1]), ("battery_v", {"a": 1})])
+def test_every_field_is_type_checked(c, field, bad):
+    j = _post_one(c, **{field: bad})
+    assert j["stored"] == 0 and j["quarantined"] == 1, field
+
+
+@pytest.mark.parametrize("field,good", [("air_temp_c", 21), ("air_temp_c", None), ("rain_tips", 3),
+                                        ("sens", {"sht": "ok"}), ("battery_v", 12.9), ("crash", None),
+                                        ("reset", "poweron")])
+def test_well_typed_fields_are_stored(c, field, good):
+    j = _post_one(c, **{field: good})
+    assert j["stored"] == 1 and j["quarantined"] == 0, field
+
+
+def test_type_table_matches_rootstock_fields_json():
+    p = PROTO / "fields.json"
+    if not p.exists():
+        pytest.skip(NOT_REPLAYED)
+    reg = json.loads(p.read_text())["fields"]
+    assert {k: v["type"] for k, v in reg.items()} == {k: t for k, t in mock_server.FIELD_TYPES.items()}
+    assert {k for k, v in reg.items() if v["nullable"]} == mock_server.NULLABLE
+
+
+def test_vector_quarantine_type_error_replays():
+    v = _vector("quarantine-type-error.json")
+    key = _vector_device_key()
+    with mock_server.MockServer({v["device"]: key}, now=v["now"]) as srv:
+        req = v["request"]
+        st, r, data = Client(srv).raw("POST", req["path"], req["body"].encode(), req["headers"])
+        j = json.loads(data)
+        assert st == 200 and j["stored"] == 0 and j["quarantined"] == 1 and r.getheader("Date")
+
+
+def _set(c, **kw):
+    q = "&".join(f"{k}={v}" for k, v in kw.items())
+    return c.raw("GET", "/_settings?" + q)[0]
+
+
+@pytest.mark.parametrize("kw", [dict(s1=14001), dict(s1=12000, s2=11900), dict(s2=11700, s3=11600),
+                                dict(s1=11700), dict(i=59), dict(b=13), dict(ct="1440"),
+                                dict(ct="1,2,3,4,5"), dict(ota_enabled=2), dict(hr="x")])
+def test_settings_out_of_bounds_refused_by_default(full, kw):
+    c = Client(full)
+    seq = c.state()["settings_seq"]
+    assert _set(c, **kw) == 400
+    assert c.state()["settings_seq"] == seq                         # nothing changed
+
+
+def test_settings_valid_change_accepted_and_seq_is_last_plus_one(full):
+    c = Client(full)
+    seq = c.state()["settings_seq"]
+    assert _set(c, s1=13000, s2=12000, s3=11500) == 200
+    assert c.state()["settings_seq"] == seq + 1
+
+
+def test_settings_force_override_signs_anyway(full):
+    c = Client(full)
+    assert _set(c, s1=14500, force=1) == 200
+    st, j, _ = c.batch([1])
+    assert "s1=14500" in j["settings"]["body"]
+
+
+@pytest.mark.parametrize("name", ["settings-refuse-not-descending.json", "settings-refuse-s1-above-14000.json",
+                                  "settings-refuse-s2-s3-gap-under-200.json"])
+def test_vector_settings_refuse_replays(full, name):
+    v = _vector(name)
+    c = Client(full)
+    vals = {k: x for k, x in v["values"].items()}
+    assert _set(c, **vals) == 400
+
+
+def test_vector_settings_seq_is_always_last_plus_one(full):
+    _vector("settings-refuse-seq-jump.json")                        # the mock numbers settings itself
+    c = Client(full)
+    a = c.state()["settings_seq"]
+    _set(c, i=400)
+    _set(c, i=500)
+    assert c.state()["settings_seq"] == a + 2
+
+
+@pytest.mark.parametrize("content", [b"\xff\xfe\x00\x80binary\x00", b"\x80\x81\x82"])
+def test_unreadable_env_exits_one_cleanly(tmp_path, capsys, content):
+    _, kp = make_key(tmp_path)
+    env = tmp_path / "bad.env"
+    env.write_bytes(content)
+    assert sign_release.main(_args(tmp_path, kp, "--env", str(env))) == 1
+    err = capsys.readouterr().err
+    assert "env" in err.lower() and "Traceback" not in err
+
+
+def test_env_that_is_a_directory_exits_one_cleanly(tmp_path, capsys):
+    _, kp = make_key(tmp_path)
+    assert sign_release.main(_args(tmp_path, kp, "--env", str(tmp_path))) == 1
+
+
+def test_skip_reason_says_vectors_not_replayed(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "PROTO", Path("/nonexistent/proto"))
+    with pytest.raises(pytest.skip.Exception) as e:
+        _vector("anything.json")
+    assert "NOT REPLAYED" in str(e.value) and "ROOTSTOCK_PROTOCOL_DIR" in str(e.value)

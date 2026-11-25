@@ -199,7 +199,12 @@ def main(argv=None):
             print(f"sign_release: refused: the secret-check .env {env_path} does not exist "
                   "(give --env PATH, or --no-env-check to skip the check)", file=sys.stderr)
             return 1
-        env = read_env_file(env_path)
+        try:
+            env = read_env_file(env_path)
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"sign_release: refused: cannot read the secret-check .env {env_path}: "
+                  f"{type(e).__name__}", file=sys.stderr)
+            return 1
         if not any(len(env.get(n, "")) >= 8 for n in SECRET_NAMES):
             print(f"sign_release: refused: {env_path} defines none of {', '.join(SECRET_NAMES)}, "
                   "so the check would find nothing", file=sys.stderr)

@@ -34,7 +34,11 @@ Control routes (no auth, for tests and the simulator):
                             and three extras for the OTA-negative scenarios: badsig_manifest,
                             wrong_hw, replay_manifest. A mode stays until the next /_fault.
   GET /_time?now=EPOCH|real set or release the mock clock (Date header and the window).
-  GET /_settings?k=v&...    change settings values; the seq goes up and the box is re-offered.
+  GET /_settings?k=v&...    change settings values; the seq goes up by exactly 1 and the box is
+                            re-offered. Refused with 400 (nothing changes) what the Pi signer
+                            refuses: out of range, s1-s3 over 14000, steps not 200 mV apart.
+                            Add force=1 to sign out-of-bounds values anyway (to prove the box
+                            itself rejects them).
   GET /_state               what the server holds, as JSON.   GET /_reset  forget everything.
 """
 import argparse
@@ -74,6 +78,26 @@ SETTINGS_DEFAULTS = (("i", "300"), ("u", "900"), ("b", "12"), ("ct", "630,735,84
 FAULT_MODES = ("ok", "500", "slow30", "trunc", "badsig_settings", "stale_manifest", "bad_image",
                "drop_ack", "clock_skew", "photo_quota", "badsig_manifest", "wrong_hw",
                "replay_manifest")
+# Reading field types (copied from rootstock protocol/1.7/fields.json; a test compares them).
+FIELD_TYPES = {
+    "device_id": "str", "seq": "int", "tq": "str", "ts_src": "str", "sync_age_s": "int", "boot": "int",
+    "up_s": "int", "sampled_at": "int", "sht_temp_c": "float", "sht_rh_pct": "float",
+    "sht_heater_s_ago": "int", "air_temp_c": "float", "humidity_pct": "float", "pressure_hpa": "float",
+    "canopy_temp_c": "float", "soil_temp_c": "float", "soil_kpa": "float", "leaf_wet_mv": "float",
+    "rain_tips": "int", "rain_wet": "float", "sky_temp_c": "float", "ir_amb_c": "float",
+    "panel_v": "float", "battery_v": "float", "power_state": "int", "sens": "object",
+    "modem_steps": "object", "crash": "object", "reset": "str", "core": "str", "idf": "str",
+    "firmware": "str", "rssi": "float", "q_unacked": "int", "free_heap": "int", "min_heap": "int",
+    "flash_free_kb": "int", "interval_s": "int", "set_seq": "int", "ota_state": "str"}
+NULLABLE = {"sync_age_s", "sampled_at", "sht_temp_c", "sht_rh_pct", "sht_heater_s_ago", "air_temp_c",
+            "humidity_pct", "pressure_hpa", "canopy_temp_c", "soil_temp_c", "soil_kpa", "leaf_wet_mv",
+            "rain_tips", "rain_wet", "sky_temp_c", "ir_amb_c", "panel_v", "battery_v", "crash", "reset",
+            "rssi", "ota_state"}
+_PY_TYPES = {"str": (str,), "int": (int,), "float": (int, float), "object": (dict,)}
+# Settings bounds (from protocol/1.7/settings.json) that /_settings enforces unless force=1.
+SETTINGS_BOUNDS = {"i": (60, 1800), "u": (300, 3600), "b": (1, 12), "ce": (-2, 2), "cg": (0, 6),
+                   "hr": (90, 99), "hm": (10, 120), "s1": (11800, 14000), "s2": (11600, 14000),
+                   "s3": (11300, 14000), "ota_enabled": (0, 1)}
 _XSIG = re.compile(r"^(\d{1,12})\.([0-9a-fA-F]{64})$")
 
 
@@ -104,6 +128,27 @@ def parse_kv(body):
 
 def join_kv(order, values):
     return ";".join(f"{k}={values[k]}" for k in order if k in values)
+
+
+def settings_refusal(s):
+    """Why the Pi signer would refuse this settings set, or None. Mirrors settings.json."""
+    iv = {}
+    for k, (lo, hi) in SETTINGS_BOUNDS.items():
+        try:
+            iv[k] = int(str(s[k]))
+        except (KeyError, ValueError):
+            return f"{k}_not_int"
+        if not lo <= iv[k] <= hi:
+            return f"{k}_out_of_range"
+    try:
+        ct = [int(x) for x in str(s["ct"]).split(",") if x != ""]
+    except (KeyError, ValueError):
+        return "ct_bad"
+    if len(ct) > 4 or any(not 0 <= x <= 1439 for x in ct):
+        return "ct_out_of_range"
+    if iv["s1"] - iv["s2"] < 200 or iv["s2"] - iv["s3"] < 200:
+        return "steps_not_descending_by_200"
+    return None
 
 
 class Release:
@@ -206,10 +251,17 @@ class State:
         if not isinstance(r, dict) or not isinstance(r.get("seq"), int) or isinstance(r.get("seq"), bool) \
                 or r["seq"] < 1:
             return "no_seq"
+        for f, t in FIELD_TYPES.items():
+            if f not in r:
+                continue
+            v = r[f]
+            if v is None:
+                if f not in NULLABLE:
+                    return "type"
+            elif isinstance(v, bool) or not isinstance(v, _PY_TYPES[t]):
+                return "type"
         for f in ("sht_rh_pct", "humidity_pct"):
             v = r.get(f)
-            if isinstance(v, bool) or (v is not None and not isinstance(v, (int, float))):
-                return "type"
             if v is not None and v > RH_CEILING:
                 return "impossible_value"
         return None
@@ -482,9 +534,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "bad_now"})
                 return self.reply(200, {"now": st.now()})
             if url.path == "/_settings":
+                force = q.pop("force", [""])[0] == "1"       # explicit: sign out-of-bounds anyway
                 known = {k for k, _ in SETTINGS_DEFAULTS}
                 if any(k not in known for k in q):
                     return self.reply(400, {"error": "unknown_key"})
+                if not force:
+                    why = settings_refusal({**st.settings, **{k: v[0] for k, v in q.items()}})
+                    if why:
+                        return self.reply(400, {"error": "settings_refused", "why": why})
                 for k, v in q.items():
                     st.settings[k] = v[0]
                 st.settings_seq += 1
