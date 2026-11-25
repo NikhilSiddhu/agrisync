@@ -4,53 +4,30 @@
  *
  * Goes at:  ~/agrisync/firmware/esp32cam_capture/src/photosender.h
  *
- * THREE PLACES AN IMAGE CAN GO, IN ORDER
+ * TWO PLACES AN IMAGE GOES, IN ORDER
  *   1. The SD card          always, first, before anything else is tried
- *   2. Board A over UART    the field path: Board A posts it over cellular
- *   3. WiFi direct          the fallback: only works in range
+ *   2. Board A over UART    the only way off the board: Board A posts it over
+ *                           cellular. There is no radio and no signing key on
+ *                           this board (1.2.0 removed the old WiFi path).
  *
- * The card comes first deliberately. Both upload paths are best effort on top
- * of a file that already exists, so a power cut, a dead modem or a wedged
- * Board A costs you nothing but a delay.
- *
- * WHY WIFI IS STILL HERE
- *   It is not the plan, it is the backup. On the bench it is faster than
- *   waking the modem. In a field, set your phone hotspot to the same SSID and
- *   password as your home WiFi and the box will empty its backlog while you
- *   stand next to it - useful the day the UART link or the modem is the thing
- *   that has gone wrong.
+ * The card comes first deliberately. The upload is best effort on top of a
+ * file that already exists, so a power cut, a dead modem or a wedged Board A
+ * costs you nothing but a delay.
  *
  * CATCH-UP
- *   Every image that fails both paths stays on the card, and its name goes in
+ *   Every image that fails to send stays on the card, and its name goes in
  *   /canopy/pending.txt. On each cycle, once a link works, up to
  *   CATCHUP_PER_CYCLE older images are sent too. A single line file is used
  *   rather than an in-memory list because a fortnight of backlog is thousands
  *   of filenames and this board has better uses for its RAM.
  *
- * BUILD FLAGS (platformio.ini)
- *   -DHMAC_SECRET='"${sysenv.DEVICE_HMAC_SECRET}"'
- *   -DWIFI_SSID='"${sysenv.WIFI_SSID}"'          optional, fallback only
- *   -DWIFI_PASSWORD='"${sysenv.WIFI_PASSWORD}"'  optional
- *   -DUPLOAD_HOST='"192.168.1.35"'               optional, the Pi on the LAN
- *   -DUPLOAD_PORT=5000
+ * BUILD FLAGS (platformio.ini): none needed by this file.
  */
 
 #include <Arduino.h>
 #include <FS.h>
 #include <SD_MMC.h>
 #include "photolink.h"
-
-#if defined(WIFI_SSID) && defined(UPLOAD_HOST)
-  #define PHOTO_WIFI_FALLBACK 1
-  #include <WiFi.h>
-  #include <HTTPClient.h>
-  #include "mbedtls/md.h"
-  #ifndef UPLOAD_PORT
-  #define UPLOAD_PORT 5000
-  #endif
-#else
-  #define PHOTO_WIFI_FALLBACK 0
-#endif
 
 #define PENDING_PATH      "/canopy/pending.txt"
 #define CATCHUP_PER_CYCLE 3
@@ -209,98 +186,17 @@ static bool sendOverUart(const char *name, const uint8_t *data, size_t len) {
   }
 }
 
-/* --------------------------------------------------------------- WiFi path */
-
-#if PHOTO_WIFI_FALLBACK
-
-static String hmacHex(const char *key, const uint8_t *msg, size_t len) {
-  byte out[32];
-  mbedtls_md_context_t ctx;
-  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  mbedtls_md_init(&ctx);
-  mbedtls_md_setup(&ctx, info, 1);
-  mbedtls_md_hmac_starts(&ctx, (const unsigned char *)key, strlen(key));
-  mbedtls_md_hmac_update(&ctx, msg, len);
-  mbedtls_md_hmac_finish(&ctx, out);
-  mbedtls_md_free(&ctx);
-
-  char hex[65];
-  for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", out[i]);
-  hex[64] = 0;
-  return String(hex);
-}
-
-static bool wifiUp(uint32_t timeoutMs = 12000) {
-  if (WiFi.status() == WL_CONNECTED) return true;
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(250);
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  if (time(nullptr) < 1735689600L) {          // before 2025 = clock unset
-    configTime(0, 0, "pool.ntp.org");         // 0,0 = UTC
-    uint32_t t1 = millis();
-    while (time(nullptr) < 1735689600L && millis() - t1 < 8000) delay(200);
-  }
-  return time(nullptr) >= 1735689600L;        // no clock, no valid signature
-}
-
-static bool sendOverWifi(const char *name, const uint8_t *data, size_t len) {
-  if (!wifiUp()) return false;
-
-  long ts = (long)time(nullptr);
-
-  // Signed string is "<ts>." then the raw image. Built in one buffer so it is
-  // byte-identical to what the server recomputes.
-  char pfx[24];
-  int pfxLen = snprintf(pfx, sizeof(pfx), "%ld.", ts);
-  uint8_t *buf = (uint8_t *)malloc(pfxLen + len);
-  if (!buf) return false;
-  memcpy(buf, pfx, pfxLen);
-  memcpy(buf + pfxLen, data, len);
-  String sig = hmacHex(HMAC_SECRET, buf, pfxLen + len);
-  free(buf);
-
-  // Filename in the query string, not a header. The cellular path can only
-  // carry one custom header and that is the signature, so both paths use the
-  // same shape and the server needs one code path.
-  String url = String("http://") + UPLOAD_HOST + ":" + String(UPLOAD_PORT)
-             + "/api/v1/photos?name=" + name;
-
-  HTTPClient http;
-  http.begin(url);
-  http.setTimeout(20000);
-  http.addHeader("Content-Type", "image/jpeg");
-  http.addHeader("X-Sig", String(ts) + "." + sig);
-
-  int code = http.POST((uint8_t *)data, len);
-  http.end();
-
-  return code >= 200 && code < 300;
-}
-
-#endif  // PHOTO_WIFI_FALLBACK
-
 /* ------------------------------------------------------------------ public */
 
 /*
- * Try both paths for one image already sitting in RAM.
- * Returns true if the server has it.
+ * Send one image already sitting in RAM. `name` is the photolink name field
+ * (it may carry the ?aec=.. meta). Returns true if the server has it.
  */
 bool photoSend(const char *name, const uint8_t *data, size_t len) {
   if (sendOverUart(name, data, len)) {
     Serial.printf("[link] %s sent via Board A\n", name);
     return true;
   }
-
-#if PHOTO_WIFI_FALLBACK
-  if (sendOverWifi(name, data, len)) {
-    Serial.printf("[link] %s sent via WiFi fallback\n", name);
-    return true;
-  }
-#endif
 
   Serial.printf("[link] %s not sent - stays on the card\n", name);
   return false;
@@ -309,14 +205,22 @@ bool photoSend(const char *name, const uint8_t *data, size_t len) {
 /*
  * Called straight after the SD write. Sends this image, and if that works,
  * clears a little of the backlog while the link is known good.
+ * `fileName` is the name on the card (tracked in the backlog); `wireName` is
+ * what goes in the frame (fileName plus the exposure meta). Backlog images
+ * are sent under their bare file name, with no meta. `useCard` false means no
+ * card is mounted: send only, no backlog.
  */
-void photoSendAndCatchUp(const char *name, const uint8_t *data, size_t len) {
-  bool ok = photoSend(name, data, len);
+void photoSendAndCatchUp(const char *fileName, const char *wireName,
+                         const uint8_t *data, size_t len, bool useCard) {
+  bool ok = photoSend(wireName, data, len);
   if (!ok) {
-    pendingAdd(name);
+    if (!useCard) return;
+    pendingAdd(fileName);
     Serial.printf("[link] backlog now %d\n", pendingCount());
     return;
   }
+
+  if (!useCard) return;
 
   // Link works right now. Spend a little of that on older images, capped so a
   // long backlog cannot stall the capture cycle.

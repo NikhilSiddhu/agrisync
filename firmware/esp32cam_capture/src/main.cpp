@@ -1,29 +1,38 @@
 /*
- * AgriSync Board B - ESP32-CAM canopy imaging   fw 1.1.0
+ * AgriSync Board B - ESP32-CAM canopy imaging   fw 1.2.0
  *
- * Captures an image every CAPTURE_INTERVAL_MIN minutes to /canopy/ on the
- * microSD card. No upload in this build - images come off the card by hand.
+ * One shot per power-up. Board A powers this board, sends one CAMCFG line,
+ * this board warms the sensor up, takes a photo, saves it to the microSD card,
+ * relays it to Board A over the UART and then idles until Board A cuts power.
+ * No WiFi, no signing key: Board A is the only way off the board.
+ * The wire format is documented in capture.h.
  *
  * microSD MUST be 32 GB or smaller and formatted FAT32.
  *
- * 1.1.0 changes:
- *   - Not every "ESP32-CAM" board carries an OV2640. Clones ship with OV7670,
- *     GC0308 and others that cannot produce JPEG in hardware, and esp_camera_init
- *     then fails with 0x106. This build tries JPEG, and on failure re-inits in
- *     RGB565 and encodes to JPEG on the ESP32 instead. Slower, same output file.
- *   - Prints the sensor's chip ID. If that ID reads back as nonsense, the ribbon
- *     cable is not seated and the driver is guessing at a garbage register read.
- *   - camera_config_t is now zeroed before use. It was previously left as stack
- *     garbage in the fields the code did not set.
- *   - Camera init retries every 60 s instead of leaving the board dead until
- *     someone walks out to the field and presses RST.
+ * 1.2.0 changes (plan Task 14):
+ *   - WiFi path, its credentials and the compiled-in signing key removed. The old key
+ *     was leaked and must be treated as burned.
+ *   - Takes one CAMCFG from Board A (ev, gain ceiling, framesize); defaults if
+ *     it is missing or malformed.
+ *   - Explicit auto-exposure, warm-up until stable, one retry, then manual
+ *     exposure (gap G9). The exposure meta travels with the photo.
+ *   - The flash LED (GPIO4) is held low from the first line of setup().
+ *   - Reply timeout 12 s (F9).
+ *
+ * 1.1.0: hardware-JPEG with RGB565 software fallback for clone sensors, sensor
+ * PID print, zeroed camera_config_t, camera init retry every 60 s.
  */
+
+#ifndef CAM_FIRMWARE_VERSION
+#define CAM_FIRMWARE_VERSION "1.2.0"
+#endif
 
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <img_converters.h>
 #include <FS.h>
 #include <SD_MMC.h>
+#include "capture.h"
 #include "photosender.h"
 #include <Preferences.h>
 
@@ -47,9 +56,14 @@
 
 #define PIN_STATUS_LED 33  // active LOW on this board
 
-unsigned long lastCapture  = 0;
+#define CAMCFG_WAIT_MS 10000UL   // how long to wait for Board A's CAMCFG line
+
+static_assert(PHOTOLINK_NAME_MAX == PHOTOLINK_MAX_NAME, "capture.h and photolink.h disagree on the name limit");
+
 unsigned long lastCamRetry = 0;
 unsigned long imageCount   = 0;
+bool          captureDone  = false;   // one photo per power-up
+CamCfg        camCfg       = CAMCFG_DEFAULT;
 unsigned long bootId       = 0;    // survives power loss, unlike imageCount
 Preferences   prefs;
 
@@ -95,11 +109,11 @@ static void fillPins(camera_config_t &c, bool psram) {
   c.pin_pwdn      = PWDN_GPIO_NUM;
   c.pin_reset     = RESET_GPIO_NUM;
   c.xclk_freq_hz  = 20000000;
-  c.grab_mode     = CAMERA_GRAB_WHEN_EMPTY;
+  c.grab_mode     = CAMERA_GRAB_LATEST;   // warm-up must see fresh frames, not queued ones
   c.fb_location   = psram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
 }
 
-bool startCamera() {
+bool startCamera(uint8_t frame) {
   const bool psram = psramFound();
   Serial.printf("[cam] PSRAM %s\n", psram ? "found" : "NOT found");
 
@@ -109,7 +123,8 @@ bool startCamera() {
   // and it is by far the cheapest path.
   fillPins(config, psram);
   config.pixel_format = PIXFORMAT_JPEG;
-  config.frame_size   = psram ? FRAMESIZE_UXGA : FRAMESIZE_SVGA;
+  // Board A's CAMCFG picks the size; without PSRAM nothing above SVGA fits.
+  config.frame_size   = (framesize_t)((psram || frame <= FRAMESIZE_SVGA) ? frame : FRAMESIZE_SVGA);
   config.jpeg_quality = psram ? 10 : 12;
   config.fb_count     = psram ? 2 : 1;
 
@@ -164,110 +179,207 @@ bool startSD() {
     SD_MMC.mkdir("/canopy");
   }
   Serial.printf("SD OK - %llu MB\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
-  photoSenderBegin();
   return true;
 }
 
-void capture() {
-  camera_fb_t *fb = esp_camera_fb_get();
+/* ------------------------------------------------- shims over the real parts */
+
+struct ArduinoGpio : GpioApi {
+  void pinModeOutput(uint8_t pin) override { pinMode(pin, OUTPUT); }
+  void write(uint8_t pin, bool high) override { digitalWrite(pin, high ? HIGH : LOW); }
+};
+
+/* Thin wrapper over sensor_t. Not every clone sensor implements every setter,
+   so each call is null-checked. */
+struct EspSensor : SensorApi {
+  sensor_t* s() { return esp_camera_sensor_get(); }
+#define CAP_SETTER(name) \
+  void name(int v) override { sensor_t* x = s(); if (x && x->name) x->name(x, v); }
+  CAP_SETTER(set_exposure_ctrl)
+  CAP_SETTER(set_aec2)
+  CAP_SETTER(set_ae_level)
+  CAP_SETTER(set_aec_value)
+  CAP_SETTER(set_gain_ctrl)
+  CAP_SETTER(set_whitebal)
+  CAP_SETTER(set_awb_gain)
+  CAP_SETTER(set_lenc)
+  CAP_SETTER(set_bpc)
+  CAP_SETTER(set_wpc)
+#undef CAP_SETTER
+  void set_gainceiling(int v) override {
+    sensor_t* x = s();
+    if (x && x->set_gainceiling) x->set_gainceiling(x, (gainceiling_t)v);
+  }
+  uint16_t aecValue() override { sensor_t* x = s(); return x ? x->status.aec_value : 0; }
+  uint8_t  agcGain()  override { sensor_t* x = s(); return x ? x->status.agc_gain : 0; }
+};
+
+/* Mean luma of big-endian RGB565 pixels, sampling every `step`-th pixel. */
+static bool rgb565Mean(const uint8_t* buf, size_t len, size_t step, uint8_t& mean) {
+  uint32_t sum = 0, n = 0;
+  for (size_t i = 0; i + 1 < len; i += 2 * step) {
+    uint16_t p = ((uint16_t)buf[i] << 8) | buf[i + 1];
+    uint32_t r = (p >> 11) << 3, g = ((p >> 5) & 0x3F) << 2, b = (p & 0x1F) << 3;
+    sum += (r + g + b) / 3;
+    n++;
+  }
+  if (!n) return false;
+  mean = (uint8_t)(sum / n);
+  return true;
+}
+
+/* A hardware-JPEG frame is decoded at 1/8 scale (about 200x150 for UXGA) and
+   the small RGB565 picture averaged. */
+static bool frameMean(const camera_fb_t* fb, bool rgb565, uint8_t& mean) {
+  if (rgb565) return rgb565Mean(fb->buf, fb->len, 16, mean);
+  if (!fb->width || !fb->height) return false;
+  const size_t outSize = (size_t)((fb->width + 7) / 8) * ((fb->height + 7) / 8) * 2;
+  uint8_t* out = (uint8_t*)malloc(outSize);
+  if (!out) return false;
+  bool ok = jpg2rgb565_bounded(fb->buf, fb->len, out, outSize, JPG_SCALE_8X) &&
+            rgb565Mean(out, outSize, 1, mean);
+  free(out);
+  return ok;
+}
+
+struct EspFrameSource : FrameSource {
+  EspSensor sens;
+  camera_fb_t* fb = nullptr;      // the current frame, the one that will be sent
+  bool rgb565;
+  explicit EspFrameSource(bool softwareJpeg) : rgb565(softwareJpeg) {}
+  ~EspFrameSource() { release(); }
+  void release() { if (fb) { esp_camera_fb_return(fb); fb = nullptr; } }
+  SensorApi& sensor() override { return sens; }
+  bool grabMean(uint8_t& mean) override {
+    release();
+    fb = esp_camera_fb_get();
+    if (!fb) return false;
+    if (!frameMean(fb, rgb565, mean)) { release(); return false; }
+    return true;
+  }
+  uint32_t nowMs() override { return millis(); }
+  bool psram() override { return psramFound(); }
+};
+
+/* ----------------------------------------------------------------- one shot */
+
+/* Wait for Board A's CAMCFG line. Other lines (boot ROM noise) are ignored; a
+   malformed CAMCFG or a timeout both give the defaults. */
+static CamCfg waitForCamCfg(uint32_t timeoutMs) {
+  CamCfgReader reader;
+  const uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    while (Serial.available()) {
+      if (reader.feed((char)Serial.read())) {
+        Serial.printf("[cfg] CAMCFG %s: ev=%d g=%u f=%u\n", reader.valid ? "ok" : "malformed, defaults",
+                      reader.cfg.ev, reader.cfg.gain, reader.cfg.frame);
+        return reader.cfg;
+      }
+    }
+    delay(5);
+  }
+  Serial.println("[cfg] no CAMCFG, defaults");
+  return CAMCFG_DEFAULT;
+}
+
+/* Capture, save, relay. Returns false if no frame could be taken. */
+static bool captureAndRelay() {
+  EspFrameSource src(needsSoftwareJpeg);
+  CapMeta meta = captureOne(src, camCfg);
+  camera_fb_t* fb = src.fb;
   if (!fb) {
     Serial.println("[img] capture failed");
-    return;
+    return false;
   }
+  Serial.printf("[img] aec=%u agc=%u mean=%u tries=%u psram=%d\n",
+                meta.aec, meta.agc, meta.mean, meta.tries, meta.psram ? 1 : 0);
 
-  const uint8_t *data = fb->buf;
+  const uint8_t* data = fb->buf;
   size_t len          = fb->len;
-  uint8_t *jpgBuf     = NULL;
+  uint8_t* jpgBuf     = NULL;
 
   if (needsSoftwareJpeg) {
     size_t jpgLen = 0;
     if (!frame2jpg(fb, 55, &jpgBuf, &jpgLen)) {
       Serial.println("[img] software JPEG encode failed - out of memory?");
-      esp_camera_fb_return(fb);
-      return;
+      return false;
     }
     data = jpgBuf;
     len  = jpgLen;
   }
 
-  // No RTC on this board and no WiFi in this build, so filenames are a counter
-  // plus uptime. TODO: pull time from the Pi once the upload path exists, so
-  // images can be matched against sensor readings.
+  // No RTC on this board: the file name is boot counter + image counter.
+  // Board A and the server own the time.
+  char file[40];
+  snprintf(file, sizeof(file), "img_%05lu_%06lu.jpg", bootId, imageCount);
   char path[64];
-  snprintf(path, sizeof(path), "/canopy/img_%05lu_%06lu.jpg",
-         bootId, imageCount);
+  snprintf(path, sizeof(path), "/canopy/%s", file);
 
-  File file = SD_MMC.open(path, FILE_WRITE);
-  if (!file) {
-    Serial.printf("[img] could not open %s for write\n", path);
-    if (jpgBuf) free(jpgBuf);
-    esp_camera_fb_return(fb);
-    return;
+  if (sdReady) {
+    File f = SD_MMC.open(path, FILE_WRITE);
+    if (f) {
+      f.write(data, len);
+      f.close();
+      Serial.printf("[img] %s  %u bytes%s\n", path, (unsigned)len,
+                    needsSoftwareJpeg ? "  (software jpeg)" : "");
+    } else {
+      Serial.printf("[img] could not open %s for write\n", path);
+    }
   }
 
-file.write(data, len);
-  file.close();
-  Serial.printf("[img] %s  %u bytes%s\n", path, (unsigned)len,
-                needsSoftwareJpeg ? "  (software jpeg)" : "");
-
-  const char *base = strrchr(path, '/');
-  photoSendAndCatchUp(base ? base + 1 : path, data, len);
+  char wire[PHOTOLINK_NAME_MAX + 1];
+  if (!photoNameWithMeta(file, meta, wire, sizeof(wire))) {
+    snprintf(wire, sizeof(wire), "%s", file);     // meta did not fit: send the bare name
+  }
+  photoSendAndCatchUp(file, wire, data, len, sdReady);
 
   if (jpgBuf) free(jpgBuf);
-  esp_camera_fb_return(fb);
   imageCount++;
+  return true;                                    // src destructor returns the frame
+}
+
+/* Bring up what is missing, then take the one photo. */
+static void attempt() {
+  if (!cameraReady) cameraReady = startCamera(camCfg.frame);
+  if (!sdReady)     sdReady     = startSD();
+  if (!cameraReady) {
+    Serial.println("[fatal] camera unavailable, retrying every 60 s");
+    return;
+  }
+  digitalWrite(PIN_STATUS_LED, LOW);              // on = camera healthy
+  captureDone = captureAndRelay();
 }
 
 void setup() {
-  Serial.begin(115200);
+  ArduinoGpio gpio;
+  holdFlashLedLow(gpio);                          // first thing: GPIO4 is the white flash LED
+
+  Serial.begin(PHOTOLINK_BAUD);
   delay(500);
-  Serial.println("\n\n=== AgriSync Board B (ESP32-CAM)  fw 1.1.0 ===");
-prefs.begin("agrisync", false);
+  Serial.println("\n\n=== AgriSync Board B (ESP32-CAM)  fw " CAM_FIRMWARE_VERSION " ===");
+  prefs.begin("agrisync", false);
   bootId = prefs.getULong("boot", 0) + 1;
   prefs.putULong("boot", bootId);
   prefs.end();
   Serial.printf("[fs] boot #%lu\n", bootId);
 
   pinMode(PIN_STATUS_LED, OUTPUT);
-  digitalWrite(PIN_STATUS_LED, HIGH);  // active LOW, so HIGH is off
+  digitalWrite(PIN_STATUS_LED, HIGH);             // active LOW, so HIGH is off
 
-  cameraReady = startCamera();
-  sdReady     = startSD();
-
-  if (cameraReady && sdReady) {
-    digitalWrite(PIN_STATUS_LED, LOW);  // on = healthy
-    capture();                          // prove it works immediately
-    lastCapture = millis();
-  } else {
-    Serial.println("[fatal] camera or card unavailable, retrying every 60 s");
-  }
+  photoSenderBegin();
+  camCfg = waitForCamCfg(CAMCFG_WAIT_MS);
+  attempt();
   lastCamRetry = millis();
 }
 
 void loop() {
-  // A box on a pole cannot be reset by hand. If the camera did not come up -
-  // a brown-out at power-on is the usual reason - keep trying rather than
-  // sitting dead until someone drives out to the field.
-  if (!cameraReady || !sdReady) {
-    if (millis() - lastCamRetry >= 60000UL) {
-      lastCamRetry = millis();
-      Serial.println("[retry] re-initialising");
-      if (!cameraReady) cameraReady = startCamera();
-      if (!sdReady)     sdReady     = startSD();
-      if (cameraReady && sdReady) {
-        digitalWrite(PIN_STATUS_LED, LOW);
-        capture();
-        lastCapture = millis();
-      }
-    }
-    delay(1000);
-    return;
-  }
-
-  const unsigned long interval = CAPTURE_INTERVAL_MIN * 60UL * 1000UL;
-  if (millis() - lastCapture >= interval) {
-    capture();
-    lastCapture = millis();
+  // One photo per power-up, then idle until Board A cuts power. If the camera
+  // never came up (a brown-out at power-on is the usual reason) keep trying
+  // rather than sitting dead.
+  if (!captureDone && millis() - lastCamRetry >= 60000UL) {
+    lastCamRetry = millis();
+    Serial.println("[retry] re-initialising");
+    attempt();
   }
   delay(1000);
 }
