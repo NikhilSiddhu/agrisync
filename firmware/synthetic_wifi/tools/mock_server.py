@@ -20,6 +20,14 @@ Routes (the protocol/1.7/PROTOCOL.md contract; records are kept in memory):
         raw body. 201 stored, 200 already_here, 400, 401, 413 (over 1 MB), 507 (photo_quota).
   Every reply carries a Date header (the mock clock).
 
+What the mock deliberately does NOT model (the real Pi does; test those on the Pi side):
+  - the OTA-offer and settings gates: battery, charging window, kill-switch, halt flags. The
+    mock offers whenever a release is loaded and the box reports an older version.
+  - the legacy 1.x vectors (pre-1.7 bodies and replies).
+  - type checks on non-RH fields: only seq and the RH fields (sht_rh_pct, humidity_pct) are
+    checked for quarantine; other fields are stored as given.
+Bad / negative / oversized Content-Length gives 400 / 413, a short or slow body 400 (body_timeout).
+
 Control routes (no auth, for tests and the simulator):
   GET /_fault?mode=M        M in: ok, 500, slow30, trunc, badsig_settings, stale_manifest,
                             bad_image, drop_ack, resend_from=N, clock_skew, photo_quota,
@@ -32,10 +40,12 @@ Control routes (no auth, for tests and the simulator):
 import argparse
 import base64
 import binascii
+import bisect
 import hashlib
 import hmac
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -54,6 +64,7 @@ MAX_LOST_RANGES = 8
 MAX_MISSING = 8
 PHOTO_MAX_BYTES = 1024 * 1024
 BODY_HARD_CAP = 4 * 1024 * 1024
+BODY_TIMEOUT_S = 10.0
 RH_CEILING = 105.0
 HW_ID = "phytoplex-a-wroom32d"
 MANIFEST_ORDER = ("fw", "min", "size", "sha256", "seq", "exp", "hw")
@@ -110,7 +121,8 @@ class State:
     """Everything the server remembers. One lock guards all of it."""
 
     def __init__(self, device_keys, settings_key=None, release_key=None, release=None, now=None,
-                 slow_seconds=30.0):
+                 slow_seconds=30.0, body_timeout=BODY_TIMEOUT_S):
+        self.body_timeout = body_timeout
         self.lock = threading.RLock()
         self.device_keys = dict(device_keys)           # id -> bytes
         self.settings_key = settings_key
@@ -135,7 +147,9 @@ class State:
         return int(self.fixed_now if self.fixed_now is not None else time.time())
 
     def dev(self, device):
-        return self.devices.setdefault(device, {"readings": {}, "quarantined": set(), "lost": [],
+        # "iv" = sorted disjoint [a, b] intervals of every received seq (stored, quarantined or
+        # lost), so a huge seq or a huge lost range costs O(intervals), never O(seq).
+        return self.devices.setdefault(device, {"readings": {}, "sseq": [], "iv": [], "lost": [],
                                                 "ack": 0, "hw": 0, "quarantine_log": []})
 
     # ---- fault -----------------------------------------------------------------------------
@@ -153,33 +167,37 @@ class State:
 
     # ---- ack and missing -------------------------------------------------------------------
     @staticmethod
-    def received(d, seq):
-        return (seq in d["readings"] or seq in d["quarantined"]
-                or any(a <= seq <= b for a, b in d["lost"]))
+    def _add(iv, a, b, adjacent):
+        """Merge [a, b] into the sorted disjoint interval list (adjacent ones too if asked)."""
+        adj = 1 if adjacent else 0
+        lo = bisect.bisect_left(iv, a - adj, key=lambda x: x[1])
+        hi = bisect.bisect_right(iv, b + adj, key=lambda x: x[0])
+        if lo < hi:
+            a, b = min(a, iv[lo][0]), max(b, iv[hi - 1][1])
+        iv[lo:hi] = [[a, b]]
 
-    def recompute(self, d):
-        d["hw"] = max([0, *d["readings"], *d["quarantined"]])
-        ack = d["ack"]
-        while self.received(d, ack + 1):
-            ack += 1
-        d["ack"] = ack
+    @staticmethod
+    def recompute(d):
+        iv = d["iv"]
+        d["ack"] = iv[0][1] if iv and iv[0][0] == 1 else 0
 
-    def missing(self, d):
-        out, start = [], None
-        for s in range(d["ack"] + 1, d["hw"] + 1):
-            if not self.received(d, s):
-                start = s if start is None else start
-            elif start is not None:
-                out.append([start, s - 1])
-                start = None
-            if len(out) == MAX_MISSING:
-                break
-        return out[:MAX_MISSING]
+    @staticmethod
+    def missing(d):
+        out, cursor = [], 0
+        for a, b in d["iv"]:
+            if a > cursor + 1:
+                out.append([cursor + 1, a - 1])
+                if len(out) == MAX_MISSING:
+                    break
+            cursor = b
+        return out
 
-    def lost_count(self, d):
-        n = 0
+    @staticmethod
+    def lost_count(d):
+        """Declared-lost seqs that were never stored (a stored reading is not lost)."""
+        n, ss = 0, d["sseq"]
         for a, b in d["lost"]:
-            n += sum(1 for s in range(a, b + 1) if s not in d["readings"])
+            n += (b - a + 1) - (bisect.bisect_right(ss, b) - bisect.bisect_left(ss, a))
         return n
 
     # ---- batch -----------------------------------------------------------------------------
@@ -222,19 +240,22 @@ class State:
         if lost and any(b > hw_after for _, b in lost):
             return 400, {"error": "lost_above_high_water"}
         for r in stored:
-            d["readings"][r["seq"]] = r
+            s = r["seq"]
+            d["readings"][s] = r
+            bisect.insort(d["sseq"], s)
+            self._add(d["iv"], s, s, True)
         for r, why in quar:
             d["quarantine_log"].append(why)
-            if why != "no_seq" and why != "seq_conflict":
-                d["quarantined"].add(r["seq"])
-            elif why == "seq_conflict":
-                pass                                    # the seq is already stored: received
+            if why not in ("no_seq", "seq_conflict"):   # a conflict's seq is already stored
+                self._add(d["iv"], r["seq"], r["seq"], True)
+        d["hw"] = hw_after
         self.recompute(d)
         if lost:
             for a, b in lost:
                 a = max(a, d["ack"] + 1)
                 if a <= b:
-                    d["lost"].append((a, b))
+                    self._add(d["lost"], a, b, False)
+                    self._add(d["iv"], a, b, True)
             self.recompute(d)
         return 200, {"status": "ok", "stored": len(stored), "duplicate": dup, "quarantined": len(quar)}
 
@@ -305,7 +326,7 @@ class State:
         out = {}
         for dev, d in self.devices.items():
             out[dev] = {"ack_through": d["ack"], "high_water": d["hw"], "stored": len(d["readings"]),
-                        "stored_seqs": sorted(d["readings"]), "quarantined": len(d["quarantine_log"]),
+                        "stored_seqs": list(d["sseq"]), "quarantined": len(d["quarantine_log"]),
                         "lost": [list(r) for r in d["lost"]], "lost_count": self.lost_count(d),
                         "missing": self.missing(d)}
         return {"fault": self.fault if self.fault != "resend_from" else f"resend_from={self.resend_n}",
@@ -353,11 +374,35 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def read_body(self):
-        """The raw body, read once (also before a fault reply, so the client is never reset)."""
-        if not hasattr(self, "_body"):
-            n = int(self.headers.get("Content-Length") or 0)
-            self._body = None if n > BODY_HARD_CAP else self.rfile.read(n)
-        return self._body
+        """The raw body, read once (also before a fault reply, so the client is never reset).
+
+        Returns bytes, or None after answering 400 (bad Content-Length / short or slow body) or
+        413 (over the hard cap). Callers must stop on None; the reply is already sent.
+        """
+        if hasattr(self, "_body"):
+            return self._body
+        self._body = None
+        cl = (self.headers.get("Content-Length") or "0").strip()
+        if not cl.isdigit() or not cl.isascii():
+            self.close_connection = True
+            self.reply(400, {"error": "bad_content_length"})
+            return None
+        n = int(cl) if len(cl) <= 18 else BODY_HARD_CAP + 1
+        if n > BODY_HARD_CAP:
+            self.close_connection = True
+            self.reply(413, {"error": "too_large"})
+            return None
+        try:
+            self.connection.settimeout(self.st.body_timeout)
+            data = self.rfile.read(n)
+        except (socket.timeout, OSError):
+            data = b""
+        if len(data) != n:
+            self.close_connection = True
+            self.reply(400, {"error": "short_body"})
+            return None
+        self._body = data
+        return data
 
     def pre_fault(self):
         """True when the fault answered the request already."""
@@ -408,7 +453,8 @@ class Handler(BaseHTTPRequestHandler):
         with self.st.lock:
             self.st.requests += 1
         url = urlsplit(self.path)
-        self.read_body()
+        if self.read_body() is None:
+            return                                      # already answered 400 / 413
         if self.pre_fault():
             return
         if url.path == "/api/v1/sensors/readings/batch":
@@ -452,8 +498,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def batch(self):
         raw = self.read_body()
-        if raw is None:
-            return self.reply(413, {"error": "too_large"})
         try:
             doc = json.loads(raw)
         except ValueError:
@@ -512,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def chunk(self, url):
         # The device is the LAST query parameter; the signature covers the path as received.
-        parts = url.query.split("&")
+        parts = self.path.partition("?")[2].split("&")     # raw: a fragment is not stripped
         if not parts or not parts[-1].startswith("device="):
             return self.unauthorized()
         device = unquote(parts[-1][len("device="):])
@@ -539,8 +583,6 @@ class Handler(BaseHTTPRequestHandler):
     def photo(self, url):
         q = parse_qs(url.query, keep_blank_values=True)
         device = (q.get("device") or [""])[0]
-        if int(self.headers.get("Content-Length") or 0) > BODY_HARD_CAP:
-            return self.reply(413, {"error": "too_large"})
         raw = self.read_body()
         if self.check_sig(device, raw, self.headers.get("X-Sig")) is None:
             return self.unauthorized()

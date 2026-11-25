@@ -19,6 +19,8 @@ scripts/publish_firmware.py), is not an ESP32 app image, or does not fit the upd
 The key is read only from --key; the default path is never touched unless you leave it out.
 """
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -55,19 +57,43 @@ def read_env_file(path):
         if k.startswith("export "):
             k = k[7:].strip()
         v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-            v = v[1:-1]
+        if v[:1] in ("'", '"'):
+            end = v.find(v[0], 1)                     # quoted: up to the closing quote, '#' kept
+            v = v[1:end] if end > 0 else v[1:]
+        else:
+            m = re.search(r"\s#", v)                  # unquoted: " # comment" ends the value
+            v = (v[:m.start()] if m else v).strip()
         env[k] = v
     return env
 
 
 # Same rule as scripts/publish_firmware.py secrets_in(): a value of 8+ characters
 # found verbatim in the image. Copied, not imported: that module reads .env on import.
+def _encodings(value: str):
+    """Every form a secret could take inside a binary: text, hex of the text, and, when the
+    value is itself hex, its raw bytes, either case, and base64 / urlsafe base64 of them."""
+    text = value.encode()
+    forms = {text, text.hex().encode(), text.hex().upper().encode(),
+             base64.b64encode(text), base64.urlsafe_b64encode(text)}
+    try:
+        raw = binascii.unhexlify(value) if len(value) % 2 == 0 else b""
+    except (binascii.Error, ValueError):
+        raw = b""
+    if raw:
+        forms |= {raw, value.lower().encode(), value.upper().encode(),
+                  base64.b64encode(raw), base64.urlsafe_b64encode(raw)}
+    out = set(forms)
+    for f in forms:                                   # unpadded base64 too
+        if f.endswith(b"="):
+            out.add(f.rstrip(b"="))
+    return out
+
+
 def secrets_in(data: bytes, env):
     found = []
     for name in SECRET_NAMES:
         value = env.get(name, "")
-        if len(value) >= 8 and value.encode() in data:
+        if len(value) >= 8 and any(f in data for f in _encodings(value)):
             found.append(name)
     return found
 
@@ -144,7 +170,10 @@ def build_parser():
     ap.add_argument("--key", default=DEFAULT_KEY, help=f"release private key PEM (default {DEFAULT_KEY})")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     ap.add_argument("--hw", default=HW_ID)
-    ap.add_argument("--env", type=Path, default=REPO_ENV, help="the .env whose secrets must not be in the image")
+    ap.add_argument("--env", type=Path, default=None,
+                    help="the .env whose secrets must not be in the image (default: the repo .env)")
+    ap.add_argument("--no-env-check", action="store_true",
+                    help="skip the secret check entirely (loud WARNING; for a box with no .env)")
     ap.add_argument("--vectors", type=Path, help="also write test vectors (JSON) here")
     ap.add_argument("--now", type=int, help=argparse.SUPPRESS)
     return ap
@@ -160,7 +189,21 @@ def main(argv=None):
         print("sign_release: --seq must be 1 or more", file=sys.stderr)
         return 2
     data = args.image.read_bytes()
-    env = read_env_file(args.env) if args.env.is_file() else {}
+    if args.no_env_check:
+        print("sign_release: WARNING: --no-env-check given, the image was NOT checked for "
+              "secrets from the .env", file=sys.stderr)
+        env = {}
+    else:
+        env_path = args.env if args.env is not None else REPO_ENV
+        if not env_path.is_file():
+            print(f"sign_release: refused: the secret-check .env {env_path} does not exist "
+                  "(give --env PATH, or --no-env-check to skip the check)", file=sys.stderr)
+            return 1
+        env = read_env_file(env_path)
+        if not any(len(env.get(n, "")) >= 8 for n in SECRET_NAMES):
+            print(f"sign_release: refused: {env_path} defines none of {', '.join(SECRET_NAMES)}, "
+                  "so the check would find nothing", file=sys.stderr)
+            return 1
     problems = check_image(data, env)
     if problems:
         print("sign_release: refused:\n  - " + "\n  - ".join(problems), file=sys.stderr)

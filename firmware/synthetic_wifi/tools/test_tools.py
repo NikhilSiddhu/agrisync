@@ -47,7 +47,7 @@ def run_sign(tmp, image=None, key_path=None, extra=(), env_file=None, version="1
         _, key_path = make_key(tmp)
     if env_file is None:
         env_file = tmp / "fake.env"
-        env_file.write_text("DEVICE_HMAC_SECRET=\n")
+        env_file.write_text("DEVICE_HMAC_SECRET=fixture-secret-not-in-any-image\n")
     out = tmp / "dist"
     rc = sign_release.main([str(src), "--version", version, "--min", "1.7.0", "--seq", "7",
                             "--expires-days", "14", "--key", str(key_path), "--out", str(out),
@@ -808,3 +808,210 @@ def test_cli_help_lists_the_fault_modes():
                  "resend_from=N", "clock_skew", "photo_quota"):
         assert mode in out
     assert "8717" in out
+
+
+# =====================================================================================
+# Review fixes (T16 review)
+# =====================================================================================
+import socket  # noqa: E402
+
+
+def _fast(fn, limit=1.0):
+    t = time.time()
+    out = fn()
+    assert time.time() - t < limit, "server spun on a huge seq span"
+    return out
+
+
+def test_huge_seq_does_not_spin(c):
+    c.batch([1, 2, 3])
+    st, j, _ = _fast(lambda: c.batch([10**12]))
+    assert st == 200 and j["ack_through"] == 3 and j["missing"] == [[4, 10**12 - 1]]
+    assert _fast(c.state)["devices"][DEV]["high_water"] == 10**12   # and it still answers
+
+
+def test_seq_near_uint32_saturation(c):
+    c.batch([1, 2, 3])
+    top = 2**32 - 1
+    st, j, _ = _fast(lambda: c.batch([top - 1, top]))
+    assert j["ack_through"] == 3 and j["missing"] == [[4, top - 2]]
+    st, j, _ = _fast(lambda: c.batch([top + 1]))
+    assert j["missing"] == [[4, top - 2]]
+
+
+def test_lost_range_of_a_billion(c):
+    c.batch([1, 2, 3])
+    n = 10**9
+    st, j, _ = _fast(lambda: c.batch(body=lost_body([reading(n + 5)], [[4, n + 4]])))
+    assert st == 200 and j["ack_through"] == n + 5 and j["missing"] == []
+    d = _fast(c.state)["devices"][DEV]
+    assert d["lost_count"] == n + 1 and d["lost"] == [[4, n + 4]]
+
+
+def test_many_gaps_report_only_the_eight_lowest_fast(c):
+    c.batch([1])
+    seqs = [1 + 2 * i for i in range(1, 30)]            # 29 gaps over a short batch
+    j = _fast(lambda: c.batch(seqs[:16])[1])
+    assert len(j["missing"]) == 8 and j["missing"][0] == [2, 2]
+
+
+# ---- sign_release fail-closed env
+def _args(tmp, key_path, *extra):
+    src = tmp / "firmware.bin"
+    src.write_bytes(fake_image())
+    return [str(src), "--version", "1.7.1", "--min", "1.7.0", "--seq", "7", "--key", str(key_path),
+            "--out", str(tmp / "dist"), "--now", "1795586400", *extra]
+
+
+def test_missing_default_env_fails_closed(tmp_path, monkeypatch, capsys):
+    _, kp = make_key(tmp_path)
+    monkeypatch.setattr(sign_release, "REPO_ENV", tmp_path / "nope.env")
+    assert sign_release.main(_args(tmp_path, kp)) != 0
+    assert "env" in capsys.readouterr().err.lower()
+    assert not (tmp_path / "dist" / "firmware-1.7.1.signed.bin").exists()
+
+
+def test_explicit_missing_env_fails_closed(tmp_path):
+    _, kp = make_key(tmp_path)
+    assert sign_release.main(_args(tmp_path, kp, "--env", str(tmp_path / "nope.env"))) != 0
+    assert not (tmp_path / "dist").exists()
+
+
+def test_no_env_check_flag_warns_loudly(tmp_path, monkeypatch, capsys):
+    _, kp = make_key(tmp_path)
+    monkeypatch.setattr(sign_release, "REPO_ENV", tmp_path / "nope.env")
+    assert sign_release.main(_args(tmp_path, kp, "--no-env-check")) == 0
+    assert "WARNING" in capsys.readouterr().err
+    assert (tmp_path / "dist" / "firmware-1.7.1.signed.bin").exists()
+
+
+def test_env_with_no_secrets_fails_closed(tmp_path):
+    # an env file that defines none of the secret names would check nothing: refuse
+    _, kp = make_key(tmp_path)
+    env = tmp_path / "empty.env"
+    env.write_text("OTHER=1\n")
+    assert sign_release.main(_args(tmp_path, kp, "--env", str(env))) != 0
+
+
+# ---- env parsing and encodings
+def test_inline_comment_stripped_like_dotenv(tmp_path):
+    env = tmp_path / "e.env"
+    env.write_text('A=plain-value-123 # note\nB="quoted # keep"\nC=has#hash-notcomment\nD=\'s q\' # c\n')
+    m = sign_release.read_env_file(env)
+    assert m["A"] == "plain-value-123" and m["B"] == "quoted # keep"
+    assert m["C"] == "has#hash-notcomment" and m["D"] == "s q"
+
+
+def test_secret_with_inline_comment_is_caught(tmp_path):
+    env = tmp_path / "fake.env"
+    env.write_text("DEVICE_HMAC_SECRET=abcd1234efgh  # the secret\n")
+    rc, _ = run_sign(tmp_path, image=fake_image(tail=b"abcd1234efgh"), env_file=env)
+    assert rc != 0
+
+
+@pytest.mark.parametrize("how", ["text", "text_hex_lower", "text_hex_upper", "raw", "hex_upper",
+                                 "hex_lower", "b64", "b64url"])
+def test_secret_found_in_every_encoding(tmp_path, how):
+    secret = "A1b2C3d4E5f60718293a4b5c6d7e8f90"                  # hex-looking
+    raw = bytes.fromhex(secret)
+    tail = {"text": secret.encode(), "text_hex_lower": secret.encode().hex().encode(),
+            "text_hex_upper": secret.encode().hex().upper().encode(), "raw": raw,
+            "hex_upper": secret.upper().encode(), "hex_lower": secret.lower().encode(),
+            "b64": base64.b64encode(raw), "b64url": base64.urlsafe_b64encode(raw)}[how]
+    env = tmp_path / "fake.env"
+    env.write_text(f"DEVICE_HMAC_SECRET={secret}\n")
+    rc, _ = run_sign(tmp_path, image=fake_image(tail=tail), env_file=env)
+    assert rc != 0, how
+
+
+def test_non_hex_secret_base64_text_is_not_required_but_text_is(tmp_path):
+    env = tmp_path / "fake.env"
+    env.write_text("WIFI_PASSWORD=hunter2-hunter2\n")
+    assert run_sign(tmp_path, image=fake_image(tail=b"hunter2-hunter2"), env_file=env)[0] != 0
+
+
+def test_length_boundary_seven_passes_eight_refused(tmp_path):
+    env = tmp_path / "fake.env"
+    env.write_text("DEVICE_API_KEY=abcdefgh\nWIFI_PASSWORD=abcdefg\n")
+    m = sign_release.read_env_file(env)
+    assert sign_release.secrets_in(b"..abcdefgh..", m) == ["DEVICE_API_KEY"]
+    assert sign_release.secrets_in(b"..abcdefg.", {"WIFI_PASSWORD": "abcdefg"}) == []
+    assert sign_release.secrets_in(b"..abcdefgh9..", {"DEVICE_API_KEY": "abcdefgh9"}) == ["DEVICE_API_KEY"]
+
+
+# ---- Content-Length and body timeout
+def _raw_socket(srv, payload, wait=1.0):
+    s = socket.create_connection(("127.0.0.1", srv.port), timeout=3)
+    s.sendall(payload)
+    s.settimeout(wait)
+    out = b""
+    try:
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            out += d
+    except (socket.timeout, ConnectionError):
+        pass
+    s.close()
+    return out
+
+
+@pytest.mark.parametrize("cl,status", [("-5", b" 400 "), ("abc", b" 400 "), ("1.5", b" 400 "),
+                                       (str(10**12), b" 413 "), (str(5 * 1024 * 1024), b" 413 ")])
+def test_bad_content_length_is_clean(mock, capfd, cl, status):
+    for path in (BATCH, "/api/v1/photos?device=" + DEV):
+        out = _raw_socket(mock, f"POST {path} HTTP/1.0\r\nContent-Length: {cl}\r\n\r\n".encode())
+        assert status in out.split(b"\r\n")[0] + b" ", out[:80]
+        assert b"Date:" in out
+    assert "Traceback" not in capfd.readouterr().err
+    assert Client(mock).raw("GET", "/_state")[0] == 200              # still serving
+
+
+def test_short_body_times_out_with_400_not_a_hung_thread(capfd):
+    with mock_server.MockServer({DEV: KEY}, now=NOW, body_timeout=0.3) as srv:
+        t = time.time()
+        out = _raw_socket(srv, f"POST {BATCH} HTTP/1.0\r\nContent-Length: 100\r\n\r\nabc".encode(), wait=3)
+        assert b" 400 " in out.split(b"\r\n")[0] + b" " and time.time() - t < 2
+        assert "Traceback" not in capfd.readouterr().err
+        assert Client(srv).batch([1])[0] == 200
+
+
+# ---- GET device selection: raw bytes signed, device strictly last
+@pytest.mark.parametrize("tail", [f"&device={DEV}&x=1", f"&xdevice={DEV}", "&device=", f"&device={DEV}#f"])
+def test_chunk_device_must_be_exactly_last(mock, tail):
+    mock.state.release = mock_server.Release("fw=1.7.1;min=1.7.0;size=600;sha256=" + "0" * 64 +
+                                             ";seq=7;exp=9;hw=x", "0" * 128, b"A" * 600)
+    c = Client(mock)
+    p = "/api/v1/firmware/chunk?v=1.7.1&off=0&len=4" + tail
+    assert c.get(p)[0] == 401
+
+
+def test_chunk_signature_covers_the_raw_percent_encoded_path(mock):
+    mock.state.release = mock_server.Release("fw=1.7.1;min=1.7.0;size=600;sha256=" + "0" * 64 +
+                                             ";seq=7;exp=9;hw=x", "0" * 128, b"A" * 600)
+    c = Client(mock)
+    raw = "/api/v1/firmware/chunk?v=1.7.1&off=0&len=4&device=TEST%2DBOX-1"
+    assert c.get(raw)[0] == 200                                         # signed as received
+    decoded = raw.replace("%2D", "-")
+    assert c.get(raw, sig=hmac_sig(KEY, NOW, decoded.encode()))[0] == 401   # signed decoded: refused
+
+
+# ---- vector replay with the resend_from switch
+@pytest.mark.parametrize("name", ["reply-resend-from.json", "resend-from-cleared-when-gap-closed.json"])
+def test_vector_replay_resend_from(name):
+    v = _vector(name)
+    key = _vector_device_key()
+    dev = v["state"]["collections"]["devices"][0]
+    with mock_server.MockServer({v["device"]: key}, now=v["now"]) as srv:
+        cl = Client(srv)
+        for lo in (1, 21):                                   # the vector starts with 1..40 acked
+            body = json.dumps([dict(reading(s), device_id=v["device"]) for s in range(lo, lo + 20)])
+            assert cl.post(BATCH, body, ts=v["now"], key=key)[0] == 200
+        cl.fault(f"resend_from={dev['resend_from']}")
+        req = v["request"]
+        st, r, data = cl.raw("POST", req["path"], req["body"].encode(), req["headers"])
+        assert st == v["expect"]["status"] and r.getheader("Date")
+        j = json.loads(data)
+        for k, want in v["expect"]["json"].items():
+            assert j[k] == want, k
