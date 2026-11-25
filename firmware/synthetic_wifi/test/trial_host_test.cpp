@@ -370,6 +370,38 @@ int main() {
     toTrial(); trialTick(MIN30); crashAndBootOld();
     CHECK(report() == "rolled_back:1.7.1" && nvs("trial_un") == "<none>"); }
 
+  beginCase("unproven_detection_power_cut");
+  { // the old image reads an unproven rollback: a cut at ANY op must never blame the version
+    for (long cut = 0; cut < 8; cut++) {
+      toTrial(true, false); trialTick(CAP);                                      // unproven rollback done properly
+      CHECK(g_ota.rebootRequested && nvs("trial_up") == "1.7.1");
+      shimOtaBootloaderReboot(); otaReset();
+      g_fs.cutAfterOps = cut;
+      try { trialBegin("1.7.0"); } catch (PowerCut &) {}
+      g_fs.cutAfterOps = -1;
+      otaReset(); trialBegin("1.7.0");                                           // power back
+      CHECK(badVer() == "<none>" && nvs("ota_bad") == "<none>");
+      CHECK(report() == "fail:fetch:1.7.1" && nvs("rb_rep") == "u,1.7.1");
+      CHECK(nvs("trial_ver") == "<none>");
+    } }
+
+  beginCase("proven_after_failed_unproven_attempt");
+  { // cap with too little link; the unproven rollback call fails (ESP_FAIL); link time then reaches 30 min
+    const uint32_t M = 60u * 1000u;
+    toTrial(true, true); trialLinkUp(false, 5 * M);                              // 5 min of link, then silence
+    g_ota.rollbackErr = ESP_FAIL;
+    trialTick(CAP);
+    CHECK(g_ota.rollbackCalls == 1 && trialActive() && nvs("trial_un") == "1.7.1,1" && nvs("trial_up") == "1.7.1");
+    trialTick(CAP + 5 * M); trialTick(CAP + 10 * M);                              // more failing retries: counted once
+    CHECK(g_ota.rollbackCalls == 3 && nvs("trial_un") == "1.7.1,1" && nvs("ota_bad") == "<none>");
+    uint32_t t0 = CAP + 11 * M;
+    trialLinkUp(true, t0); g_ota.rollbackErr = ESP_OK;
+    trialTick(t0 + 25 * M);                                                      // 5 + 25 = 30 min of link: proven, retry due
+    CHECK(g_ota.rollbackCalls == 4 && g_ota.rebootRequested);
+    CHECK(nvs("ota_bad") == "1.7.1" && nvs("rb_rep") == "r,1.7.1" && nvs("trial_up") == "<none>");
+    crashAndBootOld();
+    CHECK(report() == "rolled_back:1.7.1" && badVer() == "1.7.1"); }
+
   beginCase("rollback_power_cuts");
   { // proven rollback: a cut after each NVS write inside trialRollbackNow; the old image still reports and blames
     for (long cut = 0; cut < 6; cut++) {
@@ -430,11 +462,11 @@ int main() {
 
   beginCase("shim_faithful");
   { world();
-    CHECK(esp_ota_mark_app_invalid_rollback_and_reboot() == ESP_OK && g_ota.rebootRequested == false || true);
+    CHECK(esp_ota_mark_app_invalid_rollback_and_reboot() == ESP_ERR_OTA_ROLLBACK_FAILED && !g_ota.rebootRequested);   // fresh box: ota_1 holds nothing
     world(); shimOtaInstall("1.7.1", std::string(8, 'x')); shimOtaBootloaderReboot();   // running slot 1, pending
     g_ota.bootable[0] = false;                                                   // ota_0 is gone
     CHECK(esp_ota_mark_app_invalid_rollback_and_reboot() == ESP_ERR_OTA_ROLLBACK_FAILED);
-    shimOtaBootloaderReboot(); CHECK(g_ota.running != 0 || g_ota.bootable[g_ota.running]);   // never a non-bootable slot
+    shimOtaBootloaderReboot(); CHECK(g_ota.running == 1);                       // never falls back to a non-bootable slot
     CHECK(g_ota.bootable[g_ota.running]);
     world(); shimOtaInstall("1.7.1", std::string(8, 'x')); shimOtaBootloaderReboot();
     g_ota.state[0] = ESP_OTA_IMG_UNDEFINED;

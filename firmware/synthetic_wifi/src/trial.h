@@ -24,6 +24,9 @@
  *                         noted does it call esp_ota_mark_app_valid_cancel_rollback().
  *   trialTick(ms)         the deadline: see below.
  *
+ * TASK 13 MUST FEED trialLinkUp(): if it is never called, no link time is ever counted and every
+ * trial ends in an UNPROVEN rollback at the 4 h cap (the 2nd of them marks the version bad).
+ *
  * THE DEADLINE. 30 minutes counted only while the link is up. A box that spent the half hour
  * with no coverage has not been given a chance to prove itself. A hard cap of 4 h since boot
  * applies regardless.
@@ -194,12 +197,13 @@ inline bool trialDetectRollback(const char *runningVer) {
   bool unproven = nvsGetVer("trial_up", up) && strcmp(up, v) == 0;
   if (unproven) {
     setReport(REP_UNPROVEN, v);          // idempotent: normally already written before the rollback call
-    nvsDel("trial_up");
+    nvsDel("trial_ver");                 // marker FIRST: a cut between the deletes leaves only a stale trial_up
+    nvsDel("trial_up");                  // (harmless; never the reverse, which would blame a good version)
   } else {
     otaMarkBad(v);                       // a failed write is not fatal: RAM copy keeps this boot safe
     setReport(REP_ROLLED, v);
+    nvsDel("trial_ver");                 // last: a cut before this repeats the steps above
   }
-  nvsDel("trial_ver");                   // last: a cut before this repeats the steps above
   Serial.printf("[trial] %s did not survive its trial (%s): rolled back to %s\n", v, unproven ? "unproven" : "bad", runningVer);
   return true;
 }
@@ -285,6 +289,7 @@ inline void trialRollbackNow(uint32_t msSinceBoot, bool proven) {
   if (s.ver[0]) {
     if (proven) {
       s.blamed = true;
+      nvsDel("trial_up");                                 // 0. an earlier unproven attempt may have left it: this one is blamed
       otaMarkBad(s.ver);                                  // 1. never retried
       setReport(REP_ROLLED, s.ver);                       // 2. the old image reports rolled_back:<ver>
     } else {
