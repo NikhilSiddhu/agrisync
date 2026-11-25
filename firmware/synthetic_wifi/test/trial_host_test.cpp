@@ -1,0 +1,282 @@
+/*
+ * Host test for src/trial.h: the rollback trial. A fake esp_ota_* / esp_partition_* (arduino_shim.h)
+ * models two app slots and the IDF bootloader with rollback enabled (a reset while PENDING_VERIFY
+ * aborts the image and boots the other slot).
+ *
+ *   firmware/synthetic_wifi/test/run_all.sh trial
+ *
+ * Cases: marks_valid_only_after_all_three, rolls_back_at_30min, inactive_when_not_pending,
+ * events_before_begin_ignored, mark_valid_failure_handled, rollback_survives_nvs_failure,
+ * rollback_refused_stays_up, crash_during_trial_reported_as_rollback_on_old_image (marker from the
+ * old image, from the trial image, and the last-invalid-partition fallback),
+ * rollback_report_sent_once, detection_survives_power_cut, no_false_rollback,
+ * trial_across_millis_wrap, ota_path_compare.
+ * TRIALTEST_CANARY=1 adds one check that must fail.
+ */
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "arduino_shim.h"
+#include "linkcore.h"
+#include "ota.h"
+#include "trial.h"
+
+// The install hooks ota.h declares; the trial never calls them.
+int otaFetch(const String &, String &) { return 0; }
+bool otaInstallBegin(size_t, int) { return false; }
+bool otaInstallWrite(const uint8_t *, size_t) { return false; }
+bool otaInstallEnd() { return false; }
+bool otaInstallSigBad() { return false; }
+void otaInstallAbort() {}
+
+static int g_pass = 0, g_fail = 0;
+static const char *g_case = "";
+#define CHECK(c) do { if (c) g_pass++; else { g_fail++; printf("  FAIL [%s] %s:%d: %s\n", g_case, __FILE__, __LINE__, #c); } } while (0)
+static void beginCase(const char *n) { g_case = n; printf("== %s\n", n); }
+
+static const uint32_t MIN30 = 30u * 60u * 1000u;
+
+static std::string nvs(const char *k) { auto it = g_nvs.find(std::string("ps17/") + k); return it == g_nvs.end() ? "<none>" : it->second; }
+static std::string badVer() { char b[16]; return otaBadVersion(b, sizeof b) ? b : "<none>"; }
+static std::string report() { char b[48]; trialReportState(b, sizeof b); return b; }
+
+// A clean field box: slot 0 runs 1.7.0 (valid), nothing in NVS.
+static void world() {
+  shimOtaReset(); g_nvs.clear(); g_nvsFailWrites = false; g_nvsFailAfter = -1; g_fs.cutAfterOps = -1;
+  g_millis = 0; g_nvsWrites = 0; Serial.out.clear(); otaReset(); trial_detail::s = trial_detail::State();
+}
+// Old image 1.7.0 installs 1.7.1 and reboots into it; the trial image begins its trial.
+static void toTrial(bool expect = true) {
+  world();
+  if (expect) trialExpect("1.7.1");
+  shimOtaInstall("1.7.1", std::string(300, 'N'));
+  shimOtaBootloaderReboot(); otaReset();
+  trialBegin("1.7.1");
+}
+// A reset the trial image did not choose: RAM is lost, NVS and the slots stay.
+static void crashAndBootOld() {
+  shimOtaBootloaderReboot(); otaReset();
+  trialBegin("1.7.0");
+}
+
+int main() {
+  beginCase("inactive_when_not_pending");
+  { world(); trialBegin("1.7.0");                                              // slot VALID
+    CHECK(!trialActive());
+    trialNote(TRIAL_ACKED_UPLOAD); trialNote(TRIAL_HEALTHY_SAMPLE); trialNote(TRIAL_OTA_PATH_OK);
+    trialTick(MIN30 + 1);
+    CHECK(g_ota.markValidCalls == 0 && g_ota.rollbackCalls == 0);
+    g_ota.state[0] = ESP_OTA_IMG_UNDEFINED; trialBegin("1.7.0");               // factory / first flash: no state
+    CHECK(!trialActive());
+    g_ota.state[0] = ESP_OTA_IMG_ABORTED; trialBegin("1.7.0"); CHECK(!trialActive());
+    g_ota.state[0] = ESP_OTA_IMG_NEW; trialBegin("1.7.0"); CHECK(!trialActive());
+    g_ota.state[0] = ESP_OTA_IMG_VALID; g_ota.stateErr = ESP_FAIL; trialBegin("1.7.0");
+    CHECK(!trialActive() && g_ota.rollbackCalls == 0);                         // cannot read the state: do nothing }
+  }
+
+  beginCase("events_before_begin_ignored");
+  { world(); g_ota.state[0] = ESP_OTA_IMG_PENDING_VERIFY;
+    trialNote(TRIAL_ACKED_UPLOAD); trialNote(TRIAL_HEALTHY_SAMPLE); trialNote(TRIAL_OTA_PATH_OK);
+    CHECK(g_ota.markValidCalls == 0 && !trialActive());
+    trialBegin("1.7.1");                                                       // the early events did not count
+    CHECK(trialActive() && trialMask() == 0);
+    trialNote(TRIAL_ACKED_UPLOAD); trialNote(TRIAL_HEALTHY_SAMPLE);
+    CHECK(g_ota.markValidCalls == 0 && trialActive());
+    trialNote(TRIAL_OTA_PATH_OK);
+    CHECK(g_ota.markValidCalls == 1 && !trialActive()); }
+
+  beginCase("marks_valid_only_after_all_three");
+  { int orders[6][3] = {{1,2,4},{1,4,2},{2,1,4},{2,4,1},{4,1,2},{4,2,1}};
+    for (auto &o : orders) {
+      toTrial();
+      CHECK(trialActive() && g_ota.state[g_ota.running] == ESP_OTA_IMG_PENDING_VERIFY);
+      trialNote((TrialEvent)o[0]); trialNote((TrialEvent)o[0]);                // a repeat counts once
+      CHECK(g_ota.markValidCalls == 0);
+      trialNote((TrialEvent)o[1]);
+      CHECK(g_ota.markValidCalls == 0 && g_ota.state[g_ota.running] == ESP_OTA_IMG_PENDING_VERIFY);
+      trialNote((TrialEvent)o[2]);
+      CHECK(g_ota.markValidCalls == 1 && g_ota.state[g_ota.running] == ESP_OTA_IMG_VALID && !trialActive());
+      CHECK(nvs("trial_ver") == "<none>" && nvs("ota_bad") == "<none>" && g_ota.rollbackCalls == 0);
+      trialTick(MIN30 + 5);                                                    // proved: the deadline is moot
+      CHECK(g_ota.rollbackCalls == 0 && g_ota.markValidCalls == 1);
+    } }
+
+  beginCase("rolls_back_at_30min");
+  { toTrial();
+    trialNote(TRIAL_ACKED_UPLOAD); trialNote(TRIAL_HEALTHY_SAMPLE);           // two of three
+    CHECK(nvs("trial_ver") == "1.7.1");
+    trialTick(0); trialTick(MIN30 - 1);
+    CHECK(g_ota.rollbackCalls == 0 && trialActive());
+    trialTick(MIN30);
+    CHECK(g_ota.rollbackCalls == 1 && g_ota.rebootRequested && g_ota.markValidCalls == 0);
+    CHECK(badVer() == "1.7.1" && nvs("ota_bad") == "1.7.1");                  // recorded before the reboot
+    CHECK(nvs("rb_rep") == "1.7.1");
+    // the old image comes back and reports it
+    crashAndBootOld();
+    CHECK(g_ota.running == 0 && report() == "rolled_back:1.7.1" && badVer() == "1.7.1");
+    CHECK(nvs("trial_ver") == "<none>");
+    trialReportSent();
+    CHECK(report().empty() && nvs("rb_rep") == "<none>"); }
+
+  beginCase("rollback_survives_nvs_failure");
+  { toTrial(); g_nvsFailWrites = true;                                         // every NVS write now fails
+    trialTick(MIN30);
+    CHECK(g_ota.rollbackCalls == 1 && g_ota.rebootRequested);                  // the rollback happened anyway
+    CHECK(badVer() == "1.7.1");                                                // RAM copy of ota_bad
+    CHECK(report() == "rolled_back:1.7.1");                                    // RAM copy of the report
+    g_nvsFailWrites = false;
+    // the old image still finds out, from the marker written when the trial began
+    crashAndBootOld();
+    CHECK(g_ota.running == 0 && report() == "rolled_back:1.7.1" && nvs("ota_bad") == "1.7.1"); }
+
+  beginCase("rollback_refused_stays_up");
+  { toTrial(); g_ota.rollbackErr = ESP_ERR_OTA_ROLLBACK_FAILED;              // nowhere valid to fall back to
+    trialTick(MIN30);
+    CHECK(g_ota.rollbackCalls == 1 && !g_ota.rebootRequested && trialActive());
+    CHECK(report().empty() && nvs("rb_rep") == "<none>");                      // no false report
+    CHECK(nvs("ota_bad") == "1.7.1");
+    trialTick(MIN30 + 1000); CHECK(g_ota.rollbackCalls == 1);                  // not every tick
+    trialTick(MIN30 + 5u * 60u * 1000u); CHECK(g_ota.rollbackCalls == 2);
+    g_ota.rollbackErr = ESP_OK; trialTick(MIN30 + 10u * 60u * 1000u);
+    CHECK(g_ota.rollbackCalls == 3 && g_ota.rebootRequested && !trialActive() && nvs("rb_rep") == "1.7.1");
+    // and a late pass still wins over a refused rollback
+    toTrial(); g_ota.rollbackErr = ESP_ERR_OTA_ROLLBACK_FAILED; trialTick(MIN30);
+    trialNote(TRIAL_ACKED_UPLOAD, MIN30 + 1); trialNote(TRIAL_HEALTHY_SAMPLE, MIN30 + 1); trialNote(TRIAL_OTA_PATH_OK, MIN30 + 1);
+    CHECK(!trialActive() && g_ota.state[g_ota.running] == ESP_OTA_IMG_VALID); }
+
+  beginCase("mark_valid_failure_handled");
+  { toTrial(); g_ota.markValidErr = ESP_FAIL;
+    trialNote(TRIAL_ACKED_UPLOAD, 1000); trialNote(TRIAL_HEALTHY_SAMPLE, 2000); trialNote(TRIAL_OTA_PATH_OK, 3000);
+    CHECK(g_ota.markValidCalls == 1 && trialActive());                         // still on trial, not rolled back
+    CHECK(g_ota.rollbackCalls == 0 && nvs("ota_bad") == "<none>");
+    trialTick(3000 + 59000); CHECK(g_ota.markValidCalls == 1);                 // spaced
+    trialTick(3000 + 60000); CHECK(g_ota.markValidCalls == 2 && trialActive());
+    trialTick(MIN30 + 7000); trialTick(MIN30 + 200000);                        // past the deadline: proved, so never rolled back for this
+    CHECK(g_ota.rollbackCalls == 0 && trialActive() && nvs("ota_bad") == "<none>" && nvs("rb_rep") == "<none>");
+    g_ota.markValidErr = ESP_OK; trialTick(MIN30 + 300000);                    // flash recovers
+    CHECK(!trialActive() && g_ota.state[g_ota.running] == ESP_OTA_IMG_VALID && g_ota.markValidCalls >= 3);
+    CHECK(nvs("trial_ver") == "<none>");
+    // a reset while the mark keeps failing: the bootloader rolls back, the old image reports
+    toTrial(); g_ota.markValidErr = ESP_FAIL;
+    trialNote(TRIAL_ACKED_UPLOAD); trialNote(TRIAL_HEALTHY_SAMPLE); trialNote(TRIAL_OTA_PATH_OK);
+    crashAndBootOld();
+    CHECK(g_ota.running == 0 && report() == "rolled_back:1.7.1" && badVer() == "1.7.1"); }
+
+  beginCase("crash_during_trial_reported_as_rollback_on_old_image");
+  { // (a) marker written by the old image, trial image dies before trialBegin (panic in setup)
+    world(); trialExpect("1.7.1");
+    shimOtaInstall("1.7.1", std::string(300, 'N')); shimOtaBootloaderReboot();   // trial image running, PENDING_VERIFY
+    CHECK(g_ota.running == 1 && g_ota.state[1] == ESP_OTA_IMG_PENDING_VERIFY);
+    crashAndBootOld();                                                         // no trialBegin ran on 1.7.1
+    CHECK(g_ota.running == 0 && g_ota.state[1] == ESP_OTA_IMG_ABORTED);
+    CHECK(report() == "rolled_back:1.7.1" && badVer() == "1.7.1" && nvs("ota_bad") == "1.7.1");
+    CHECK(nvs("trial_ver") == "<none>" && !trialActive());
+    // (b) trial image began (wrote the marker itself), old image never wrote one, then a watchdog reset
+    toTrial(false);
+    CHECK(trialActive() && nvs("trial_ver") == "1.7.1");
+    trialNote(TRIAL_ACKED_UPLOAD);
+    crashAndBootOld();
+    CHECK(report() == "rolled_back:1.7.1" && badVer() == "1.7.1" && nvs("trial_ver") == "<none>");
+    // (c) no marker at all (both NVS writes lost): the aborted slot names itself
+    world(); shimOtaInstall("1.7.1", std::string(300, 'N')); shimOtaBootloaderReboot();
+    crashAndBootOld();
+    CHECK(report() == "rolled_back:1.7.1" && badVer() == "1.7.1");
+    // ... and once marked bad it is not found again from the stale ABORTED slot
+    trialReportSent(); crashAndBootOld();
+    CHECK(report().empty());
+    // (d) a slot whose description is not a version tells us nothing
+    world(); shimOtaInstall("v2-dirty", std::string(300, 'N')); shimOtaBootloaderReboot(); crashAndBootOld();
+    CHECK(report().empty() && badVer() == "<none>");
+    // (e) the trial image brownout/panic in the middle: crash after two events, then a SECOND trial
+    //     of a higher version is not blocked by the first's bad mark, only by being <= it
+    toTrial(); crashAndBootOld(); trialReportSent();
+    char bad[16]; CHECK(otaBadVersion(bad, sizeof bad) && versionCmp("1.7.2", bad) > 0 && versionCmp("1.7.1", bad) <= 0); }
+
+  beginCase("rollback_report_sent_once");
+  { toTrial(); trialTick(MIN30);
+    crashAndBootOld();
+    CHECK(trialReportPending() && report() == "rolled_back:1.7.1");
+    CHECK(report() == "rolled_back:1.7.1");                                    // not consumed by looking
+    // the send failed: it is still there next boot, and detection does not double it
+    crashAndBootOld();
+    CHECK(report() == "rolled_back:1.7.1");
+    trialReportSent();                                                         // the reply was acked
+    CHECK(!trialReportPending());
+    for (int i = 0; i < 3; i++) { crashAndBootOld(); CHECK(!trialReportPending() && report().empty()); }
+    CHECK(nvs("rb_rep") == "<none>" && nvs("trial_ver") == "<none>" && badVer() == "1.7.1");
+    // the self-rollback wrote both rb_rep and left trial_ver: detection must not report twice
+    toTrial(); trialTick(MIN30); crashAndBootOld();
+    int n = 0; char b[48]; if (trialReportState(b, sizeof b)) n++;
+    trialReportSent(); if (trialReportState(b, sizeof b)) n++;
+    CHECK(n == 1); }
+
+  beginCase("detection_survives_power_cut");
+  { for (long cut = 0; cut < 8; cut++) {
+      toTrial(); shimOtaBootloaderReboot(); otaReset();                        // trial image crashed; old image boots
+      g_fs.cutAfterOps = cut;
+      try { trialBegin("1.7.0"); } catch (PowerCut &) {}
+      g_fs.cutAfterOps = -1;
+      otaReset(); trialBegin("1.7.0");                                         // power back: runs again
+      CHECK(report() == "rolled_back:1.7.1");
+      CHECK(nvs("ota_bad") == "1.7.1" && nvs("trial_ver") == "<none>");
+    } }
+
+  beginCase("no_false_rollback");
+  { world(); trialExpect("1.7.1");                                             // marker names us: we are the trial image
+    g_ota.state[0] = ESP_OTA_IMG_VALID; trialBegin("1.7.1");
+    CHECK(report().empty() && badVer() == "<none>" && nvs("trial_ver") == "1.7.1");
+    world(); trialExpect("1.7.0"); trialBegin("1.7.1");                        // marker older than us (serial-flashed newer)
+    CHECK(report().empty() && badVer() == "<none>");
+    world(); trialBegin("1.7.0");                                              // ordinary boot
+    CHECK(report().empty() && badVer() == "<none>" && g_nvsWrites == 0);
+    world(); CHECK(!trialExpect("bogus") && !trialExpect(nullptr)); }
+
+  beginCase("trial_across_millis_wrap");
+  { toTrial();
+    uint32_t bootMs = 0xFFFFFFFFu - 60000u;
+    trialTickAt(bootMs + 10000u, bootMs);
+    trialTickAt((uint32_t)(bootMs + MIN30 - 1), bootMs);                       // the clock wrapped 60 s in
+    CHECK(g_ota.rollbackCalls == 0);
+    trialTickAt((uint32_t)(bootMs + MIN30), bootMs);
+    CHECK(g_ota.rollbackCalls == 1 && g_ota.rebootRequested);
+    // retry spacing across the wrap
+    toTrial(); g_ota.rollbackErr = ESP_ERR_OTA_ROLLBACK_FAILED;
+    trialTickAt((uint32_t)(bootMs + MIN30), bootMs);
+    trialTickAt((uint32_t)(bootMs + MIN30 + 299999u), bootMs); CHECK(g_ota.rollbackCalls == 1);
+    trialTickAt((uint32_t)(bootMs + MIN30 + 300000u), bootMs); CHECK(g_ota.rollbackCalls == 2);
+    // a refusal that lasts until since-boot itself wraps (49.7 days): the latched deadline and the
+    // unsigned spacing keep working
+    uint32_t late = 0xFFFFFFFFu - 1000u;
+    trialTick(late); CHECK(g_ota.rollbackCalls == 3);
+    trialTick(2000u); CHECK(g_ota.rollbackCalls == 3);                          // 3 s after, across the wrap
+    trialTick((uint32_t)(late + 300000u)); CHECK(g_ota.rollbackCalls == 4); }
+
+  beginCase("ota_path_compare");
+  { uint8_t ref[256]; for (int i = 0; i < 256; i++) ref[i] = (uint8_t)(i * 7 + 3);
+    std::string img((const char *)ref, 256); img += std::string(500, 'z');
+    world(); g_ota.bytes[0] = img;
+    // base64 of ref
+    static const char *T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    auto enc = [&](const uint8_t *p, size_t n) { std::string o; for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        o += T[v >> 18 & 63]; o += T[v >> 12 & 63]; o += i + 1 < n ? T[v >> 6 & 63] : '='; o += i + 2 < n ? T[v & 63] : '='; }
+      return String(o); };
+    String good = enc(ref, 256);
+    CHECK(trialOtaPathMatches(200, good, ref) && trialOtaPathVerify(200, good));
+    CHECK(!trialOtaPathMatches(404, good, ref) && !trialOtaPathVerify(500, good));   // not a 200
+    uint8_t alt[256]; memcpy(alt, ref, 256); alt[255] ^= 1;
+    CHECK(!trialOtaPathMatches(200, enc(alt, 256), ref) && !trialOtaPathVerify(200, enc(alt, 256)));   // one bit off
+    CHECK(!trialOtaPathMatches(200, enc(ref, 255), ref) && !trialOtaPathVerify(200, enc(ref, 255)));   // short
+    uint8_t longer[257]; memcpy(longer, ref, 256); longer[256] = 0;
+    CHECK(!trialOtaPathMatches(200, enc(longer, 257), ref) && !trialOtaPathVerify(200, enc(longer, 257)));  // long
+    CHECK(!trialOtaPathMatches(200, String("not base64!!"), ref) && !trialOtaPathMatches(200, String(), ref));
+    g_ota.bytes[0] = std::string(100, 'x');                                     // partition shorter than 256: cannot read
+    CHECK(!trialOtaPathVerify(200, good));
+    CHECK(chunkPath("1.7.1", 0, 256).indexOf("off=0&len=256") > 0); }
+
+  if (getenv("TRIALTEST_CANARY")) { beginCase("canary: must fail"); CHECK(1 == 2); }
+  printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

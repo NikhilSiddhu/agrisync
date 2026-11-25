@@ -311,3 +311,111 @@ class Preferences {
 
 // A power cycle: the clock starts over; NVS and the filesystem keep what they hold.
 inline void shimReboot() { g_millis = 0; }
+
+// ---------------------------------------------------------------- esp_ota_* / esp_partition_* (additive; trial.h)
+/*
+ * Two app slots (0 = ota_0, 1 = ota_1) with the IDF's image states, enough to model the rollback
+ * trial. g_ota holds the fake; shimOtaReset() puts it back. Failure knobs:
+ *   markValidErr / rollbackErr   what the two calls return (ESP_OK by default)
+ * Counters: markValidCalls, rollbackCalls. A successful rollback call sets `rebootRequested` and
+ * marks the running slot INVALID, as the IDF does (it would not return).
+ *
+ * shimOtaBootloaderReboot() is the IDF bootloader with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE on
+ * a reset: an image still PENDING_VERIFY becomes ABORTED and the other slot runs (if it is
+ * bootable); a NEW image becomes PENDING_VERIFY; a rollback request that happened before the
+ * reset is honoured. It also does shimReboot() (millis restart, NVS kept).
+ */
+typedef int esp_err_t;
+static const esp_err_t ESP_OK = 0;
+static const esp_err_t ESP_FAIL = -1;
+static const esp_err_t ESP_ERR_NOT_FOUND = 0x105;
+static const esp_err_t ESP_ERR_OTA_ROLLBACK_FAILED = 0x1507;
+static const esp_err_t ESP_ERR_OTA_ROLLBACK_INVALID_STATE = 0x1506;
+
+typedef enum {
+  ESP_OTA_IMG_NEW = 0x0U,
+  ESP_OTA_IMG_PENDING_VERIFY = 0x1U,
+  ESP_OTA_IMG_VALID = 0x2U,
+  ESP_OTA_IMG_INVALID = 0x3U,
+  ESP_OTA_IMG_ABORTED = 0x4U,
+  ESP_OTA_IMG_UNDEFINED = 0xFFFFFFFFU,
+} esp_ota_img_states_t;
+
+struct esp_partition_t { int idx; uint32_t address; uint32_t size; char label[17]; };
+struct esp_app_desc_t { char version[32]; };
+
+struct ShimOta {
+  esp_partition_t part[2] = {{0, 0x10000, 0x140000, "app0"}, {1, 0x150000, 0x140000, "app1"}};
+  esp_ota_img_states_t state[2] = {ESP_OTA_IMG_VALID, ESP_OTA_IMG_UNDEFINED};
+  std::string bytes[2];                         // first bytes of each slot's image
+  std::string version[2] = {"1.7.0", ""};       // esp_app_desc_t.version of each slot
+  bool bootable[2] = {true, false};
+  int running = 0;
+  esp_err_t markValidErr = ESP_OK, rollbackErr = ESP_OK, stateErr = ESP_OK;
+  int markValidCalls = 0, rollbackCalls = 0;
+  bool rebootRequested = false;
+};
+static ShimOta g_ota;
+inline void shimOtaReset() { g_ota = ShimOta(); }
+
+inline const esp_partition_t *esp_ota_get_running_partition() { return &g_ota.part[g_ota.running]; }
+inline esp_err_t esp_ota_get_state_partition(const esp_partition_t *p, esp_ota_img_states_t *s) {
+  if (!p || !s) return ESP_FAIL;
+  if (g_ota.stateErr != ESP_OK) return g_ota.stateErr;
+  if (g_ota.state[p->idx] == ESP_OTA_IMG_UNDEFINED) return ESP_ERR_NOT_FOUND;
+  *s = g_ota.state[p->idx];
+  return ESP_OK;
+}
+inline esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
+  g_ota.markValidCalls++;
+  if (g_ota.markValidErr != ESP_OK) return g_ota.markValidErr;
+  if (g_ota.state[g_ota.running] != ESP_OTA_IMG_PENDING_VERIFY) return ESP_OK;
+  g_ota.state[g_ota.running] = ESP_OTA_IMG_VALID;
+  return ESP_OK;
+}
+inline esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot() {
+  g_ota.rollbackCalls++;
+  if (g_ota.rollbackErr != ESP_OK) return g_ota.rollbackErr;
+  g_ota.state[g_ota.running] = ESP_OTA_IMG_INVALID;
+  g_ota.rebootRequested = true;
+  return ESP_OK;
+}
+inline const esp_partition_t *esp_ota_get_last_invalid_partition() {
+  for (int i = 0; i < 2; i++)
+    if (i != g_ota.running && (g_ota.state[i] == ESP_OTA_IMG_INVALID || g_ota.state[i] == ESP_OTA_IMG_ABORTED))
+      return &g_ota.part[i];
+  return nullptr;
+}
+inline esp_err_t esp_ota_get_partition_description(const esp_partition_t *p, esp_app_desc_t *d) {
+  if (!p || !d || g_ota.version[p->idx].empty()) return ESP_ERR_NOT_FOUND;
+  memset(d, 0, sizeof *d);
+  strncpy(d->version, g_ota.version[p->idx].c_str(), sizeof d->version - 1);
+  return ESP_OK;
+}
+inline esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *dst, size_t n) {
+  if (!p || off + n > g_ota.bytes[p->idx].size()) return ESP_FAIL;
+  memcpy(dst, g_ota.bytes[p->idx].data() + off, n);
+  return ESP_OK;
+}
+// Install an image into the idle slot, as Update does: state NEW, selected for next boot.
+inline void shimOtaInstall(const std::string &ver, const std::string &bytes) {
+  int o = 1 - g_ota.running;
+  g_ota.version[o] = ver; g_ota.bytes[o] = bytes;
+  g_ota.state[o] = ESP_OTA_IMG_NEW; g_ota.bootable[o] = true;
+}
+// A reset (any cause) as the rollback-enabled bootloader sees it.
+inline void shimOtaBootloaderReboot() {
+  shimReboot();
+  g_ota.rebootRequested = false;
+  int r = g_ota.running, o = 1 - r;
+  if (g_ota.state[r] == ESP_OTA_IMG_INVALID) { g_ota.running = o; return; }   // explicit rollback
+  if (g_ota.state[r] == ESP_OTA_IMG_PENDING_VERIFY) {                         // never validated: aborted
+    g_ota.state[r] = ESP_OTA_IMG_ABORTED;
+    if (g_ota.bootable[o]) g_ota.running = o;
+    return;
+  }
+  if (g_ota.state[o] == ESP_OTA_IMG_NEW) {                                    // an installed update boots
+    g_ota.running = o;
+    g_ota.state[o] = ESP_OTA_IMG_PENDING_VERIFY;
+  }
+}
