@@ -28,6 +28,18 @@
  *   crc32     4 bytes   little endian, over the image bytes only
  *   data      dataLen   the JPEG
  *
+ * CAMCFG  (Board A -> Board B, one line, before any frame; firmware 1.2.0)
+ *   "CAMCFG ev=<int>;g=<uint>;f=<uint>\n"
+ *   Exposure level, gain ceiling and framesize for this capture. Parsed
+ *   strictly by capture.h (parseCamCfg); a malformed line makes B use its
+ *   defaults. The full field ranges are documented at the top of capture.h.
+ *
+ * META  (Board B -> Board A, inside the frame's name field)
+ *   "<file>.jpg?aec=..&agc=..&mean=..&tries=..&psram=.."   (name <= 63 bytes)
+ *   Board A (camctl.h, camParseName) splits at the first '?', checks the name against
+ *   [A-Za-z0-9_.-] and each meta field as a bounded number, and REBUILDS the POST query from the
+ *   parsed values; B's text is never appended raw. The frame layout above does not change.
+ *
  * REPLY  (receiver -> sender, one line)
  *   "AGSOK\n"   stored on the server
  *   "AGSNO\n"   not stored; sender keeps the file and retries later
@@ -70,12 +82,14 @@
 #define PHOTOLINK_MAX_BYTES   200000   // ~6x a typical 30KB frame
 #define PHOTOLINK_MAX_NAME    63
 
+#define PHOTOLINK_CAMCFG      "CAMCFG "
 #define PHOTOLINK_ACK         "AGSOK\n"
 #define PHOTOLINK_NAK         "AGSNO\n"
 
-// Sender waits this long for a reply. A POST over cellular can take a while:
-// registration, then the request itself.
-#define PHOTOLINK_REPLY_MS    90000
+// Sender waits this long for a reply (F9: 12 s, was 90 s). Board A cuts power
+// to this board soon after, so a long wait only wastes battery. Sender-side
+// only: Board A's copy does not read it.
+#define PHOTOLINK_REPLY_MS    12000
 
 // Receiver gives up if the sender stalls mid-frame.
 #define PHOTOLINK_RX_IDLE_MS  8000
