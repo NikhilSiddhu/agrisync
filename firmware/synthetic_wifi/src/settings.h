@@ -1,7 +1,7 @@
 /*
  * settings.h - ECDSA-signed remote settings, clamped to the box's own bounds.
  *
- * Pure apart from settingsLoad/settingsSave (NVS, namespace "ps17", one key).
+ * Pure apart from settingsLoad/settingsSave (NVS, namespace "ps17", keys set_kv and set_flr).
  * Host test: test/settings_host_test.cpp. Include test/arduino_shim.h first on a computer.
  *
  * The Pi's reply carries {"settings":{"body":"seq=6;i=300;...","sig":"<128 hex>","seq":6}}.
@@ -33,11 +33,13 @@
  *     and out-of-range minutes clamp to 0..1439 (both SET_CLAMPED, like every other range). An empty
  *     value is a valid empty list (camera schedule off, cam_n 0). A non-number or an empty item
  *     ("1,,2", "1,") is SET_PARSE.
- *   - A second NVS key, set_flr = "seq,ota_enabled", is written after a good set_kv write. When set_kv
+ *   - A second NVS key, set_flr = "seq,ota_enabled", is written BEFORE set_kv, so the floor is never
+ *     behind what was applied (a failed set_kv write leaves it ahead, which is only more conservative:
+ *     a valid set_kv still wins, and a lost one still keeps the newest kill switch). When set_kv
  *     is missing or corrupt and set_flr is valid, load gives the defaults with ota_enabled = floor.ota and
  *     seq = floor.seq - 1 (0 when 0): the Pi re-offers its current seq and the box takes it, while anything
  *     older than the floor is still refused and a kill switch survives a lost store.
- *   - The NVS copy is one k=v string, so a save is one atomic NVS write. A load takes it only if
+ *   - The main copy is one k=v string, written in one NVS write. A load takes it only if
  *     all 13 keys are present, none clamps and the string is well formed; otherwise (also when the
  *     store is missing or torn) the defaults.
  */
@@ -241,14 +243,14 @@ inline void settingsLoad(BoxSettings &out) {
   }
 }
 
-/* False when NVS refused a write. The floor is written only after the main store succeeded. */
+/* False when NVS refused either write. The floor goes first: see the set_flr note above. */
 inline bool settingsSave(const BoxSettings &s) {
   char buf[SETTINGS_BODY_MAX + 1], flr[32];
   if (!settingsEncode(s, buf, sizeof buf)) return false;
   snprintf(flr, sizeof flr, "%lu,%u", (unsigned long)s.seq, (unsigned)s.ota_enabled);
   Preferences p;
   if (!p.begin("ps17", false)) return false;
-  bool ok = p.putString("set_kv", buf) != 0 && p.putString("set_flr", flr) != 0;
+  bool ok = p.putString("set_flr", flr) != 0 && p.putString("set_kv", buf) != 0;
   p.end();
   return ok;
 }

@@ -414,12 +414,20 @@ int main() {
   beginCase("checked_save_and_floor");
   { g_nvs.clear();
     BoxSettings s; s.seq = 5; s.ota_enabled = 0;
-    g_nvsFailAfter = 0;                                                        // the main write fails
+    g_nvsFailAfter = 0;                                                        // the floor write fails
     CHECK(!settingsSave(s));
-    CHECK(g_nvs.empty());                                                      // and the floor is not written
-    g_nvsFailAfter = 1;                                                        // main ok, floor write fails
+    CHECK(g_nvs.empty());                                                      // and the main store is not written
+    g_nvsFailAfter = 1;                                                        // floor ok, main write fails
     CHECK(!settingsSave(s));
-    CHECK(g_nvs.count("ps17/set_kv") == 1 && g_nvs.count("ps17/set_flr") == 0);
+    CHECK(g_nvs.count("ps17/set_flr") == 1 && g_nvs.count("ps17/set_kv") == 0);
+    { g_nvs.clear();                                                           // kill switch survives a failed main write
+      BoxSettings a; a.seq = 5; a.ota_enabled = 1; CHECK(settingsSave(a));
+      BoxSettings b = a; b.seq = 6; b.ota_enabled = 0;
+      g_nvsFailAfter = 1; CHECK(!settingsSave(b));                             // floor (6,0) written, main still seq 5
+      BoxSettings l; settingsLoad(l); CHECK(eq(l, a));                         // valid main wins
+      g_nvs["ps17/set_kv"] = "corrupt";
+      BoxSettings m; settingsLoad(m); CHECK(m.seq == 5 && m.ota_enabled == 0); // then lost main: newest kill switch kept
+      g_nvs.clear(); }
     CHECK(settingsSave(s) && g_nvs["ps17/set_flr"] == "5,0");
     BoxSettings x; settingsLoad(x); CHECK(eq(x, s));                           // a valid main store ignores the floor
     g_nvs["ps17/set_flr"] = "9,1"; settingsLoad(x); CHECK(eq(x, s));
