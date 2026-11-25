@@ -4,13 +4,9 @@
  * hardware in them, so they can be tested on a computer
  * (test/link_host_test.cpp).
  *
- *   Settings  Every reply to a reading can carry a signed config string from
- *             the Pi (src/device_link.py on the server):
- *                 "cfg":"v=1;i=300;b=12[;ota=1.6.1;osz=N;osha=<hex>]"
- *                 "cfg_ts":1793170000, "cfg_sig":"<hex HMAC>"
- *             The box applies it only if the HMAC over "<cfg_ts>.<cfg>"
- *             matches, cfg_ts is within 15 minutes of its own clock, and it
- *             is newer than the last config it applied (no replays).
+ *   Settings  The Pi's signed settings (ECDSA P-256) are read and checked by
+ *             reply.h and sigverify.h; cfgParse here reads the k=v body once
+ *             it is verified. The old HMAC config path is gone (1.7).
  *
  *   Interval  i, clamped to 60..1800 s, then slowed by the box itself when
  *             the battery is low, whatever the Pi asked for.
@@ -25,7 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const long CFG_MAX_SKEW_S = 900;
 static const long IVL_MIN_S = 60, IVL_MAX_S = 1800;
 static const int  BATCH_MAX = 12;
 static const long OTA_SLOT_BYTES = 0x140000;   // one app slot of the default esp32dev partition table
@@ -140,61 +135,6 @@ static bool cfgParse(const String &cfg, BoxCfg &c) {
     }
   }
   return true;
-}
-
-/* ---------------------------------------------------------------- the reply */
-
-/* A string value from a flat JSON reply, as Flask writes it. Enough for the
-   Pi's own reply: no escapes in these values. */
-static bool jsonStr(const String &body, const char *key, String &out) {
-  char pat[40];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *s = strstr(body.c_str(), pat);
-  if (!s) return false;
-  s += strlen(pat);
-  while (*s == ' ') s++;
-  if (*s++ != ':') return false;
-  while (*s == ' ') s++;
-  if (*s++ != '"') return false;
-  const char *e = strchr(s, '"');
-  if (!e || e - s > 300) return false;
-  char buf[304];
-  memcpy(buf, s, e - s);
-  buf[e - s] = 0;
-  out = String(buf);
-  return true;
-}
-
-static bool jsonLong(const String &body, const char *key, long &out) {
-  char pat[40];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *s = strstr(body.c_str(), pat);
-  if (!s) return false;
-  s += strlen(pat);
-  while (*s == ' ') s++;
-  if (*s++ != ':') return false;
-  while (*s == ' ') s++;
-  char *end = nullptr;
-  long v = strtol(s, &end, 10);
-  if (end == s) return false;
-  out = v;
-  return true;
-}
-
-static bool replyConfig(const String &body, String &cfg, long &ts, String &sig) {
-  return jsonStr(body, "cfg", cfg) && jsonLong(body, "cfg_ts", ts) && jsonStr(body, "cfg_sig", sig);
-}
-
-enum CfgVerdict { CFG_OK = 0, CFG_NONE, CFG_BADSIG, CFG_STALE, CFG_REPLAY };
-
-/* expect: HMAC-SHA256(secret, "<ts>.<cfg>") in hex, worked out by the caller. */
-static CfgVerdict cfgCheck(const String &cfg, long ts, const String &sig, const String &expect,
-                           long now, long lastTs) {
-  if (!cfg.length() || !sig.length()) return CFG_NONE;
-  if (!ctEqual(sig, expect)) return CFG_BADSIG;
-  if (now <= 0 || labs(now - ts) > CFG_MAX_SKEW_S) return CFG_STALE;
-  if (ts <= lastTs) return CFG_REPLAY;
-  return CFG_OK;
 }
 
 /* What the box actually runs at: the Pi's wish, clamped, and never faster

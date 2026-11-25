@@ -1,15 +1,14 @@
 /*
- * Host test for the 1.6.0 link to the Pi: signed settings (src/linkcore.h)
- * and the update download (src/ota.h). No board, no modem.
+ * Host test for the link helpers (src/linkcore.h: k=v config, interval, SHA-256,
+ * base64, versions) and the update download (src/ota.h). No board, no modem.
  *
  *   cd firmware/synthetic_wifi
  *   g++ -std=c++17 -Wall -I src -I test test/link_host_test.cpp -lcrypto -o ltest && ./ltest
  *
  * OpenSSL is used only here, as the independent reference for SHA-256 and
- * HMAC; the board uses linkcore.h's own SHA-256 and modem.h's HMAC.
+ * base64; the board uses linkcore.h's own.
  */
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/sha.h>
 
 #include <cstdio>
@@ -34,11 +33,6 @@ static std::string hexOf(const unsigned char *d, size_t n) {
 }
 static std::string refSha(const std::string &data) {
   unsigned char d[32]; SHA256((const unsigned char *)data.data(), data.size(), d); return hexOf(d, 32);
-}
-static std::string refHmac(const std::string &key, const std::string &msg) {
-  unsigned char d[32]; unsigned int n = 32;
-  HMAC(EVP_sha256(), key.data(), (int)key.size(), (const unsigned char *)msg.data(), msg.size(), d, &n);
-  return hexOf(d, n);
 }
 static std::string refB64(const std::string &data) {
   std::string out(4 * ((data.size() + 2) / 3) + 1, '\0');
@@ -145,27 +139,6 @@ int main() {
   CHECK(cfgParse(String("v=1;ota=latest;osz=1000;osha=" + sha), c) && c.ota.length() == 0);
   CHECK(!cfgParse(String("i=150"), c));
   CHECK(cfgParse(String("v=2;iv=150;i=200"), c) && c.interval_s == 200);
-
-  beginCase("config: read from the Pi's reply, compact or spaced");
-  String cfg, sig; long ts = 0;
-  String compact("{\"status\":\"stored\",\"id\":\"x\",\"cfg\":\"v=1;i=150;b=12\",\"cfg_sig\":\"abcd\",\"cfg_ts\":1793170000,\"quality_flags\":[]}");
-  CHECK(replyConfig(compact, cfg, ts, sig) && std::string(cfg.c_str()) == "v=1;i=150;b=12" && ts == 1793170000 && std::string(sig.c_str()) == "abcd");
-  String spaced("{\n  \"cfg\": \"v=1;i=300;b=12\",\n  \"cfg_sig\": \"ef01\",\n  \"cfg_ts\": 1793170001\n}");
-  CHECK(replyConfig(spaced, cfg, ts, sig) && std::string(cfg.c_str()) == "v=1;i=300;b=12" && ts == 1793170001);
-  CHECK(!replyConfig(String("{\"status\":\"stored\"}"), cfg, ts, sig));
-
-  beginCase("config: signature, freshness, no replays");
-  std::string key = "test-hmac-secret-not-real", cs = "v=1;i=150;b=12";
-  long now = 1793170000;
-  std::string good = refHmac(key, std::to_string(now) + "." + cs);
-  String expect(good.c_str());
-  CHECK(cfgCheck(String(cs.c_str()), now, expect, expect, now + 30, now - 300) == CFG_OK);
-  std::string tampered = refHmac(key, std::to_string(now) + ".v=1;i=60;b=12");
-  CHECK(cfgCheck(String(cs.c_str()), now, String(tampered.c_str()), expect, now, 0) == CFG_BADSIG);
-  CHECK(cfgCheck(String(cs.c_str()), now, expect, expect, now + 901, 0) == CFG_STALE);
-  CHECK(cfgCheck(String(cs.c_str()), now, expect, expect, 0, 0) == CFG_STALE);
-  CHECK(cfgCheck(String(cs.c_str()), now, expect, expect, now, now) == CFG_REPLAY);
-  CHECK(cfgCheck(String(""), now, expect, expect, now, 0) == CFG_NONE);
 
   beginCase("interval: clamped, and the battery has the last word");
   CHECK(effectiveInterval(150, 0) == 150);

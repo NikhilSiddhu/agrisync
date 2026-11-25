@@ -11,6 +11,13 @@ SSL="$(brew --prefix openssl@3)"
 [ -d "$MBED/include" ] || { echo "mbedtls@3 not found: brew install mbedtls@3" >&2; exit 2; }
 [ -d "$SSL/include" ]  || { echo "openssl@3 not found: brew install openssl@3" >&2; exit 2; }
 
+# Shared protocol vectors (read only; owned by the Pi server, Rootstock). The
+# vector tests FAIL, never skip, when this directory is missing.
+export PROTOCOL_DIR="${PROTOCOL_DIR:-/Users/nikhilsiddhu/Project/worktrees/rootstock-2/protocol/1.7}"
+# ArduinoJson comes from the PlatformIO libdeps copy (not vendored into git).
+AJ="$root/.pio/libdeps/esp32dev/ArduinoJson/src"
+[ -f "$AJ/ArduinoJson.h" ] || { echo "ArduinoJson not found at $AJ: cd $root && pio pkg install" >&2; exit 2; }
+
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 filter="${1:-}"
@@ -21,7 +28,7 @@ for src in "$here"/*_host_test.cpp; do
   [ -n "$filter" ] && [[ "$name" != *"$filter"* ]] && continue
   echo "=== $name"
   if ! ${CXX:-c++} -std=c++17 -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -g \
-      -I "$root/src" -I "$here" -I "$MBED/include" -I "$SSL/include" \
+      -I "$root/src" -I "$here" -isystem "$AJ" -I "$MBED/include" -I "$SSL/include" \
       "$src" -o "$out/$name" \
       -L "$MBED/lib" -L "$SSL/lib" -lmbedcrypto -lmbedtls -lmbedx509 -lcrypto; then
     echo "BUILD FAILED: $name"; fail=$((fail+1)); failed+=("$name"); continue
