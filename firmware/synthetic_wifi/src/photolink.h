@@ -45,7 +45,12 @@
  *   than no JPEG.
  */
 
+#if __has_include(<Arduino.h>)
 #include <Arduino.h>
+#else
+#include <stddef.h>
+#include <stdint.h>   // host tests
+#endif
 
 /*
  * 115200, not faster, on purpose.
