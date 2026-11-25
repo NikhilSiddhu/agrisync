@@ -714,7 +714,7 @@ int main() {
     CHECK(nvs("ota_bad") == "<none>");
     pi.calls = 0;
     CHECK(startOf(o, "1.7.0", 1000) == OTA_START_BAD && !otaJob.active && pi.calls == 0 && !pi.begun);   // the 9th is refused
-    CHECK(rep() == "fail:attempts:1.7.1" && nvs("ota_bad") == "1.7.1");
+    CHECK(rep() == "fail:chunk:1.7.1" && std::string(otaDetail) == "attempts" && nvs("ota_bad") == "1.7.1");
     CHECK(startOf(offerOf(img, "1.7.1", 9), "1.7.0", 2000) == OTA_START_BAD);          // and stays so after a reboot
     // seven cuts, then a clean run: installs, and the count is gone
     world(img);
@@ -742,7 +742,7 @@ int main() {
     }
     g_millis += 7u * 3600u * 1000u; pi.calls = 0; pi.tamper = nullptr;
     CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_BAD && pi.calls == 0);   // the ninth try is refused
-    CHECK(rep() == "fail:attempts:1.7.1" && nvs("ota_bad") == "1.7.1" && !otaJob.active);
+    CHECK(rep() == "fail:chunk:1.7.1" && std::string(otaDetail) == "attempts" && nvs("ota_bad") == "1.7.1" && !otaJob.active);
     char b[16]; CHECK(otaBadVersion(b, sizeof b) && std::string(b) == "1.7.1");
     // a higher version is a fresh start
     pi.version = "1.7.2"; g_millis += DAY;
@@ -837,7 +837,7 @@ int main() {
     CHECK(startOf(o) == OTA_START_OK);
     memcpy(bad, good, 65); bad[40] ^= 0x55;
     otaJob.pub = bad;
-    CHECK(otaStep(ST) == -1 && rep() == "fail:key:1.7.1" && !otaJob.active);
+    CHECK(otaStep(ST) == -1 && rep() == "fail:sig:1.7.1" && std::string(otaDetail) == "key" && !otaJob.active);
     CHECK(!pi.begun && pi.calls == 0);
     CHECK(nvs("ota_fc") == "<none>" && nvs("ota_bad") == "<none>");
     CHECK(otaBackoffMs() == MIN15);                                                    // waits, so it is not retried every loop
@@ -854,7 +854,7 @@ int main() {
     CHECK(otaStateFormat(o, sizeof o, OTA_ST_NONE, OTA_STG_SHA, "1.7.1") == 4 && std::string(o) == "null");
     CHECK(otaStateFormat(o, sizeof o, OTA_ST_OK, OTA_STG_FETCH, "1.7.1") > 0 && std::string(o) == "ok:1.7.1");
     CHECK(otaStateFormat(o, sizeof o, OTA_ST_ROLLED_BACK, OTA_STG_FETCH, "1.7.1") > 0 && std::string(o) == "rolled_back:1.7.1");
-    const char *names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end", "attempts", "key"};
+    const char *names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end", "chunk", "sig"};
     for (int i = 0; i < 9; i++) {
       size_t n = otaStateFormat(o, sizeof o, OTA_ST_FAIL, (OtaStage)i, "1.7.1");
       std::string want = std::string("fail:") + names[i] + ":1.7.1";

@@ -88,14 +88,14 @@
    install (cleared after Update.end succeeded and man_seq/ver_floor were saved; a cut between
    those leaves a stale count for a version that is now running, dropped when another version
    is offered) or a different version being offered. At 8 uncompleted attempts the next offer of
-   that version is refused, it is recorded bad and the report says fail:attempts:<ver>. A
+   that version is refused, it is recorded bad and the report says fail:chunk:<ver> (otaDetail "attempts"). A
    manifest that fails before install begin (a refused manifest, a failed manifest fetch, an
    offer dropped by the kill switch before the first slice) is not an attempt. One attempt that
    takes several loops is still one attempt. No byte budget: the cap is on attempts.
 
    KEY SELF-CHECK. Before the install builds its Updater verifier, the same 65-byte public key
    is parsed here, with sigverify.h's own path (otaKeyParses). If it does not parse, OTA does not
-   start: the report says fail:key:<ver>, nothing is counted against the version (it is not the
+   start: the report says fail:sig:<ver> (otaDetail "key"), nothing is counted against the version (it is not the
    version's fault), and the backoff is armed so it is not retried every loop. Where Update's
    verifier then still cannot be built from a key that parses, the install returns false and it is
    a begin failure (cap 3) -- or a sig failure when it surfaces at End (cap 2).
@@ -106,8 +106,8 @@
  *   wrap-safe: armed && (uint32_t)(nowMs - startMs) < durMs, never now >= deadline.
  *
  *   ota_state (sent in the next request body) is exactly one of: null, ok:<ver>,
- *   fail:<stage>:<ver>, rolled_back:<ver>; stage is fetch|sig|sha|begin|chunk|write|end, plus
- *   attempts (8 attempts used up) and key (the release key did not parse), which 01 adds.
+ *   fail:<stage>:<ver>, rolled_back:<ver>; stage is fetch|sig|sha|begin|chunk|write|end only
+ *   (see the mapping of attempts and key at OtaStage).
  *   otaStateFormat builds them; otaReport holds the fail: string after a failed job.
  *
  *   On a successful Update end the job writes NVS man_seq (the manifest seq) and ver_floor (its
@@ -244,12 +244,19 @@ inline ManVerdict manifestCheck(const char *body, const char *sig, const char *r
 /* ---------------------------------------------------------------- ota_state strings */
 
 enum OtaStateKind : uint8_t { OTA_ST_NONE, OTA_ST_OK, OTA_ST_FAIL, OTA_ST_ROLLED_BACK };
+/* ON THE WIRE the contract has seven stages (plan.md: fetch|sig|sha|begin|chunk|write|end), and the
+   Pi only halts a release on sig, sha and rolled_back. Two internal reasons are mapped onto them:
+     OTA_STG_ATTEMPTS (8 uncompleted attempts, download-path failures) is sent as fail:chunk:<ver>;
+     OTA_STG_KEY (the release key does not parse: this box can verify nothing) is sent as
+       fail:sig:<ver>, so the Pi halts the release, which is the safe direction.
+   The real reason stays in otaDetail, for the ? desk status; it is never in the payload. */
+static const char *otaDetail = "";
 enum OtaStage : uint8_t { OTA_STG_FETCH, OTA_STG_SIG, OTA_STG_SHA, OTA_STG_BEGIN, OTA_STG_CHUNK, OTA_STG_WRITE, OTA_STG_END, OTA_STG_ATTEMPTS, OTA_STG_KEY };
 
 /* "null", "ok:<ver>", "fail:<stage>:<ver>" or "rolled_back:<ver>" into out. Returns the length,
    or 0 (out emptied) when it does not fit, ver is not a version, or the stage is unknown. */
 inline size_t otaStateFormat(char *out, size_t cap, OtaStateKind kind, OtaStage stage, const char *ver) {
-  static const char *const names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end", "attempts", "key"};
+  static const char *const names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end", "chunk", "sig"};   // internal ATTEMPTS and KEY go out as chunk and sig
   if (!out || cap == 0) return 0;
   out[0] = 0;
   if (kind == OTA_ST_NONE) {
@@ -467,6 +474,7 @@ inline void otaReset() {
   otaBo = OtaBackoff();
   otaBadRam[0] = 0;
   otaFcRam = OtaFc();
+  otaDetail = "";
   otaFloorFail = false;
 }
 /* Drops a job, keeps the backoff. Tests. */
@@ -495,6 +503,7 @@ inline OtaStart otaStartWith(const BoxSettings &st, const char *body, const char
     otaMarkBad(m.ver);
     char buf[48];
     if (otaStateFormat(buf, sizeof buf, OTA_ST_FAIL, OTA_STG_ATTEMPTS, m.ver)) otaReport = String(buf);
+    otaDetail = "attempts";
     Serial.printf("[ota] %s\n", buf);
     return OTA_START_BAD;
   }
@@ -565,6 +574,7 @@ inline int otaStep(const BoxSettings &st, unsigned long budgetMs = OTA_BUDGET_MS
     if (!otaKeyParses(otaJob.pub)) {                      // not the version's fault: count nothing, wait, try later
       char buf[48];
       if (otaStateFormat(buf, sizeof buf, OTA_ST_FAIL, OTA_STG_KEY, otaJob.man.ver)) otaReport = String(buf);
+      otaDetail = "key";
       Serial.printf("[ota] %s\n", buf);
       otaBackoffArm();
       otaJob.active = false;
