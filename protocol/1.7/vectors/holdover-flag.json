@@ -2,7 +2,7 @@
   "id": "holdover-flag",
   "kind": "http",
   "description": "tq holdover is stored and flagged ts:holdover",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "lost-above-high-water-400",
   "kind": "http",
   "description": "Declaring 8..9 lost when the highest seq seen is 7: 400 lost_above_high_water, nothing stored",
-  "task": 4,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

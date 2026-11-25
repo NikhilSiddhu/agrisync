@@ -156,6 +156,12 @@ def _post_identity(body: bytes):
     return None
 
 
+def device_of_post(body: bytes):
+    """The one device a batch body names, or None."""
+    identity = _post_identity(body)
+    return identity[0] if identity else None
+
+
 def _named_ids():
     import json
     try:

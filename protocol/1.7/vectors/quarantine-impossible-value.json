@@ -2,7 +2,7 @@
   "id": "quarantine-impossible-value",
   "kind": "http",
   "description": "humidity_pct 340: impossible, quarantined and counted as received",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "quarantine-type-error",
   "kind": "http",
   "description": "A number sent as text: quarantined, not stored",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

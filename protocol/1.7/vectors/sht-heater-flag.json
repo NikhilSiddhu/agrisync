@@ -2,7 +2,7 @@
   "id": "sht-heater-flag",
   "kind": "http",
   "description": "A reading within 30 s of an SHT heater pulse is flagged for that sensor",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

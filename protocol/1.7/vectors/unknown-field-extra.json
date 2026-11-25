@@ -2,7 +2,7 @@
   "id": "unknown-field-extra",
   "kind": "http",
   "description": "A field the registry does not know is kept under extra and flagged",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "quarantine-no-seq",
   "kind": "http",
   "description": "A reading with no seq cannot be placed: quarantined",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

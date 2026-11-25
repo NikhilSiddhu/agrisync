@@ -2,7 +2,7 @@
   "id": "batch-normal-12",
   "kind": "http",
   "description": "Twelve readings, all new",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

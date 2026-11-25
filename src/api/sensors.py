@@ -115,6 +115,15 @@ MAX_BATCH_READINGS = 32
 @bp.post("/readings/batch")
 @require_box_post
 def post_batch():
+    from src.box import auth as box_auth, devices, ingest
+    device = box_auth.device_of_post(request.get_data())
+    if device and devices.protocol_of(device) == "1.7":
+        try:
+            res = ingest.handle(get_db(), request.get_data(), datetime.now(timezone.utc))
+        except ingest.BodyError as exc:
+            return jsonify({"error": exc.error}), exc.status
+        return jsonify({"status": "ok", "stored": res.stored, "duplicate": res.duplicate,
+                        "quarantined": res.quarantined}), 200
     items = request.get_json(silent=True)
     if not isinstance(items, list) or not items:
         return jsonify({"error": "body must be a JSON array of readings"}), 400

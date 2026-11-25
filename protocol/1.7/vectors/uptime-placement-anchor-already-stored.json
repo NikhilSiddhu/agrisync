@@ -2,7 +2,7 @@
   "id": "uptime-placement-anchor-already-stored",
   "kind": "http",
   "description": "No clock: placed by up_s against a stored reading of the same boot (anchor + 300 s)",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

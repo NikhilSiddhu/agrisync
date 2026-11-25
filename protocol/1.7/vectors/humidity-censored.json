@@ -2,7 +2,7 @@
   "id": "humidity-censored",
   "kind": "http",
   "description": "humidity_pct of 99% or more is flagged as censored",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

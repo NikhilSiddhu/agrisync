@@ -2,7 +2,7 @@
   "id": "replay-subset-below-high-water",
   "kind": "http",
   "description": "Part of an old batch replayed below the high-water mark",
-  "task": 4,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

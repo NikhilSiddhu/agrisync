@@ -80,3 +80,11 @@ def check(doc: dict) -> list:
 def fields_flagged(flags) -> set:
     """Which field names are implicated, so the risk engine can skip them."""
     return {f.split(":", 1)[0] for f in flags}
+
+
+def registry_range(name: str):
+    """(min, max) for a 1.7 field from protocol/1.7/fields.json, either side None when open.
+    None when the registry does not know the field. The 1.7 ingest uses this, never RANGES."""
+    from src.box import registry
+    spec = registry.fields().get(name)
+    return None if spec is None else (spec.get("min"), spec.get("max"))

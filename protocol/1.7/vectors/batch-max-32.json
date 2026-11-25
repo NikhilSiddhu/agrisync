@@ -2,7 +2,7 @@
   "id": "batch-max-32",
   "kind": "http",
   "description": "Thirty-two readings: the hard limit, accepted",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

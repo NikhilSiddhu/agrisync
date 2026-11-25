@@ -2,7 +2,7 @@
   "id": "rain-tips-delta",
   "kind": "http",
   "description": "rain_tips is cumulative per boot: differenced, and restarted by a new boot",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

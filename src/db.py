@@ -10,6 +10,23 @@ from pymongo import MongoClient, ASCENDING, DESCENDING
 _client = None
 _db = None
 
+# Task 4 (1.7 ingest). The partial filter keeps records without an integer seq (and 1.x
+# readings, which have none) out of the unique indexes.
+_INT_SEQ = {"seq": {"$type": "int"}}
+BOX_INDEXES = [
+    ("readings", [("device_id", ASCENDING), ("seq", ASCENDING)],
+     {"unique": True, "partialFilterExpression": _INT_SEQ}),
+    ("quarantine", [("device_id", ASCENDING), ("seq", ASCENDING)],
+     {"unique": True, "partialFilterExpression": _INT_SEQ}),
+    ("lost", [("device_id", ASCENDING), ("from", ASCENDING), ("through", ASCENDING)], {"unique": True}),
+    ("box_alerts", [("device_id", ASCENDING), ("kind", ASCENDING), ("day", ASCENDING), ("seq", ASCENDING)], {}),
+]
+
+
+def ensure_box_indexes(db):
+    for coll, keys, opts in BOX_INDEXES:
+        db[coll].create_index(keys, **opts)
+
 
 def init_db(app):
     global _client, _db
@@ -25,6 +42,7 @@ def init_db(app):
         # Finds a re-sent reading, and the reference for one queued before
         # the board's clock was set (src/api/sensors.py).
         _db.readings.create_index([("device_id", ASCENDING), ("boot", ASCENDING), ("up_s", ASCENDING)])
+        ensure_box_indexes(_db)
         app.logger.info("mongo indexes ready")
     except Exception as exc:  # Mongo down at boot - not fatal
         app.logger.warning("could not create indexes yet: %s", exc)

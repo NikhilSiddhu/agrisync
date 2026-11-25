@@ -2,7 +2,7 @@
   "id": "replay-identical-batch",
   "kind": "http",
   "description": "An old batch replayed after newer ones: duplicates and replays +1",
-  "task": 4,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

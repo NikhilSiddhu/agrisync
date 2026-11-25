@@ -2,7 +2,7 @@
   "id": "batch-single",
   "kind": "http",
   "description": "A batch of one",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

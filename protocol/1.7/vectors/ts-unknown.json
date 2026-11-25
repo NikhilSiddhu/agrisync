@@ -2,7 +2,7 @@
   "id": "ts-unknown",
   "kind": "http",
   "description": "No clock and no anchor: stored, flagged ts:unknown",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

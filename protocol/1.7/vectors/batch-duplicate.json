@@ -2,7 +2,7 @@
   "id": "batch-duplicate",
   "kind": "http",
   "description": "The last batch sent again (reply lost): duplicates, no replay counted",
-  "task": 4,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

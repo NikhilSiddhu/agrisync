@@ -2,7 +2,7 @@
   "id": "enum-unknown-tq-flagged-stored",
   "kind": "http",
   "description": "tq is none|synced|holdover|stepped; any other value is flagged, never quarantined",
-  "task": 4,
+  "task": null,
   "spec": "firmware plan 4",
   "now": 1795586400,
   "device": "TEST-BOX-1",
