@@ -34,9 +34,10 @@ static const uint8_t OTA_SPKI_PREFIX[26] = {0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 
 static uint8_t otaSpki[2][26 + 65];
 static UpdaterECDSAVerifier *otaVerifier[2] = {nullptr, nullptr};
 
-/* Verifier for key 1 (K1) or 2 (K2); null if it could not be built. */
+/* Verifier for key 1 (K1) or 2 (K2); null if the key does not parse or it could not be built. */
 inline UpdaterECDSAVerifier *otaVerifierFor(int key) {
   int i = key == 2 ? 1 : 0;
+  if (!otaKeyParses(i ? RELEASE_PUB_K2 : RELEASE_PUB_K1)) return nullptr;     // same check as ota.h's, first
   if (!otaVerifier[i]) {
     memcpy(otaSpki[i], OTA_SPKI_PREFIX, sizeof OTA_SPKI_PREFIX);
     memcpy(otaSpki[i] + sizeof OTA_SPKI_PREFIX, i ? RELEASE_PUB_K2 : RELEASE_PUB_K1, 65);

@@ -17,7 +17,7 @@
  *
  * MINIMUM SIZE. A served image is an app binary plus the 512-byte signature trailer, so a
  * manifest size of 512 or less is refused at the parse (MAN_PARSE). The floor is otaMinImage
- * (513). Only the host tests lower it, because Rootstock's vectors serve 25-byte stand-ins.
+ * (513), a const on the board. Only the host tests (OTA_HOST_TEST) lower it, because Rootstock's vectors serve 25-byte stand-ins.
  *
  * nowEpoch CONTRACT. It is UTC seconds since 1970 from a clock the box has actually set (the Pi's
  * time in a reply, or the modem's network time once it has synced), and 0 when there is none. It
@@ -64,26 +64,50 @@
  *   strictly higher version is taken. A manifest that fails its own signature never marks
  *   anything: its text is not trusted, so a forger could use it to lock a real release out.
  *
- *   FAILURE CAP, per version (NVS ps17/ota_fc = "<ver>,<n>", RAM copy as well). A failure that
- *   could be the version's own, or the install's, is counted against the version offered:
- *       sig 1 (the image signature is wrong: certain), sha 2, end 2, begin 3, write 3.
- *   n counts every such failure of that version, whichever stage; at the stage's cap the version
- *   is recorded bad. Below the cap the failure arms the backoff and the same version is tried
- *   again. 1.6 marked sha/sig bad at once and begin/write/end never; a one-off bad copy or a
- *   flaky partition should not lock a release out, and a version that keeps failing must not be
- *   downloaded forever. The count is cleared by a successful install, and when a different
- *   version is offered (a re-offer of the same version keeps it). fetch (HTTP/link) and chunk (a
- *   reply that does not decode to the length asked) failures are the network's, never counted
- *   and never marked bad. If the NVS write of the count fails the RAM copy still counts, so the
- *   cap holds for this boot.
- *
- *   Every failure arms a backoff (below the cap, and for fetch/chunk), RAM only (a reboot starts
+ *   FAILURE COUNTS, per version (NVS ps17/ota_fc = "<ver>,<sig>,<sha>,<end>,<begin>,<write>,<att>",
+   RAM copy as well). One count per stage, so different failures never stack: two begin failures
+   and then one write failure do not ban a version. A failure that could be the version's own, or
+   the install's, is counted at its stage; the caps are
+       sig 2, sha 2, end 2, begin 3, write 3 (att 8, below),
+   and at its stage's cap the version is recorded bad. Below it the failure arms the backoff and
+   the same version is tried again. The counts are cleared by a successful install, and when a
+   different version is offered (a re-offer of the same version keeps them). fetch (HTTP/link)
+   and chunk (a reply that does not decode to the length asked) failures have no stage count of
+   their own; they are caught by the attempts count. If an NVS write fails the RAM copy still
+   counts, so the caps hold for this boot; after a reboot the count may restart from what
+   reached flash (never higher, so a lost write cannot ban a version).
+   If NVS refuses the write this boot, only the RAM count holds.
+
+   ATTEMPTS (the "att" count, cap OTA_MAX_ATTEMPTS = 8). Every download that gets as far as
+   Update.begin is an attempt, however it ends: a stage failure, a chunk or fetch failure, a
+   brownout, the watchdog, a power cut. The order that makes a reset count:
+       1. the attempt is written to NVS (otaFailBump(ver, FC_ATT)),
+       2. Update.begin,
+       3. the first byte is fetched.
+   A reset anywhere after step 1 leaves the attempt on flash. Nothing wipes it but a successful
+   install (cleared after Update.end succeeded and man_seq/ver_floor were saved; a cut between
+   those leaves a stale count for a version that is now running, dropped when another version
+   is offered) or a different version being offered. At 8 uncompleted attempts the next offer of
+   that version is refused, it is recorded bad and the report says fail:attempts:<ver>. A
+   manifest that fails before install begin (a refused manifest, a failed manifest fetch, an
+   offer dropped by the kill switch before the first slice) is not an attempt. One attempt that
+   takes several loops is still one attempt. No byte budget: the cap is on attempts.
+
+   KEY SELF-CHECK. Before the install builds its Updater verifier, the same 65-byte public key
+   is parsed here, with sigverify.h's own path (otaKeyParses). If it does not parse, OTA does not
+   start: the report says fail:key:<ver>, nothing is counted against the version (it is not the
+   version's fault), and the backoff is armed so it is not retried every loop. Where Update's
+   verifier then still cannot be built from a key that parses, the install returns false and it is
+   a begin failure (cap 3) -- or a sig failure when it surfaces at End (cap 2).
+
+   Every failure arms a backoff (below the cap, and for fetch/chunk), RAM only (a reboot starts
  *   at the first rung): 15 min after the first failure, doubling each time, capped at 6 h; a
  *   successful install resets it. At most about 4 tries a day at the cap. The gate is
  *   wrap-safe: armed && (uint32_t)(nowMs - startMs) < durMs, never now >= deadline.
  *
  *   ota_state (sent in the next request body) is exactly one of: null, ok:<ver>,
- *   fail:<stage>:<ver>, rolled_back:<ver>; stage is fetch|sig|sha|begin|chunk|write|end.
+ *   fail:<stage>:<ver>, rolled_back:<ver>; stage is fetch|sig|sha|begin|chunk|write|end, plus
+ *   attempts (8 attempts used up) and key (the release key did not parse), which 01 adds.
  *   otaStateFormat builds them; otaReport holds the fail: string after a failed job.
  *
  *   On a successful Update end the job writes NVS man_seq (the manifest seq) and ver_floor (its
@@ -137,9 +161,28 @@ inline bool u32(const char *body, const char *key, uint32_t &out) {
 }
 }  // namespace ota_detail
 
-/* The smallest manifest size taken: an app binary plus the 512-byte trailer. A test seam, as
-   nothing on the board changes it (Rootstock's vectors serve 25-byte stand-ins). */
+/* The smallest manifest size taken: an app binary plus the 512-byte trailer. A const on the
+   board; writable only in the host test build (Rootstock's vectors serve 25-byte stand-ins). */
+#ifdef OTA_HOST_TEST
 static uint32_t otaMinImage = 513;
+#else
+static const uint32_t otaMinImage = 513;
+#endif
+
+/* Does this 65-byte uncompressed P-256 point parse, by sigverify.h's own path? The install
+   checks this before it builds the Updater's verifier from the same bytes. */
+inline bool otaKeyParses(const uint8_t *pub) {
+  if (!pub || pub[0] != 0x04) return false;
+  mbedtls_ecp_group grp;
+  mbedtls_ecp_point Q;
+  mbedtls_ecp_group_init(&grp);
+  mbedtls_ecp_point_init(&Q);
+  bool ok = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
+            mbedtls_ecp_point_read_binary(&grp, &Q, pub, 65) == 0 && mbedtls_ecp_check_pubkey(&grp, &Q) == 0;
+  mbedtls_ecp_point_free(&Q);
+  mbedtls_ecp_group_free(&grp);
+  return ok;
+}
 
 /* Strict parse. All seven values are needed: fw and min are versions; size (at least otaMinImage),
    seq, exp are plain decimals 1..2^32-1; sha256 is 64 lower-case hex; hw is 1..31 characters.
@@ -201,12 +244,12 @@ inline ManVerdict manifestCheck(const char *body, const char *sig, const char *r
 /* ---------------------------------------------------------------- ota_state strings */
 
 enum OtaStateKind : uint8_t { OTA_ST_NONE, OTA_ST_OK, OTA_ST_FAIL, OTA_ST_ROLLED_BACK };
-enum OtaStage : uint8_t { OTA_STG_FETCH, OTA_STG_SIG, OTA_STG_SHA, OTA_STG_BEGIN, OTA_STG_CHUNK, OTA_STG_WRITE, OTA_STG_END };
+enum OtaStage : uint8_t { OTA_STG_FETCH, OTA_STG_SIG, OTA_STG_SHA, OTA_STG_BEGIN, OTA_STG_CHUNK, OTA_STG_WRITE, OTA_STG_END, OTA_STG_ATTEMPTS, OTA_STG_KEY };
 
 /* "null", "ok:<ver>", "fail:<stage>:<ver>" or "rolled_back:<ver>" into out. Returns the length,
    or 0 (out emptied) when it does not fit, ver is not a version, or the stage is unknown. */
 inline size_t otaStateFormat(char *out, size_t cap, OtaStateKind kind, OtaStage stage, const char *ver) {
-  static const char *const names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end"};
+  static const char *const names[] = {"fetch", "sig", "sha", "begin", "chunk", "write", "end", "attempts", "key"};
   if (!out || cap == 0) return 0;
   out[0] = 0;
   if (kind == OTA_ST_NONE) {
@@ -220,7 +263,7 @@ inline size_t otaStateFormat(char *out, size_t cap, OtaStateKind kind, OtaStage 
     case OTA_ST_OK: n = snprintf(out, cap, "ok:%s", ver); break;
     case OTA_ST_ROLLED_BACK: n = snprintf(out, cap, "rolled_back:%s", ver); break;
     case OTA_ST_FAIL:
-      if ((unsigned)stage > 6) return 0;
+      if ((unsigned)stage > 8) return 0;
       n = snprintf(out, cap, "fail:%s:%s", names[stage], ver);
       break;
     default: return 0;
@@ -291,67 +334,85 @@ inline bool otaMarkBad(const char *ver) {
 
 /* ---------------------------------------------------------------- failure count */
 
-static char otaFcRamVer[16] = "";
-static uint8_t otaFcRamN = 0;
+enum { FC_SIG, FC_SHA, FC_END, FC_BEGIN, FC_WRITE, FC_ATT, FC_N };   // order in the NVS string
+static const uint8_t OTA_MAX_ATTEMPTS = 8;
 
-/* "<ver>,<n>" from NVS ps17/ota_fc. False when absent or malformed. */
-inline bool otaFcNvs(char ver[16], uint8_t &n) {
-  ver[0] = 0;
-  n = 0;
+struct OtaFc {
+  char ver[16] = {0};
+  uint8_t n[FC_N] = {0};
+};
+static OtaFc otaFcRam;
+
+/* "<ver>,<sig>,<sha>,<end>,<begin>,<write>,<att>" from NVS ps17/ota_fc. False when absent or
+   malformed (each count a plain decimal 0..250). */
+inline bool otaFcNvs(OtaFc &out) {
+  out = OtaFc();
   Preferences p;
   if (!p.begin("ps17", true)) return false;
   String v = p.getString("ota_fc", "");
   p.end();
-  int c = v.indexOf(',');
-  if (c <= 0 || c > 15 || (int)v.length() - c - 1 < 1 || (int)v.length() - c - 1 > 3) return false;
-  String ver_s = v.substring(0, c), num = v.substring(c + 1);
-  long long k;
-  if (!isVersion(ver_s) || !settingsInt(num.c_str(), k) || k < 1 || k > 250) return false;
-  memcpy(ver, ver_s.c_str(), ver_s.length() + 1);
-  n = (uint8_t)k;
+  const char *c = v.c_str();
+  const char *comma = strchr(c, ',');
+  if (!comma || comma == c || comma - c > 15) return false;
+  OtaFc t;
+  memcpy(t.ver, c, (size_t)(comma - c));
+  if (!isVersion(String(t.ver))) return false;
+  const char *q = comma + 1;
+  for (int i = 0; i < FC_N; i++) {
+    const char *e = i < FC_N - 1 ? strchr(q, ',') : q + strlen(q);
+    if (!e || e == q || e - q > 3) return false;
+    char num[4];
+    memcpy(num, q, (size_t)(e - q));
+    num[e - q] = 0;
+    long long k;
+    if (!settingsInt(num, k) && strcmp(num, "0") != 0) return false;
+    if (strcmp(num, "0") == 0) k = 0;
+    if (k < 0 || k > 250) return false;
+    t.n[i] = (uint8_t)k;
+    q = e + 1;
+  }
+  out = t;
   return true;
 }
 
-/* Failures counted so far against `ver`: the larger of the NVS count and this boot's RAM count. */
-inline uint8_t otaFailCount(const char *ver) {
-  uint8_t best = 0, n;
-  char nv[16];
-  if (otaFcNvs(nv, n) && !strcmp(nv, ver)) best = n;
-  if (otaFcRamN && !strcmp(otaFcRamVer, ver) && otaFcRamN > best) best = otaFcRamN;
+/* Count so far for `ver` at `slot`: the larger of the NVS count and this boot's RAM count. */
+inline uint8_t otaFailCount(const char *ver, int slot) {
+  uint8_t best = 0;
+  OtaFc nv;
+  if (otaFcNvs(nv) && !strcmp(nv.ver, ver)) best = nv.n[slot];
+  if (!strcmp(otaFcRam.ver, ver) && otaFcRam.n[slot] > best) best = otaFcRam.n[slot];
   return best;
 }
 
-/* One more failure for `ver` (a different version's count is dropped first). Returns the new
-   count. The RAM copy is kept whether or not the NVS write works. */
-inline uint8_t otaFailBump(const char *ver) {
-  uint8_t n = otaFailCount(ver);
-  if (n < 250) n++;
-  strncpy(otaFcRamVer, ver, 15);
-  otaFcRamVer[15] = 0;
-  otaFcRamN = n;
-  char v[24];
-  snprintf(v, sizeof v, "%s,%u", ver, (unsigned)n);
+/* One more at `slot` for `ver` (another version's counts are dropped first). Returns the new
+   count. The RAM copy is kept whether or not the NVS write works; the record written merges the
+   RAM and NVS counts, so an earlier lost write is repaired by the next one that works. */
+inline uint8_t otaFailBump(const char *ver, int slot) {
+  OtaFc r;
+  strncpy(r.ver, ver, 15);
+  r.ver[15] = 0;
+  for (int i = 0; i < FC_N; i++) r.n[i] = otaFailCount(ver, i);
+  if (r.n[slot] < 250) r.n[slot]++;
+  otaFcRam = r;
+  char v[48];
+  snprintf(v, sizeof v, "%s,%u,%u,%u,%u,%u,%u", r.ver, (unsigned)r.n[0], (unsigned)r.n[1], (unsigned)r.n[2],
+           (unsigned)r.n[3], (unsigned)r.n[4], (unsigned)r.n[5]);
   Preferences p;
   if (p.begin("ps17", false)) {
     p.putString("ota_fc", v);
     p.end();
   }
-  return n;
+  return r.n[slot];
 }
 
-/* Forget the count (an install worked, or another version is on offer). */
+/* Forget the counts (an install worked, or another version is on offer). */
 inline void otaFailClear() {
-  otaFcRamVer[0] = 0;
-  otaFcRamN = 0;
-  char nv[16];
-  uint8_t n;
-  if (!otaFcNvs(nv, n)) {
-    Preferences q;
-    if (!q.begin("ps17", true)) return;                      // nothing in the namespace: nothing to clear
-    bool has = q.isKey("ota_fc");
-    q.end();
-    if (!has) return;
-  }
+  otaFcRam = OtaFc();
+  Preferences q;
+  if (!q.begin("ps17", true)) return;                        // nothing in the namespace: nothing to clear
+  bool has = q.isKey("ota_fc");
+  q.end();
+  if (!has) return;
   Preferences p;
   if (p.begin("ps17", false)) {
     p.remove("ota_fc");
@@ -391,6 +452,7 @@ struct OtaJob {
   long size = 0;
   long off = 0;
   int strikes = 0;
+  const uint8_t *pub = nullptr;   // the release key that verified the manifest (checked before begin)
   Sha256 hash;
 };
 static OtaJob otaJob;
@@ -404,8 +466,7 @@ inline void otaReset() {
   otaReport = String();
   otaBo = OtaBackoff();
   otaBadRam[0] = 0;
-  otaFcRamVer[0] = 0;
-  otaFcRamN = 0;
+  otaFcRam = OtaFc();
   otaFloorFail = false;
 }
 /* Drops a job, keeps the backoff. Tests. */
@@ -427,11 +488,18 @@ inline OtaStart otaStartWith(const BoxSettings &st, const char *body, const char
   if (v != MAN_OK) return OTA_START_REFUSED;
   char bad[16];
   if (otaBadVersion(bad, sizeof bad) && versionCmp(m.ver, bad) <= 0) return OTA_START_BAD;
-  char fcv[16];
-  uint8_t fcn;
-  if (otaFcRamVer[0] && strcmp(otaFcRamVer, m.ver)) otaFailClear();           // another version: start from none
-  else if (otaFcNvs(fcv, fcn) && strcmp(fcv, m.ver)) otaFailClear();
+  OtaFc fc;
+  if (otaFcRam.ver[0] && strcmp(otaFcRam.ver, m.ver)) otaFailClear();         // another version: start from none
+  else if (otaFcNvs(fc) && strcmp(fc.ver, m.ver)) otaFailClear();
+  if (otaFailCount(m.ver, FC_ATT) >= OTA_MAX_ATTEMPTS) {                      // 8 downloads begun, none finished
+    otaMarkBad(m.ver);
+    char buf[48];
+    if (otaStateFormat(buf, sizeof buf, OTA_ST_FAIL, OTA_STG_ATTEMPTS, m.ver)) otaReport = String(buf);
+    Serial.printf("[ota] %s\n", buf);
+    return OTA_START_BAD;
+  }
   otaJob = OtaJob();
+  otaJob.pub = key == 2 ? pubB : pubA;
   otaJob.active = true;
   otaJob.man = m;
   otaJob.key = key;
@@ -446,11 +514,11 @@ inline OtaStart otaStart(const BoxSettings &st, const char *body, const char *si
                       RELEASE_PUB_K2, mv);
 }
 
-/* The most failures of the version offered, at this stage, before it is recorded bad. 0: never
-   (the network's failures). */
+/* The most failures of the version offered, at this stage, before it is recorded bad. 0: no
+   stage count (fetch and chunk; the attempts count catches them). */
 inline uint8_t otaFailCap(OtaStage stage) {
   switch (stage) {
-    case OTA_STG_SIG: return 1;
+    case OTA_STG_SIG: return 2;
     case OTA_STG_SHA: return 2;
     case OTA_STG_END: return 2;
     case OTA_STG_BEGIN: return 3;
@@ -468,7 +536,9 @@ inline int otaFail(OtaStage stage) {
   if (otaStateFormat(buf, sizeof buf, OTA_ST_FAIL, stage, otaJob.man.ver)) otaReport = String(buf);
   Serial.printf("[ota] %s\n", buf);
   uint8_t cap = otaFailCap(stage);
-  if (cap && otaFailBump(otaJob.man.ver) >= cap) otaMarkBad(otaJob.man.ver);
+  int slot = stage == OTA_STG_SIG ? FC_SIG : stage == OTA_STG_SHA ? FC_SHA : stage == OTA_STG_END ? FC_END
+             : stage == OTA_STG_BEGIN ? FC_BEGIN : FC_WRITE;
+  if (cap && otaFailBump(otaJob.man.ver, slot) >= cap) otaMarkBad(otaJob.man.ver);
   else otaBackoffArm();
   otaJob.active = false;
   otaJob.begun = false;
@@ -492,6 +562,15 @@ inline int otaStep(const BoxSettings &st, unsigned long budgetMs = OTA_BUDGET_MS
     return 0;
   }
   if (!otaJob.begun) {
+    if (!otaKeyParses(otaJob.pub)) {                      // not the version's fault: count nothing, wait, try later
+      char buf[48];
+      if (otaStateFormat(buf, sizeof buf, OTA_ST_FAIL, OTA_STG_KEY, otaJob.man.ver)) otaReport = String(buf);
+      Serial.printf("[ota] %s\n", buf);
+      otaBackoffArm();
+      otaJob.active = false;
+      return -1;
+    }
+    otaFailBump(otaJob.man.ver, FC_ATT);                  // on flash BEFORE Update.begin and the first byte
     if (!otaInstallBegin((size_t)otaJob.size, otaJob.key)) return otaFail(OTA_STG_BEGIN);
     otaJob.begun = true;
   }
