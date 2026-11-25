@@ -1,6 +1,6 @@
 /*
  * Host test for the link helpers (src/linkcore.h: k=v config, interval, SHA-256,
- * base64, versions) and the update download (src/ota.h). No board, no modem.
+ * base64, versions). The update download moved to test/ota_host_test.cpp. No board, no modem.
  *
  *   cd firmware/synthetic_wifi
  *   g++ -std=c++17 -Wall -I src -I test test/link_host_test.cpp -lcrypto -o ltest && ./ltest
@@ -12,14 +12,12 @@
 #include <openssl/sha.h>
 
 #include <cstdio>
-#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "arduino_shim.h"
 #include "linkcore.h"
-#include "ota.h"
 
 static int g_pass = 0, g_fail = 0;
 static const char *g_case = "";
@@ -46,35 +44,6 @@ static std::string mySha(const std::string &data, size_t step = 0) {
   char hex[65]; h.hex(hex); return hex;
 }
 
-// ------------------------------------------------------------ fake Pi for the download
-struct FakePi {
-  std::string image, version = "1.6.1";
-  std::function<int(long off, long len, std::string &body)> tamper;   // return a code to override
-  int calls = 0;
-  bool begun = false, ended = false, aborted = false;
-  std::string written;
-  size_t beginSize = 0;
-  bool failWrite = false, failEnd = false;
-};
-static FakePi pi;
-
-int otaFetch(const String &path, String &out) {
-  pi.calls++;
-  std::string p = path.s;
-  long off = -1, len = -1; char v[32] = {0};
-  if (sscanf(p.c_str(), "/api/v1/firmware/chunk?v=%31[^&]&off=%ld&len=%ld", v, &off, &len) != 3) return 400;
-  if (pi.version != v) return 404;
-  if (off < 0 || off >= (long)pi.image.size() || len <= 0 || len > 3072) return 416;
-  std::string body = refB64(pi.image.substr(off, len));
-  if (pi.tamper) { int c = pi.tamper(off, len, body); if (c) return c; }
-  out = String(body);
-  return 200;
-}
-bool otaInstallBegin(size_t size) { pi.begun = true; pi.beginSize = size; pi.written.clear(); return size <= (size_t)OTA_SLOT_BYTES; }
-bool otaInstallWrite(const uint8_t *p, size_t n) { if (pi.failWrite) return false; pi.written.append((const char *)p, n); return true; }
-bool otaInstallEnd() { if (pi.failEnd) return false; pi.ended = true; return true; }
-void otaInstallAbort() { pi.aborted = true; }
-
 static std::string makeImage(size_t n, unsigned seed) {
   std::string s(n, '\0');
   unsigned x = seed;
@@ -82,17 +51,6 @@ static std::string makeImage(size_t n, unsigned seed) {
   s[0] = (char)0xE9;
   return s;
 }
-static BoxCfg offer(const std::string &img, const char *ver = "1.6.1", std::string sha = "") {
-  BoxCfg c; c.v = 1; c.ota = ver; c.osz = (long)img.size(); c.osha = sha.empty() ? refSha(img).c_str() : sha.c_str();
-  return c;
-}
-static int runToEnd(int maxSteps = 500) {
-  int r = 0;
-  for (int i = 0; i < maxSteps; i++) { r = otaStep(); if (r != 0 || !otaJob.active) return r; }
-  return r;
-}
-static void resetPi(const std::string &img) { pi = FakePi(); pi.image = img; otaJob = OtaJob(); otaReport = String(); }
-
 int main() {
   // ---------------------------------------------------------- SHA-256
   beginCase("sha256 matches OpenSSL, whole and in pieces");
@@ -146,73 +104,6 @@ int main() {
   CHECK(effectiveInterval(150, 12.6f) == 150);
   CHECK(effectiveInterval(150, 11.8f) == 600 && effectiveInterval(1200, 11.8f) == 1200);
   CHECK(effectiveInterval(150, 11.4f) == 900);
-
-  // ---------------------------------------------------------- download
-  std::string img = makeImage(100000, 5);   // 33 chunks, the last one short
-
-  beginCase("ota: a clean download installs, byte for byte");
-  resetPi(img);
-  CHECK(otaStart(offer(img), "1.6.0", String()));
-  CHECK(runToEnd() == 1);
-  CHECK(pi.ended && !pi.aborted && pi.written == img && pi.beginSize == img.size());
-  CHECK(pi.calls == (int)((img.size() + 3071) / 3072));
-
-  beginCase("ota: spread over several loops when the budget is short");
-  resetPi(img);
-  otaStart(offer(img), "1.6.0", String());
-  { int loops = 0, r = 0;
-    // each fetch "takes" 5 s of the 60 s budget: 12 chunks a loop
-    pi.tamper = [](long, long, std::string &) { g_millis += 5000; return 0; };
-    while ((r = otaStep()) == 0 && otaJob.active && loops < 100) loops++;
-    CHECK(r == 1 && loops >= 2 && pi.written == img); }
-
-  beginCase("ota: an altered chunk is caught by the hash, never installed");
-  resetPi(img);
-  pi.tamper = [](long off, long, std::string &body) { if (off == 3072 * 7) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
-  otaStart(offer(img), "1.6.0", String());
-  CHECK(runToEnd() == -1 && pi.aborted && !pi.ended);
-  CHECK(std::string(otaReport.c_str()) == "fail:sha:1.6.1");
-
-  beginCase("ota: a short chunk is fetched again; six in a row gives up");
-  resetPi(img);
-  { int bad = 2;
-    pi.tamper = [&bad](long off, long, std::string &body) { if (off == 3072 * 3 && bad > 0) { bad--; body.resize(100); } return 0; };
-    otaStart(offer(img), "1.6.0", String());
-    CHECK(runToEnd() == 1 && pi.written == img); }
-  resetPi(img);
-  pi.tamper = [](long off, long, std::string &) { return off == 0 ? 503 : 0; };
-  otaStart(offer(img), "1.6.0", String());
-  CHECK(runToEnd() == -1 && std::string(otaReport.c_str()) == "fail:fetch:1.6.1" && pi.aborted);
-
-  beginCase("ota: a failed fetch waits for the next loop, then resumes");
-  resetPi(img);
-  { int down = 1;
-    pi.tamper = [&down](long off, long, std::string &) { if (off == 3072 * 10 && down) { down--; return -1; } return 0; };
-    otaStart(offer(img), "1.6.0", String());
-    CHECK(otaStep() == 0 && otaJob.active && otaJob.off == 3072 * 10);
-    CHECK(otaPercent() == (int)(3072L * 10 * 100 / (long)img.size()));
-    CHECK(runToEnd() == 1 && pi.written == img); }
-
-  beginCase("ota: only newer, never the one that failed here");
-  resetPi(img);
-  CHECK(!otaStart(offer(img, "1.6.0"), "1.6.0", String()));
-  CHECK(!otaStart(offer(img, "1.5.9"), "1.6.0", String()));
-  CHECK(!otaStart(offer(img, "1.6.1"), "1.6.0", String("1.6.1")));
-  CHECK(otaStart(offer(img, "1.6.2"), "1.6.0", String("1.6.1")));
-  CHECK(!otaStart(offer(img, "1.6.3"), "1.6.0", String()));           // one job at a time
-  CHECK(otaPercent() == 0);
-
-  beginCase("ota: write and finish failures abort cleanly");
-  resetPi(img); pi.failWrite = true;
-  otaStart(offer(img), "1.6.0", String());
-  CHECK(runToEnd() == -1 && std::string(otaReport.c_str()) == "fail:write:1.6.1" && pi.aborted);
-  resetPi(img); pi.failEnd = true;
-  otaStart(offer(img), "1.6.0", String());
-  CHECK(runToEnd() == -1 && std::string(otaReport.c_str()) == "fail:end:1.6.1");
-  resetPi(img);
-  { BoxCfg big = offer(img); big.osz = OTA_SLOT_BYTES + 1;
-    otaStart(big, "1.6.0", String());
-    CHECK(runToEnd() == -1 && std::string(otaReport.c_str()) == "fail:begin:1.6.1"); }
 
   if (getenv("LTEST_CANARY")) { beginCase("canary: must fail"); CHECK(1 == 2); }
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
