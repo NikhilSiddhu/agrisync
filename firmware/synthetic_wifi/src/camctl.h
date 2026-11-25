@@ -41,7 +41,12 @@ static const uint32_t CAM_SCAN_MS = 20000;          // power-on to magic, hard c
 static const uint32_t CAM_BABBLE_BYTES = 4096;      // non-frame bytes tolerated (a boot log is ~1 KB)
 static const uint32_t CAM_DEAD_RETRY_MS = 24u * 3600000u;
 static const uint8_t CAM_DEAD_AFTER = 3;
-static const uint8_t CAM_FRAME_DEFAULT = 12;        // f=4..12: UXGA; Board B clamps without PSRAM
+static const uint8_t CAM_FRAME_DEFAULT = 8;         // f=4..12 (4 QVGA, 8 SVGA, 12 UXGA): B's own default; smaller f = smaller JPEG
+static const uint8_t CAM_FRAME_MIN = 4;
+static const uint32_t CAM_JPEG_MAX = PHOTORX_JPEG_MAX;   // 45000 B = 60000 base64 chars, the modem's photo body limit
+static const uint32_t CAM_FLUSH_BYTES = 8192;       // the UART RX buffer: all a refused frame can have left behind
+static const uint32_t CAM_FLUSH_MS = 1000;
+static const size_t CAM_NAME_MAX = 47;
 
 enum CamResult : uint8_t { CAM_OK, CAM_NO_REPLY, CAM_BAD_FRAME, CAM_GUARDED };
 
@@ -49,7 +54,7 @@ enum CamResult : uint8_t { CAM_OK, CAM_NO_REPLY, CAM_BAD_FRAME, CAM_GUARDED };
    signed POST query except these numbers and a name checked against [A-Za-z0-9_.-]. */
 struct CamMeta { uint16_t aec = 0; uint8_t agc = 0, mean = 0, tries = 0; bool psram = false; };
 struct CamShot {
-  char name[PHOTOLINK_MAX_NAME + 1];   // safe: [A-Za-z0-9_.-], 1..63 (or CAM_FALLBACK_NAME)
+  char name[CAM_NAME_MAX + 1];         // safe: [A-Za-z0-9_.-], 1..47 (photoService's name[48]) or CAM_FALLBACK_NAME
   CamMeta meta;
   bool hasMeta;                        // false: send NO meta fields (none, or malformed)
   bool malformed;                      // the name or the meta was bad and has been replaced (log it)
@@ -59,7 +64,7 @@ struct CamShot {
 #define CAM_FALLBACK_NAME "unnamed.jpg"
 
 inline bool camNameOk(const char *s, size_t n) {
-  if (n < 1 || n > PHOTOLINK_MAX_NAME || s[0] == '.') return false;
+  if (n < 1 || n > CAM_NAME_MAX || s[0] == '.') return false;
   for (size_t i = 0; i < n; i++) {
     char c = s[i];
     if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) return false;
@@ -135,12 +140,18 @@ struct CamHw {
   bool (*modemOn)(void *);                                       // is the modem powered
   bool (*store)(void *, const CamShot &);                         // the LittleFS buffer; false: could not keep it
   void (*log)(void *, const char *);                             // optional (null): malformed name/meta notes
+  void (*camPower)(void *, bool on);                             // optional (null): B's supply is about to go on (true) / is off (false)
 };
+/* Logical to electrical: gpio() is told "on" for PIN_CAM_EN and "high" for IO0. The supply switch's ON level is
+   CAM_EN_ON (HIGH or LOW); off is the other level. IO0 is not a supply: high is high. */
+inline bool camPinLevel(int pin, bool on, bool enOnHigh) { return pin == PIN_CAM_EN ? (on ? enOnHigh : !enOnHigh) : on; }
 
 struct CamCtl {
   uint8_t noReply = 0;
   bool dead = false;
   uint32_t deadAtMs = 0;       // when the last NO_REPLY made or kept it dead
+  uint8_t frame = CAM_FRAME_DEFAULT;   // CAMCFG f: lowered one step per oversize frame, RAM only (a reboot starts again)
+  bool floorHit = false;       // an oversize frame arrived at f=CAM_FRAME_MIN: the smallest size is still too big
 };
 static CamCtl g_camctl;
 static const CamHw *g_camHw = nullptr;
@@ -149,19 +160,36 @@ static const BoxSettings *g_camSet = nullptr;
 inline void camBind(const CamHw &hw, const BoxSettings &s) { g_camHw = &hw; g_camSet = &s; }
 inline void camReset() { g_camctl = CamCtl(); }
 inline bool camDead() { return g_camctl.dead; }
+inline uint8_t camFrame() { return g_camctl.frame; }
+inline bool camFrameFloorHit() { return g_camctl.floorHit; }
 inline const char *camStateName() { return g_camctl.dead ? "dead" : nullptr; }   // sens.cam
 /* True when a dead camera is still inside its day off: Task 13 may skip the shot (camRun would anyway). */
 inline bool camDeadHold(uint32_t nowMs) { return g_camctl.dead && (uint32_t)(nowMs - g_camctl.deadAtMs) < CAM_DEAD_RETRY_MS; }
 
 namespace camctl_detail {
-/* Cuts Board B's supply on every way out of camRun. IO0 stays high. */
+/* B's supply, on every way out of camRun: camPower(true) when the run starts, PIN_CAM_EN off (if it was raised)
+   and then camPower(false) when it ends. IO0 stays high. */
 struct PowerCut {
   const CamHw &hw;
-  explicit PowerCut(const CamHw &h) : hw(h) {}
-  ~PowerCut() { hw.gpio(hw.ctx, PIN_CAM_EN, false); }
+  bool en = false;
+  explicit PowerCut(const CamHw &h) : hw(h) { if (hw.camPower) hw.camPower(hw.ctx, true); }
+  void on() { hw.gpio(hw.ctx, PIN_CAM_EN, true); en = true; }
+  ~PowerCut() { if (en) hw.gpio(hw.ctx, PIN_CAM_EN, false); if (hw.camPower) hw.camPower(hw.ctx, false); }
 };
+static bool modemAbort(void *p) { const CamHw *h = (const CamHw *)p; return h->modemOn(h->ctx); }
+/* Bounded: <= CAM_FLUSH_BYTES and <= CAM_FLUSH_MS, checking in as it goes. */
+static void flushRx(const PhotoIo &io) {
+  uint32_t t0 = io.now(io.ctx), ck = t0, eaten = 0;
+  if (io.checkIn) io.checkIn(io.ctx);
+  while (io.avail(io.ctx) > 0 && eaten < CAM_FLUSH_BYTES) {
+    io.rd(io.ctx);
+    if ((++eaten & 63u) == 0) { if ((uint32_t)(io.now(io.ctx) - t0) >= CAM_FLUSH_MS) break; photoRxTick(io, ck); }
+  }
+  if (io.checkIn) io.checkIn(io.ctx);
+}
 }  // namespace camctl_detail
 
+/* Task 13: hw.store runs between two check-ins but is not itself watched; keep it under ~500 ms or check in from it. */
 inline CamResult camRun(uint32_t nowMs) {
   if (!g_camHw || !g_camSet) return CAM_GUARDED;
   const CamHw &hw = *g_camHw;
@@ -169,43 +197,59 @@ inline CamResult camRun(uint32_t nowMs) {
   if (!loadsAllowed(true, hw.modemOn(hw.ctx))) return CAM_GUARDED; // G3: never with the modem awake
   if (camDeadHold(nowMs)) return CAM_NO_REPLY;                     // dead: one try a day
 
+  const PhotoIo &io = hw.io;
   hw.gpio(hw.ctx, PIN_CAM_IO0, true);                              // normal boot, never the update wire
+  camctl_detail::flushRx(io);                                      // leftovers of a refused frame must not count as babble
   CamResult res;
   {
-    camctl_detail::PowerCut cut(hw);
-    hw.gpio(hw.ctx, PIN_CAM_EN, true);
+    camctl_detail::PowerCut cut(hw);                               // main now publishes "camera on" and refuses a modem start
+    if (!loadsAllowed(true, hw.modemOn(hw.ctx))) return CAM_GUARDED;   // it began in the gap: B is never powered
+    cut.on();
 
-    // Board B needs its boot to finish before it listens for CAMCFG.
-    const PhotoIo &io = hw.io;
+    // Board B needs its boot to finish before it listens for CAMCFG. The modem may start meanwhile: stop if so.
     uint32_t t0 = io.now(io.ctx), ck = t0;
     while ((uint32_t)(io.now(io.ctx) - t0) < CAM_SETTLE_MS) {
       uint32_t n = io.now(io.ctx);
-      if ((uint32_t)(n - ck) >= PHOTORX_CHECKIN_MS) { ck = n; if (io.checkIn) io.checkIn(io.ctx); }
+      if ((uint32_t)(n - ck) >= PHOTORX_CHECKIN_MS) {
+        ck = n; if (io.checkIn) io.checkIn(io.ctx);
+        if (hw.modemOn(hw.ctx)) return CAM_GUARDED;
+      }
       io.idle(io.ctx);
     }
     char line[48];
     int ev = g_camSet->cam_ev < -2 ? -2 : g_camSet->cam_ev > 2 ? 2 : g_camSet->cam_ev;           // B rejects out-of-range lines
     unsigned gn = g_camSet->cam_gain > 6 ? 6 : g_camSet->cam_gain;
-    snprintf(line, sizeof line, PHOTOLINK_CAMCFG "ev=%d;g=%u;f=%u\n", ev, gn, (unsigned)CAM_FRAME_DEFAULT);
+    snprintf(line, sizeof line, PHOTOLINK_CAMCFG "ev=%d;g=%u;f=%u\n", ev, gn, (unsigned)g_camctl.frame);
     io.wr(io.ctx, line);
 
     PhotoRxState st;
     memset(&st, 0, sizeof st);
-    PhotoRxCfg cfg = {CAM_SCAN_MS, CAM_SILENCE_MS, CAM_BABBLE_BYTES, PHOTORX_FRAME_MS, PHOTOLINK_RX_IDLE_MS};
+    PhotoRxCfg cfg = {CAM_SCAN_MS, CAM_SILENCE_MS, CAM_BABBLE_BYTES, PHOTORX_FRAME_MS, PHOTOLINK_RX_IDLE_MS,
+                      CAM_JPEG_MAX, camctl_detail::modemAbort, (void *)&hw};
     PhotoFrame f;
-    switch (photoRxFrame(io, cfg, st, f)) {
+    PhotoRxResult pr = photoRxFrame(io, cfg, st, f);
+    if (io.checkIn) io.checkIn(io.ctx);
+    switch (pr) {
+      case PRX_ABORT: return CAM_GUARDED;                          // the modem woke mid-slot: cut B, no verdict on it
       case PRX_GOT: {
+        if (hw.modemOn(hw.ctx)) { free(f.data); io.wr(io.ctx, PHOTOLINK_NAK); return CAM_GUARDED; }   // B keeps the file
         CamShot shot;
         camParseName(f.name, shot);
         shot.jpeg = f.data; shot.len = f.len;
         if (shot.malformed && hw.log) hw.log(hw.ctx, "[cam] malformed name/meta from Board B, meta dropped");
         bool kept = hw.store(hw.ctx, shot);
         free(f.data);
+        if (io.checkIn) io.checkIn(io.ctx);
         io.wr(io.ctx, kept ? PHOTOLINK_ACK : PHOTOLINK_NAK);
         res = kept ? CAM_OK : CAM_BAD_FRAME;
         break;
       }
-      case PRX_BAD: res = CAM_BAD_FRAME; break;
+      case PRX_BAD:
+        res = CAM_BAD_FRAME;
+        if (f.tooBig) {                                            // refused (NAK sent): ask for a smaller picture next time
+          if (g_camctl.frame > CAM_FRAME_MIN) g_camctl.frame--; else g_camctl.floorHit = true;
+        }
+        break;
       default: res = CAM_NO_REPLY; break;                          // silent, or babble with no frame
     }
   }                                                                // PIN_CAM_EN is off here, whatever happened
@@ -216,18 +260,25 @@ inline CamResult camRun(uint32_t nowMs) {
   } else {
     g_camctl.noReply = 0;
     g_camctl.dead = false;
+    if (res == CAM_OK) g_camctl.floorHit = false;
   }
   return res;
 }
 
 #ifdef ARDUINO
 #include "crashguard.h"
-static void chGpio(void *, int pin, bool high) { pinMode(pin, OUTPUT); digitalWrite(pin, high ? HIGH : LOW); }
+#ifndef CAM_EN_ON
+#define CAM_EN_ON HIGH   // Board B supply switch ON level (same default and name as main.cpp's)
+#endif
+static void chGpio(void *, int pin, bool high) {
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, camPinLevel(pin, high, (CAM_EN_ON) == HIGH) ? HIGH : LOW);
+}
 static bool chGuard(void *) { return guardCamBlocked(); }
 static bool chNoModem(void *) { return false; }    // Task 13 replaces this with its Loads.modem
 static bool chNoStore(void *, const CamShot &) { return false; }   // Task 13: the LittleFS photo buffer
 /* The real wiring. Task 13 overrides modemOn and store with its own (Loads.modem, the photo buffer). */
 static inline CamHw camHwDefault() {
-  return CamHw{nullptr, photoPortIo(), chGpio, chGuard, chNoModem, chNoStore, nullptr};
+  return CamHw{nullptr, photoPortIo(), chGpio, chGuard, chNoModem, chNoStore, nullptr, nullptr};
 }
 #endif

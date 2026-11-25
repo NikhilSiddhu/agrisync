@@ -39,6 +39,11 @@
  *   Board A (camctl.h, camParseName) splits at the first '?', checks the name against
  *   [A-Za-z0-9_.-] and each meta field as a bounded number, and REBUILDS the POST query from the
  *   parsed values; B's text is never appended raw. The frame layout above does not change.
+ *   The name part is at most 47 characters (Board A keeps it in name[48]); the whole field, meta included, 63.
+ *
+ * SIZE  (Board A refuses a frame over 45000 bytes with AGSNO, the most the modem can send: 60000 base64
+ *   characters). Board A then asks for a smaller picture: the next CAMCFG carries f one step lower
+ *   (f=4 is the smallest). Quality is fixed on B, so f is the only size knob.
  *
  * REPLY  (receiver -> sender, one line)
  *   "AGSOK\n"   stored on the server

@@ -52,6 +52,12 @@
 #define PHOTORX_CHECKIN_MS    500u      // supervisor check-in cadence inside any wait
 #define PHOTORX_DRAIN_MS      1000u     // a drain after a refusal never exceeds this
 #define PHOTORX_DRAIN_BYTES   2048u
+/* The modem sends a photo as base64 (modem.h postPhoto17 refuses a body over 60000 chars, MODEM_ETOOBIG).
+   base64 is 4 chars per 3 bytes, so the largest JPEG that can ever be sent is 45000 B. camctl.h receives
+   no more than that: anything bigger would be taken off Board B only to be refused later. test/run_all.sh
+   greps modem.h so this cannot drift from the modem's limit. */
+#define PHOTORX_B64_MAX       60000u
+#define PHOTORX_JPEG_MAX      ((PHOTORX_B64_MAX / 4u) * 3u)
 
 /* Hardware shim: the firmware wires UART1, millis() and delay(1); the host test scripts them. */
 struct PhotoIo {
@@ -72,12 +78,16 @@ struct PhotoRxCfg {
   uint32_t scanMaxBytes;  // non-magic bytes tolerated before PRX_BABBLE
   uint32_t frameMs;       // hard budget for the frame once the magic is seen
   uint32_t idleMs;        // gap inside a frame that ends it
+  uint32_t maxBytes = PHOTORX_MAX_BYTES;   // largest image accepted; a bigger one is refused (NAK) and flagged tooBig
+  bool (*abort)(void *) = nullptr;         // polled at every check-in (<= 500 ms): true ends the call with PRX_ABORT
+  void *abortCtx = nullptr;
 };
 
 enum PhotoRxResult : uint8_t {
   PRX_NONE,    // nothing (silent), nothing to do
   PRX_BABBLE,  // bytes, but no frame: byte cap or time spent. A NAK is NOT sent (no frame to answer)
   PRX_BAD,     // a frame began and was refused (NAK already sent)
+  PRX_ABORT,   // cfg.abort fired (the modem woke while the camera was on): the caller cuts power
   PRX_GOT      // a good frame: out.data is malloc'd, the caller frees it and answers ACK or NAK
 };
 
@@ -86,11 +96,17 @@ struct PhotoFrame {
   uint8_t *data;
   uint32_t len;
   bool sawBytes;     // any byte at all arrived during this call
+  bool tooBig;       // PRX_BAD because the image is over cfg.maxBytes (NAK sent): the caller lowers the resolution
 };
 
-static inline bool photoRxTick(const PhotoIo &io, uint32_t &lastCk) {
+/* Check in every PHOTORX_CHECKIN_MS, and (with cfg) ask cfg.abort at the same cadence. False: stop now. */
+static inline bool photoRxTick(const PhotoIo &io, uint32_t &lastCk, const PhotoRxCfg *cfg = nullptr) {
   uint32_t n = io.now(io.ctx);
-  if ((uint32_t)(n - lastCk) >= PHOTORX_CHECKIN_MS) { lastCk = n; if (io.checkIn) io.checkIn(io.ctx); }
+  if ((uint32_t)(n - lastCk) >= PHOTORX_CHECKIN_MS) {
+    lastCk = n;
+    if (io.checkIn) io.checkIn(io.ctx);
+    if (cfg && cfg->abort && cfg->abort(cfg->abortCtx)) return false;
+  }
   return true;
 }
 
@@ -107,7 +123,7 @@ static inline void photoRxDrain(const PhotoIo &io, uint32_t quietMs = 300) {
 }
 
 /* Read exactly n bytes inside the frame budget (t0 + frameMs) and an idle gap. */
-static inline bool photoRxRead(const PhotoIo &io, uint8_t *dst, size_t n, const PhotoRxCfg &c, uint32_t t0, uint32_t &ck) {
+static inline bool photoRxRead(const PhotoIo &io, uint8_t *dst, size_t n, const PhotoRxCfg &c, uint32_t t0, uint32_t &ck, bool &ab) {
   size_t got = 0;
   uint32_t last = io.now(io.ctx);
   while (got < n) {
@@ -115,11 +131,11 @@ static inline bool photoRxRead(const PhotoIo &io, uint8_t *dst, size_t n, const 
       dst[got++] = (uint8_t)io.rd(io.ctx);
       last = io.now(io.ctx);
       if ((uint32_t)(last - t0) >= c.frameMs) return got == n;
-      photoRxTick(io, ck);
+      if (!photoRxTick(io, ck, &c)) { ab = true; return false; }
     } else {
       uint32_t now = io.now(io.ctx);
       if ((uint32_t)(now - last) > c.idleMs || (uint32_t)(now - t0) >= c.frameMs) return false;
-      photoRxTick(io, ck);
+      if (!photoRxTick(io, ck, &c)) { ab = true; return false; }
       io.idle(io.ctx);
     }
   }
@@ -127,7 +143,7 @@ static inline bool photoRxRead(const PhotoIo &io, uint8_t *dst, size_t n, const 
 }
 
 static inline PhotoRxResult photoRxFrame(const PhotoIo &io, const PhotoRxCfg &c, PhotoRxState &st, PhotoFrame &out) {
-  out.data = nullptr; out.len = 0; out.name[0] = 0; out.sawBytes = false;
+  out.data = nullptr; out.len = 0; out.name[0] = 0; out.sawBytes = false; out.tooBig = false;
   uint32_t t0 = io.now(io.ctx), lastByte = t0, ck = t0, junk = 0;
   bool magic = false;
   if (io.checkIn) io.checkIn(io.ctx);      // a wait starts with a check-in
@@ -141,32 +157,35 @@ static inline PhotoRxResult photoRxFrame(const PhotoIo &io, const PhotoRxCfg &c,
       if (memcmp(st.win, PHOTOLINK_MAGIC, PHOTOLINK_MAGIC_LEN) == 0) { memset(st.win, 0, sizeof st.win); magic = true; break; }
       if (++junk > c.scanMaxBytes) return PRX_BABBLE;
       if (c.scanMs && (uint32_t)(n - t0) >= c.scanMs) return PRX_BABBLE;
-      photoRxTick(io, ck);
+      if (!photoRxTick(io, ck, &c)) return PRX_ABORT;
     }
     if (magic) break;
     if (c.scanMs == 0) return out.sawBytes ? PRX_BABBLE : PRX_NONE;
     uint32_t n = io.now(io.ctx);
     if (c.silenceMs && (uint32_t)(n - lastByte) >= c.silenceMs) return out.sawBytes ? PRX_BABBLE : PRX_NONE;
     if ((uint32_t)(n - t0) >= c.scanMs) return out.sawBytes ? PRX_BABBLE : PRX_NONE;
-    photoRxTick(io, ck);
+    if (!photoRxTick(io, ck, &c)) return PRX_ABORT;
     io.idle(io.ctx);
   }
 
   // Frame phase: one hard budget from here.
   uint32_t f0 = io.now(io.ctx);
   auto refuse = [&](bool drain) { if (drain) photoRxDrain(io); io.wr(io.ctx, PHOTOLINK_NAK); return PRX_BAD; };
+  bool ab = false;
+  auto fail = [&](bool drain) { return ab ? PRX_ABORT : refuse(drain); };   // an abort is not a bad frame: no NAK, no drain
   uint8_t nameLen = 0;
-  if (!photoRxRead(io, &nameLen, 1, c, f0, ck) || nameLen == 0 || nameLen > PHOTOLINK_MAX_NAME) return refuse(true);
-  if (!photoRxRead(io, (uint8_t *)out.name, nameLen, c, f0, ck)) return refuse(true);
+  if (!photoRxRead(io, &nameLen, 1, c, f0, ck, ab) || nameLen == 0 || nameLen > PHOTOLINK_MAX_NAME) return fail(true);
+  if (!photoRxRead(io, (uint8_t *)out.name, nameLen, c, f0, ck, ab)) return fail(true);
   out.name[nameLen] = 0;
   uint8_t hdr[8];
-  if (!photoRxRead(io, hdr, 8, c, f0, ck)) return refuse(true);
+  if (!photoRxRead(io, hdr, 8, c, f0, ck, ab)) return fail(true);
   uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
   uint32_t wantCrc = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-  if (len == 0 || len > PHOTORX_MAX_BYTES || len > PHOTOLINK_MAX_BYTES) return refuse(true);
+  if (len > c.maxBytes) out.tooBig = true;
+  if (len == 0 || len > c.maxBytes || len > PHOTOLINK_MAX_BYTES) return refuse(true);
   uint8_t *buf = (uint8_t *)malloc(len);
   if (!buf) return refuse(true);   // refuse cleanly; the camera still has the file
-  if (!photoRxRead(io, buf, len, c, f0, ck)) { free(buf); return refuse(true); }
+  if (!photoRxRead(io, buf, len, c, f0, ck, ab)) { free(buf); return fail(true); }
   if (photolinkCrc32Final(photolinkCrc32(buf, len)) != wantCrc) { free(buf); return refuse(false); }
   out.data = buf; out.len = len;
   return PRX_GOT;

@@ -18,6 +18,14 @@ export PROTOCOL_DIR="${PROTOCOL_DIR:-/Users/nikhilsiddhu/Project/worktrees/roots
 AJ="$root/.pio/libdeps/esp32dev/ArduinoJson/src"
 [ -f "$AJ/ArduinoJson.h" ] || { echo "ArduinoJson not found at $AJ: cd $root && pio pkg install" >&2; exit 2; }
 
+# Board A and Board B share one wire format: the two photolink.h must be byte-identical, and the camera
+# receive cap (photoreceiver.h) must stay tied to the modem's 60000-char photo body limit (modem.h).
+drift=0
+if ! cmp -s "$root/src/photolink.h" "$root/../esp32cam_capture/src/photolink.h"; then
+  echo "DRIFT: synthetic_wifi/src/photolink.h differs from esp32cam_capture/src/photolink.h"; drift=1; fi
+if ! grep -q 'if (len > 60000) return MODEM_ETOOBIG' "$root/src/modem.h" || ! grep -q 'define PHOTORX_B64_MAX *60000u' "$root/src/photoreceiver.h"; then
+  echo "DRIFT: modem.h photo limit (60000) and photoreceiver.h PHOTORX_B64_MAX disagree"; drift=1; fi
+
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 filter="${1:-}"
@@ -38,5 +46,6 @@ for src in "$here"/*_host_test.cpp; do
 done
 
 echo
+[ "$drift" -eq 0 ] || { fail=$((fail+1)); failed+=("drift check"); }
 echo "suites passed: $pass, failed: $fail"
 [ "$fail" -eq 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
