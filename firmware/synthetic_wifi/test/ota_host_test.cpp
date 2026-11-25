@@ -13,9 +13,11 @@
  * Cases: manifest_ok_k1, manifest_ok_k2_backup, default_keys_are_release_keys,
  * reject_bad_sig, reject_expired, reject_wrong_hw, reject_replayed_seq,
  * reject_downgrade_below_floor, reject_not_newer, reject_too_big, parse_rejects,
- * verdict_order, out_written_only_on_ok, plan_key_names_accepted,
+ * verdict_order, out_written_only_on_ok, contract_key_names_only, min_image_size,
  * ota_disabled_refuses_offer, rolled_back_version_not_retried,
  * fetch_failure_retried_with_backoff (+ _across_millis_wrap), ota_state_strings,
+ * per-version failure cap (sha 2, end 2, begin 3, write 3, sig 1, fetch/chunk never; the
+ * counter survives a reboot and resets on a new version or a success),
  * size_includes_trailer, floors_saved_on_success, floor_save_failure_reported,
  * and the 1.6 download scenarios: clean, spread over loops, altered chunk, short chunk,
  * dropped link, install failure, image signature failure.
@@ -277,14 +279,38 @@ int main() {
     CHECK(rej("") == MAN_PARSE);
     CHECK(rej("fwhatever") == MAN_PARSE); }
 
-  beginCase("plan_key_names_accepted");
-  { // The plan names the keys v and sha; Rootstock's manifest.json says fw and sha256. Both are read.
+  beginCase("contract_key_names_only");
+  { // Rootstock's contract names the keys fw and sha256. The plan's shorter v and sha are not accepted,
+    // alone or beside the real ones.
     std::string sha = refSha(img);
+    std::string tail = ";seq=7;exp=" + std::to_string(EXP) + ";hw=" + HW;
     auto go = [&](const std::string &b) { Offer o; o.body = b; o.sig = K1t->sign(b); Manifest m; ManVerdict v = chk(o, "1.7.0", 0, "", NOW, SLOT, &m); return std::make_pair(v, std::string(m.ver)); };
-    auto r1 = go("v=1.7.1;min=1.7.0;size=1000;sha=" + sha + ";seq=7;exp=" + std::to_string(EXP) + ";hw=" + HW);
+    auto r1 = go("fw=1.7.1;min=1.7.0;size=1000;sha256=" + sha + tail);
     CHECK(r1.first == MAN_OK && r1.second == "1.7.1");
-    CHECK(go("v=1.7.1;fw=1.7.1;min=1.7.0;size=1000;sha256=" + sha + ";seq=7;exp=" + std::to_string(EXP) + ";hw=" + HW).first == MAN_PARSE);
-    CHECK(go("fw=1.7.1;min=1.7.0;size=1000;sha=" + sha + ";sha256=" + sha + ";seq=7;exp=" + std::to_string(EXP) + ";hw=" + HW).first == MAN_PARSE); }
+    CHECK(go("v=1.7.1;min=1.7.0;size=1000;sha=" + sha + tail).first == MAN_PARSE);
+    CHECK(go("v=1.7.1;min=1.7.0;size=1000;sha256=" + sha + tail).first == MAN_PARSE);       // v for fw
+    CHECK(go("fw=1.7.1;min=1.7.0;size=1000;sha=" + sha + tail).first == MAN_PARSE);         // sha for sha256
+    CHECK(go("v=1.7.1;fw=1.7.1;min=1.7.0;size=1000;sha256=" + sha + tail).first == MAN_OK); // an extra name is just an unknown key
+    Manifest m;
+    CHECK(manifestParseBody(("fw=1.7.1;min=1.7.0;size=1000;sha256=" + sha + tail).c_str(), m));
+    CHECK(!manifestParseBody(("v=1.7.1;min=1.7.0;size=1000;sha=" + sha + tail).c_str(), m)); }
+
+  beginCase("min_image_size");
+  { // A real image is an app binary plus the 512-byte signature trailer, so a size of 512 or less cannot be one.
+    CHECK(otaMinImage == 513);                                                           // the default
+    std::string sha = refSha(img);
+    auto go = [&](size_t size) { Offer o; o.body = bodyOf("1.7.1", "1.7.0", size, sha, 7, EXP, HW); o.sig = K1t->sign(o.body); return chk(o); };
+    CHECK(go(1) == MAN_PARSE && go(25) == MAN_PARSE && go(511) == MAN_PARSE && go(512) == MAN_PARSE);
+    CHECK(go(513) == MAN_OK && go(100000) == MAN_OK);
+    Manifest m;
+    CHECK(!manifestParseBody(bodyOf("1.7.1", "1.7.0", 512, sha, 7, EXP, HW).c_str(), m));
+    CHECK(manifestParseBody(bodyOf("1.7.1", "1.7.0", 513, sha, 7, EXP, HW).c_str(), m) && m.size == 513);
+    world(img);
+    Offer o; o.body = bodyOf("1.7.1", "1.7.0", 512, sha, 7, EXP, HW); o.sig = K1t->sign(o.body);
+    CHECK(startOf(o) == OTA_START_REFUSED && g_mv == MAN_PARSE && !otaJob.active && !pi.begun);
+    // The Rootstock vectors carry 25-byte stand-in images and the cases below use small ones: they
+    // run with the floor lowered, so each still tests the thing it names.
+    otaMinImage = 1; }
 
   beginCase("verdict_order");
   { // length/sig, parse, hw, expiry, seq, floor, newer, size. Each case breaks everything after the one under test.
@@ -452,24 +478,29 @@ int main() {
     CHECK(startOf(o) != OTA_START_OK);
     Offer again = offerOf(img, "1.7.1", 9);
     CHECK(startOf(again) == OTA_START_BAD && !otaJob.active && pi.calls == 0 && !pi.begun);
-    // lower than the bad one: refused too, only strictly higher is taken
-    Offer lower = offerOf(img, "1.7.0.5", 10, "1.7.0");
-    CHECK(startOf(lower, "1.7.0") == OTA_START_BAD || startOf(lower, "1.7.0") == OTA_START_REFUSED);
-    CHECK(pi.calls == 0);
+    // lower than the bad one: also never taken (bad is 1.7.3, the box runs 1.7.0, 1.7.2 is offered)
+    CHECK(otaMarkBad("1.7.3") && nvs("ota_bad") == "1.7.3");
+    Offer lower = offerOf(img, "1.7.2", 10, "1.7.0");
+    CHECK(startOf(lower, "1.7.0") == OTA_START_BAD && g_mv == MAN_OK);               // a good manifest, refused as bad
+    CHECK(pi.calls == 0 && !otaJob.active);
     // a strictly higher version is taken
-    Offer next = offerOf(img, "1.7.2", 11);
-    pi.version = "1.7.2";
+    Offer next = offerOf(img, "1.7.4", 11);
+    pi.version = "1.7.4";
     CHECK(startOf(next) == OTA_START_OK && runToEnd() == 1 && pi.written == img);
-    CHECK(otaMarkBad("1.7.2") && nvs("ota_bad") == "1.7.2");
-    CHECK(otaMarkBad("1.7.1") && nvs("ota_bad") == "1.7.2");                     // the highest bad one is kept
-    char b[16]; CHECK(otaBadVersion(b, sizeof b) && std::string(b) == "1.7.2");
-    CHECK(!otaMarkBad("junk") && !otaMarkBad(nullptr) && nvs("ota_bad") == "1.7.2"); }
+    CHECK(otaMarkBad("1.7.4") && nvs("ota_bad") == "1.7.4");
+    CHECK(otaMarkBad("1.7.1") && nvs("ota_bad") == "1.7.4");                     // the highest bad one is kept
+    char b[16]; CHECK(otaBadVersion(b, sizeof b) && std::string(b) == "1.7.4");
+    CHECK(!otaMarkBad("junk") && !otaMarkBad(nullptr) && nvs("ota_bad") == "1.7.4"); }
 
   beginCase("rolled_back_version_not_retried: sha and sig failures are recorded");
   { world(img);
+    const uint32_t MIN15 = 15u * 60u * 1000u;
     pi.tamper = [](long off, long, std::string &body) { if (off == 3072 * 7) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
     Offer o = offerOf(img, "1.7.1", 7);
     CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    CHECK(rep() == "fail:sha:1.7.1" && nvs("ota_bad") == "<none>");                  // the first sha failure is only counted
+    g_millis += MIN15 + 1;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);   // the second one marks it
     CHECK(rep() == "fail:sha:1.7.1" && nvs("ota_bad") == "1.7.1" && nvs("man_seq") == "<none>");
     otaReset(); pi.tamper = nullptr; pi.calls = 0;
     CHECK(startOf(o) != OTA_START_OK && startOf(offerOf(img, "1.7.1", 8)) == OTA_START_BAD && pi.calls == 0);
@@ -497,11 +528,12 @@ int main() {
     uint32_t f1 = (uint32_t)g_millis;                                            // failure time (clock did not move)
     CHECK(startOf(o, "1.7.0", f1 + MIN15 - 1) == OTA_START_BACKOFF);
     CHECK(startOf(o, "1.7.0", f1 + MIN15) == OTA_START_OK);                      // second try after 15 min: fails again
+    g_millis = f1 + MIN15;                                                       // the engine stamps a failure with millis()
     CHECK(runToEnd() == -1);
     CHECK(otaBackoffMs() == 2 * MIN15);                                          // doubled
-    uint32_t f2 = f1 + MIN15; g_millis = f2;                                     // the 2nd failure happened at f2
-    // (re-stamp: the engine stamps failures with millis(); move the clock to when it "ran")
-    CHECK(startOf(o, "1.7.0", f2 + 2 * MIN15 - 1) == OTA_START_BACKOFF || true);
+    uint32_t f2 = (uint32_t)g_millis;                                            // the 2nd failure happened at f2
+    CHECK(startOf(o, "1.7.0", f2 + 2 * MIN15 - 1) == OTA_START_BACKOFF);
+    CHECK(startOf(o, "1.7.0", f2 + 2 * MIN15) == OTA_START_OK);
     // drive the ladder properly: each failure at its own time
     world(img); pi.tamper = [](long, long, std::string &) { return 503; };
     uint32_t want[] = {MIN15, 2 * MIN15, 4 * MIN15, 8 * MIN15, 16 * MIN15, 24 * MIN15, 24 * MIN15, 24 * MIN15};
@@ -552,6 +584,120 @@ int main() {
     uint32_t f2 = (uint32_t)g_millis;
     CHECK(startOf(o, "1.7.0", f2 + 2 * MIN15 - 1) == OTA_START_BACKOFF);
     CHECK(startOf(o, "1.7.0", f2 + 2 * MIN15) == OTA_START_OK); }
+
+  // ===================================================== per-version failure cap
+  // A failure of the version itself (sha, sig) or of the install (begin, write, end) is counted in NVS
+  // ps17/ota_fc as "<ver>,<n>". Caps: sig 1, sha 2, end 2, begin 3, write 3; at the cap the version is
+  // recorded bad. Below it the failure arms the backoff. fetch and chunk failures are never counted.
+  beginCase("end_failure_capped_then_marked_bad");
+  { world(img); pi.failEnd = true;
+    const uint32_t MIN15 = 15u * 60u * 1000u;
+    Offer o = offerOf(img, "1.7.1", 7);
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1 && rep() == "fail:end:1.7.1");
+    CHECK(nvs("ota_fc") == "1.7.1,1" && nvs("ota_bad") == "<none>" && pi.aborted);
+    CHECK(otaBackoffMs() == MIN15);
+    pi.aborted = false; g_millis += MIN15 + 1;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1 && rep() == "fail:end:1.7.1");
+    CHECK(nvs("ota_bad") == "1.7.1" && pi.aborted);                                  // the second end failure is the cap
+    g_millis += 24u * 3600u * 1000u; pi.calls = 0;
+    CHECK(startOf(offerOf(img, "1.7.1", 9), "1.7.0", (uint32_t)g_millis) == OTA_START_BAD && pi.calls == 0);
+    // begin and write allow three
+    for (int w = 0; w < 2; w++) {
+      world(img); (w ? pi.failWrite : pi.failBegin) = true;
+      const char *stg = w ? "fail:write:1.7.1" : "fail:begin:1.7.1";
+      for (int i = 1; i <= 3; i++) {
+        g_millis += 24u * 3600u * 1000u;
+        CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1 && rep() == stg);
+        CHECK(nvs("ota_fc") == "1.7.1," + std::to_string(i));
+        CHECK(nvs("ota_bad") == (i < 3 ? "<none>" : "1.7.1"));
+      }
+    }
+    // a signature failure is the cap at once
+    world(img); pi.sigBad = true;
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1 && nvs("ota_bad") == "1.7.1"); }
+
+  beginCase("sha_failure_once_retried_twice_marked_bad");
+  { world(img);
+    const uint32_t MIN15 = 15u * 60u * 1000u;
+    pi.tamper = [](long off, long, std::string &body) { if (off == 0) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
+    Offer o = offerOf(img, "1.7.1", 7);
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    CHECK(rep() == "fail:sha:1.7.1" && nvs("ota_bad") == "<none>" && nvs("ota_fc") == "1.7.1,1");
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis + MIN15 - 1) == OTA_START_BACKOFF);   // one strike still waits
+    pi.tamper = nullptr; g_millis += MIN15;                                           // a clean copy on the retry installs
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == 1 && pi.written == img);
+    CHECK(nvs("ota_fc") == "<none>" && nvs("ota_bad") == "<none>");                  // success wipes the count
+    // two bad copies in a row: marked
+    world(img);
+    pi.tamper = [](long off, long, std::string &body) { if (off == 0) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    g_millis += MIN15;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);
+    CHECK(nvs("ota_bad") == "1.7.1");
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis + 24u * 3600u * 1000u) == OTA_START_BAD); }
+
+  beginCase("fetch_failures_never_marked_bad");
+  { world(img);
+    Offer o = offerOf(img, "1.7.1", 7);
+    for (int i = 0; i < 20; i++) {
+      pi.tamper = (i & 1) ? std::function<int(long, long, std::string &)>([](long, long, std::string &) { return 503; })
+                          : std::function<int(long, long, std::string &)>([](long, long, std::string &b) { b.resize(40); return 0; });
+      g_millis += 7u * 3600u * 1000u;
+      CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK);
+      CHECK(runToEnd() == -1);
+    }
+    CHECK(nvs("ota_bad") == "<none>" && nvs("ota_fc") == "<none>");
+    char b[16]; CHECK(!otaBadVersion(b, sizeof b));
+    pi.tamper = nullptr; g_millis += 7u * 3600u * 1000u;                              // and the version still installs
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == 1); }
+
+  beginCase("counter_resets_on_new_version");
+  { world(img);
+    const uint32_t MIN15 = 15u * 60u * 1000u;
+    auto flip = [](long off, long, std::string &body) { if (off == 0) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
+    pi.tamper = flip;
+    CHECK(startOf(offerOf(img, "1.7.1", 7)) == OTA_START_OK && runToEnd() == -1);
+    CHECK(nvs("ota_fc") == "1.7.1,1");
+    g_millis += MIN15 + 1; pi.version = "1.7.2";
+    CHECK(startOf(offerOf(img, "1.7.2", 8), "1.7.0", (uint32_t)g_millis) == OTA_START_OK);   // another version offered
+    CHECK(nvs("ota_fc") == "<none>");                                                  // the old count is gone at once
+    CHECK(runToEnd() == -1 && nvs("ota_fc") == "1.7.2,1" && nvs("ota_bad") == "<none>");     // 1.7.2 starts from one
+    // the same version offered again keeps its count
+    g_millis += MIN15 * 2 + 1;
+    CHECK(startOf(offerOf(img, "1.7.2", 8), "1.7.0", (uint32_t)g_millis) == OTA_START_OK && nvs("ota_fc") == "1.7.2,1"); }
+
+  beginCase("counter_survives_reboot");
+  { world(img);
+    auto flip = [](long off, long, std::string &body) { if (off == 0) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
+    pi.tamper = flip;
+    Offer o = offerOf(img, "1.7.1", 7);
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1 && nvs("ota_fc") == "1.7.1,1");
+    otaReset(); shimReboot(); pi = FakePi(); pi.image = img; pi.tamper = flip;          // RAM gone, NVS stays, backoff gone
+    CHECK(nvs("ota_fc") == "1.7.1,1");
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    CHECK(nvs("ota_bad") == "1.7.1"); }                                                // the strike before the reboot counted
+
+  beginCase("counter_write_failure_counts_in_ram");
+  { world(img);
+    const uint32_t MIN15 = 15u * 60u * 1000u;
+    g_nvsFailWrites = true;                                                            // NVS refuses every write
+    pi.tamper = [](long off, long, std::string &body) { if (off == 0) body[10] = (body[10] == 'A' ? 'B' : 'A'); return 0; };
+    Offer o = offerOf(img, "1.7.1", 7);
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1 && nvs("ota_fc") == "<none>");
+    g_millis += MIN15;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);   // the RAM strike made this the second
+    char b[16]; CHECK(otaBadVersion(b, sizeof b) && std::string(b) == "1.7.1");
+    g_millis += 24u * 3600u * 1000u;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_BAD); }
+
+  beginCase("bad_signature_manifest_marks_nothing");
+  { world(img);
+    // a forged offer that fails its signature is refused before anything is recorded: its text is not trusted
+    Offer f = offerOf(img, "1.7.1", 7, "1.7.0", EXP, Kx);
+    CHECK(startOf(f) == OTA_START_REFUSED && g_mv == MAN_BADSIG);
+    CHECK(nvs("ota_bad") == "<none>" && nvs("ota_fc") == "<none>" && !otaBackoffActive(1000));
+    char b[16]; CHECK(!otaBadVersion(b, sizeof b));
+    CHECK(startOf(offerOf(img, "1.7.1", 7)) == OTA_START_OK); }                        // the real 1.7.1 is not locked out
 
   // ===================================================== ota_state strings
   beginCase("ota_state_strings");
@@ -669,7 +815,7 @@ int main() {
     startOf(offerOf(img));
     CHECK(runToEnd() == -1 && pi.aborted && !pi.ended);
     CHECK(rep() == "fail:sha:1.7.1");
-    CHECK(nvs("man_seq") == "<none>" && nvs("ver_floor") == "<none>"); }
+    CHECK(nvs("man_seq") == "<none>" && nvs("ver_floor") == "<none>" && nvs("ota_bad") == "<none>"); }   // one strike only
 
   beginCase("ota: a short chunk is fetched again; six in a row gives up");
   { world(img);
@@ -710,7 +856,7 @@ int main() {
     CHECK(runToEnd() == -1 && rep() == "fail:end:1.7.1");
     world(img); pi.failBegin = true;
     startOf(offerOf(img));
-    CHECK(runToEnd() == -1 && rep() == "fail:begin:1.7.1" && !pi.ended);
+    CHECK(runToEnd() == -1 && rep() == "fail:begin:1.7.1" && !pi.ended && pi.aborted);   // a half-set-up Update is always aborted
     CHECK(nvs("ota_bad") == "<none>"); }                                         // flash trouble is not the version's fault
 
   beginCase("ota: the install hook sees a one-job-at-a-time engine after a failure");
