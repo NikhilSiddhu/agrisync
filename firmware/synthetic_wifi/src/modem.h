@@ -102,7 +102,8 @@
  * Watchdog check-ins. Several waits here are longer than the supervisor's 60 s task watchdog
  * (HTTPACTION 90 s, AT+COPS=0 60 s, CGATT + CGACT about 65 s), so every wait and pause in this file
  * goes through modemDelay(), which calls the hook at least every 500 ms. The timeouts are unchanged.
- * main.cpp sets the hook (esp_task_wdt_reset); with none set nothing is called.
+ * main.cpp sets the hook to supCheckIn(T_COMMS), the comms task's check-in on its user-handle
+ * TWDT entry (not esp_task_wdt_reset); with none set nothing is called.
  */
 typedef void (*ModemFeedFn)();
 inline ModemFeedFn &modemFeedSlot() { static ModemFeedFn f = nullptr; return f; }
@@ -402,7 +403,9 @@ public:
    * as SIMCom's USERDATA expects. Without both, or over plain HTTP, neither is sent.
    *
    * reply (cap) gets the response body ("" when the read fails); dateHdr (dcap) gets the response's
-   * Date header, whatever the status, cut to fit. Either may be null.
+   * Date header, whatever the status, cut to fit. Either may be null. An empty or failed body carries
+   * no ack_through, so nothing is acked and the batch IS sent again next cycle; the server dedupes
+   * the repeat by its seq numbers.
    *
    * Returns the HTTP status, a modem status from +HTTPACTION (713/714: DNS; 715: TLS), MODEM_EDNS
    * when the modem refuses with a DNS +CME ERROR, MODEM_EBIG when the body needs more than cap-1

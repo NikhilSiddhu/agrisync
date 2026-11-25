@@ -86,6 +86,8 @@ static void ladder_resets_after_success() {
   ops.st = LINK_UP;
   t += MIN;
   CHECK(modemEnsureUp(c, t));
+  CHECK(c.next == MS_PWRKEY);                         // registration alone is not success
+  modemNoteHttp(c, 200);                              // an HTTP answer is
   CHECK(c.next == MS_RESYNC);
   ops.st = LINK_SEARCHING; ops.log.clear();
   t += MIN;                                           // only 2 min after the last step
@@ -153,6 +155,8 @@ static void backoff_doubles_after_full_ladder_caps_60() {
   CHECK(c.spacingMs == 60 * MIN);
   ops.st = LINK_UP;
   CHECK(modemEnsureUp(c, t + MIN));
+  CHECK(c.spacingMs == 60 * MIN);                     // attached, but nothing proven yet
+  modemNoteHttp(c, 201);
   CHECK(c.spacingMs == STEP && c.next == MS_RESYNC);
   ops.st = LINK_SEARCHING;
   int before = total(c);
@@ -224,10 +228,12 @@ static void denied_skips_resets_hourly() {
   CHECK(c.steps[MS_POWERCUT] == 1);                   // one clean cut, after the first retry fails
   CHECK(c.steps[MS_RESYNC] == 4);                     // at 0, 60, 120, 180 min
   CHECK(ops.joined() == "resync,resync,at,cpof,cut:5000,resync,resync");
-  // A non-3 answer ends the episode and the ladder carries on from where it was.
-  ops.st = LINK_SEARCHING;
-  t += STEP; modemEnsureUp(c, t);
-  CHECK(c.steps[MS_CFUN] == 1);
+  // Searching, or a dead modem, inside the episode does not end it: still no other rung.
+  ops.st = LINK_SEARCHING; t += STEP; modemEnsureUp(c, t);
+  ops.st = LINK_DEAD; t += STEP; modemEnsureUp(c, t);
+  CHECK(c.steps[MS_CFUN] == 0 && c.steps[MS_POWERCUT] == 1 && c.denied == 1);
+  // Registration ends it.
+  ops.st = LINK_UP; t += MIN; CHECK(modemEnsureUp(c, t));
   // Two denied checks in a row start a new episode; one between searches does not.
   ops.st = LINK_DENIED; t += MIN; modemEnsureUp(c, t);
   ops.st = LINK_SEARCHING; t += MIN; modemEnsureUp(c, t);
@@ -750,11 +756,38 @@ static void denied_cut_once_per_episode() {
   for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }
   CHECK(c.denied == 2 && cuts() == 1 && c.steps[MS_POWERCUT] == 2);
   CHECK(ops.joined().find("cpof") == std::string::npos);
-  // An episode broken by a search, then denied again, is a new episode with its own one cut.
+  // A search does not break the episode: no second cut, no second count.
   ops.st = LINK_SEARCHING; t += STEP; modemEnsureUp(c, t);
   ops.st = LINK_DENIED; ops.log.clear();
   for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }
+  CHECK(c.denied == 2 && cuts() == 0);
+  // Only registration does; the next episode has its own one cut.
+  ops.st = LINK_UP; t += MIN; CHECK(modemEnsureUp(c, t));
+  ops.st = LINK_DENIED; ops.log.clear();
+  for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }
   CHECK(c.denied == 3 && cuts() == 1);
+}
+
+static void denied_episode_spans_searching() {
+  beginCase("denied_episode_spans_searching");
+  FakeOps ops; ModemCtl c; modemCtlInit(c, &ops, 4);
+  uint32_t t = 0;
+  auto cuts = [&] { int n = 0; for (auto &x : ops.log) if (x.rfind("cut:", 0) == 0) n++; return n; };
+  ops.st = LINK_DENIED; modemEnsureUp(c, t);
+  t += 5 * MIN; modemEnsureUp(c, t);                 // the episode starts
+  // 5 h: the modem comes back from each reset searching, then is refused again; now and then it is dead.
+  const LinkState cycle[] = {LINK_DENIED, LINK_SEARCHING, LINK_DENIED, LINK_DEAD, LINK_SEARCHING};
+  for (int q = 0; q < 60; q++) { t += 5 * MIN; ops.st = cycle[q % 5]; modemEnsureUp(c, t); }
+  CHECK(c.denied == 1);
+  CHECK(cuts() <= 1 && c.steps[MS_POWERCUT] == cuts());
+  CHECK(cuts() == 1);                                 // and the one cut did happen
+  CHECK(c.steps[MS_CFUN] == 0 && c.steps[MS_PWRKEY] == 0 && c.steps[MS_RESTART] == 0);
+  CHECK(c.steps[MS_RESYNC] >= 5 && c.steps[MS_RESYNC] <= 7);   // hourly, plus the first ladder rung
+  // The episode survives an ESP restart as well (RTC_NOINIT), so the restart brings no second cut.
+  modemCtlResume(c, &ops, 4);
+  t = 1000;
+  for (int q = 0; q < 24; q++) { t += 5 * MIN; ops.st = cycle[q % 5]; modemEnsureUp(c, t); }
+  CHECK(c.denied == 1 && cuts() == 1);
 }
 
 static void link_up_transport_failures_feed_ladder() {
@@ -797,19 +830,64 @@ static void link_up_transport_failures_feed_ladder() {
   modemNoteHttp(c, 713);
   CHECK(modemEnsureUp(c, t3 + 4 * STEP + MIN));
   CHECK(total(c) == 3 && c.nopdp == 2 && c.dnsfb == 0);   // one DNS error: its fallback is not due yet
-  // A new attach starts a new count.
-  ops.st = LINK_SEARCHING; modemEnsureUp(c, t3 + 5 * STEP);
-  ops.st = LINK_UP; CHECK(modemEnsureUp(c, t3 + 5 * STEP + MIN));
-  uint16_t before = total(c);
-  modemNoteHttp(c, MODEM_EFAIL); modemNoteHttp(c, MODEM_EFAIL);
-  CHECK(modemEnsureUp(c, t3 + 7 * STEP));
-  CHECK(total(c) == before);
-  // ModemCtl survives a restart; the streak does not.
-  for (int i = 0; i < 3; i++) modemNoteHttp(c, MODEM_EFAIL);
+  CHECK(ops.log.back() == "resync");
+  // A reattach between rungs keeps the streak and the ladder's place: no recount, no restart from
+  // the bottom, the next rung on its spacing.
+  ops.st = LINK_SEARCHING; modemEnsureUp(c, t3 + 4 * STEP + 3 * MIN);
+  ops.st = LINK_UP; CHECK(modemEnsureUp(c, t3 + 4 * STEP + 5 * MIN));
+  CHECK(total(c) == 3 && c.nopdp == 2);
+  modemNoteHttp(c, MODEM_EFAIL);
+  CHECK(modemEnsureUp(c, t3 + 5 * STEP + MIN));
+  CHECK(total(c) == 4 && ops.log.back() == "cfun" && c.nopdp == 2);
+  // So does an ESP restart: the first check of the new boot takes the next rung at once.
   modemCtlResume(c, &ops, 4);
-  before = total(c);
   CHECK(modemEnsureUp(c, 5000));
-  CHECK(total(c) == before);
+  CHECK(total(c) == 5 && ops.log.back() == "pwrkey" && c.nopdp == 2);
+  // Only an HTTP answer ends it all.
+  modemNoteHttp(c, 200);
+  CHECK(c.xportFails == 0 && c.next == MS_RESYNC && c.spacingMs == STEP);
+  CHECK(modemEnsureUp(c, 6000));
+  CHECK(total(c) == 5);
+}
+
+/* 24 h with the link up and no HTTP status ever: the ladder must climb in order, the modem re-registers
+   after each reset, the ESP restarts (millis() from 0, RTC_NOINIT controller resumed), and restarts come
+   no more often than the ladder's design allows: the first after 4 rungs at 15 min, then 4 at 30, then
+   every 4 at 60. */
+static void stuck_link_day_climbs_and_bounds_restarts() {
+  beginCase("stuck_link_day_climbs_and_bounds_restarts");
+  FakeOps ops; ModemCtl c; modemCtlInit(c, &ops, 4);
+  const uint32_t TICK = 5 * MIN, DAY = 24 * 60 * MIN;
+  uint32_t wall = 0, bootAt = 0;
+  std::vector<std::string> rungs;
+  std::vector<uint32_t> restarts;
+  bool reattach = false;
+  for (; wall <= DAY; wall += TICK) {
+    ops.st = reattach ? LINK_SEARCHING : LINK_UP;   // after each reset the modem is briefly unregistered
+    reattach = false;
+    size_t had = ops.log.size();
+    bool up = modemEnsureUp(c, wall - bootAt);
+    for (size_t i = had; i < ops.log.size(); i++) {
+      const std::string &a = ops.log[i];
+      if (a == "at" || a == "cpof") continue;
+      rungs.push_back(a.rfind("cut:", 0) == 0 ? "cut" : a);
+      reattach = true;
+      if (a == "restart") { restarts.push_back(wall); bootAt = wall; modemCtlResume(c, &ops, 4); }
+    }
+    if (up) modemNoteHttp(c, (wall / TICK) % 2 ? MODEM_EFAIL : 715);
+  }
+  const char *order[] = {"resync", "cfun", "pwrkey", "cut", "restart"};
+  bool inOrder = !rungs.empty();
+  for (size_t i = 0; i < rungs.size(); i++) if (rungs[i] != order[i % 5]) inOrder = false;
+  CHECK(inOrder);
+  CHECK(restarts.size() >= 5 && restarts.size() <= 7);
+  for (size_t i = 1; i < restarts.size(); i++) {
+    uint32_t gap = restarts[i] - restarts[i - 1];
+    uint32_t floor = i == 1 ? 4 * 30 * MIN : 4 * MODEM_SPACING_MAX_MS;
+    CHECK(gap >= floor);
+  }
+  CHECK(c.spacingMs == MODEM_SPACING_MAX_MS);
+  CHECK(c.nopdp == 1);                                // one long episode, not one per boot or attach
 }
 
 static std::vector<unsigned long> g_feeds;
@@ -902,6 +980,8 @@ int main() {
   cf_access_headers_only_with_cfid();
   denied_cut_once_per_episode();
   link_up_transport_failures_feed_ladder();
+  denied_episode_spans_searching();
+  stuck_link_day_climbs_and_bounds_restarts();
   watchdog_fed_during_long_waits();
   printf("\nmodem: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
