@@ -46,6 +46,9 @@ int main() {
     CHECK(std::string(bt[2] | "") == "0x00000001");            // zero padded
     CHECK(o.size() == 5);                                      // exactly stage,task,pc,bt,reason
     CHECK(dump(ci) == "{\"stage\":5,\"task\":\"comms\",\"pc\":\"0x400d1a2b\",\"bt\":[\"0x400d1a2b\",\"0x4008abcd\",\"0x00000001\"],\"reason\":\"panic\"}");
+    CrashInfo z0; memset(&z0, 0, sizeof z0); strcpy(z0.reason, "panic");
+    JsonDocument dz; JsonObject oz = dz.to<JsonObject>(); crashInfoToJson(z0, oz);
+    CHECK(oz["stage"].isNull() && oz.size() == 5);
     CrashInfo none; memset(&none, 0, sizeof none); none.stage = 2; strcpy(none.reason, "watchdog");
     JsonDocument d2; JsonObject o2 = d2.to<JsonObject>(); crashInfoToJson(none, o2);
     CHECK(o2["pc"].isNull() && o2["bt"].as<JsonArray>().size() == 0);   // no pc known: null, empty bt
@@ -110,87 +113,128 @@ int main() {
     crumbRecordPanic(b, 0x1u, nullptr, 0);
     CHECK(b.panicPc == 1 && b.panicBtLen == 0);
   }
-  { beginCase("pending_lifecycle_acked_once");
+  // ---- boot decision: crashDecide(resetCode, pendingVerify, oldCrumb, dumpPresent, dump) ----
+  { beginCase("decide_reason_only_crash_is_kept");
     Breadcrumb b; crumbReset(b); crumbSet(b, 5); crumbTaskSet(b, 2);
-    uint32_t bt[2] = { 0x400D0001u, 0x400D0002u };
-    crumbRecordPanic(b, 0x400D0001u, bt, 2);
-    CrashState st; memset(&st, 0, sizeof st);
-    crashStateFromBoot(st, "panic", b);
-    CHECK(st.pending);
-    CHECK(st.info.stage == 5 && st.info.hasPc && st.info.pc == 0x400D0001u && st.info.btLen == 2);
-    CHECK(!strcmp(st.info.task, "comms") && !strcmp(st.info.reason, "panic"));
-    JsonDocument d; JsonObject o = d.to<JsonObject>(); crashStateToJson(st, o);
-    CHECK(o["stage"].as<int>() == 5 && std::string(o["reason"] | "") == "panic");
-    crashStateAck(st);
-    CHECK(!st.pending);
-    JsonDocument d2; JsonObject o2 = d2.to<JsonObject>(); crashStateToJson(st, o2);
-    CHECK(o2.size() == 0);                                     // nothing is sent a second time
-    crashStateAck(st); CHECK(!st.pending);                     // idempotent
+    CrashBootDecision d = crashDecide(6 /*task wdt*/, false, b, false, nullptr);
+    CHECK(d.state.pending && !strcmp(d.reset, "watchdog") && !strcmp(d.state.info.reason, "watchdog"));
+    CHECK(d.state.info.stage == 5 && !d.state.info.hasPc && d.state.info.pc == 0 && !strcmp(d.state.info.task, "comms"));
+    CHECK(d.crumb.panicValid && d.crumb.panicPc == 0);          // written to RTC: survives a restart before the ack
+    CrashBootDecision d2 = crashDecide(3 /*software*/, false, d.crumb, false, nullptr);   // restart before the ack
+    CHECK(d2.state.pending && !strcmp(d2.state.info.reason, "watchdog") && d2.state.info.stage == 5);
+    CHECK(!strcmp(d2.reset, "software"));                        // this boot's reset stays truthful
+    CrashBootDecision d3 = crashDecide(8 /*deepsleep*/, false, d2.crumb, false, nullptr);
+    CHECK(d3.state.pending && !strcmp(d3.state.info.reason, "watchdog") && !strcmp(d3.reset, "deepsleep"));
+    CrashBootDecision o = crashDecide(0 /*unknown*/, false, b, false, nullptr);
+    CHECK(o.state.pending && !strcmp(o.state.info.reason, "other"));
   }
-  { beginCase("dump_overrides_breadcrumb");
-    Breadcrumb b; crumbReset(b); crumbSet(b, 2); crumbSubSet(b, 3);
-    crumbRecordPanic(b, 0x1111u, nullptr, 0);
-    CrashState st; memset(&st, 0, sizeof st);
-    crashStateFromBoot(st, "watchdog", b);
-    uint32_t bt[3] = { 0x42000010u, 0x42000020u, 0x42000030u };
-    crashStateApplyDump(st, 0x42000010u, "sampler", bt, 3);
-    CHECK(st.pending && st.info.pc == 0x42000010u && st.info.btLen == 3 && !strcmp(st.info.task, "sampler"));
-    CHECK(st.info.stage == 2 && st.info.sub == 3);             // stage + sub still from the breadcrumb
-    CHECK(!strcmp(st.info.reason, "watchdog"));
-    // a dump with no preceding crash reset (e.g. power cut before the ack) is still pending
-    CrashState s2; memset(&s2, 0, sizeof s2);
-    Breadcrumb inv; memset(&inv, 0xA5, sizeof inv);
-    crashStateFromBoot(s2, "poweron", inv);
-    CHECK(!s2.pending);
-    crashStateApplyDump(s2, 0x42000099u, "comms", nullptr, 0);
-    CHECK(s2.pending && s2.info.pc == 0x42000099u && !strcmp(s2.info.reason, "poweron") && s2.info.stage == 0);
+  { beginCase("decide_panic_record_from_handler");
+    Breadcrumb b; crumbReset(b); crumbSet(b, 6); crumbSubSet(b, 0); crumbTaskSet(b, 1);
+    uint32_t bt[3] = { 0x400D0001u, 0x400D0002u, 0x400D0003u };
+    crumbRecordPanic(b, 0x400D0001u, bt, 3);
+    CrashBootDecision d = crashDecide(4, false, b, false, nullptr);
+    CHECK(d.state.pending && d.state.info.hasPc && d.state.info.pc == 0x400D0001u && d.state.info.btLen == 3);
+    CHECK(!strcmp(d.state.info.reason, "panic") && !strcmp(d.state.info.task, "sampler") && d.state.info.stage == 6);
+    // task watchdog panics through the handler too: reason follows the reset, not a fixed "panic"
+    CrashBootDecision w = crashDecide(6, false, b, false, nullptr);
+    CHECK(!strcmp(w.state.info.reason, "watchdog"));
+    // re-report on later boots keeps the stage of the crash, not the stage of the new boot
+    CrashBootDecision r = crashDecide(3, false, d.crumb, false, nullptr);
+    CHECK(r.state.info.stage == 6 && r.state.info.pc == 0x400D0001u && !strcmp(r.state.info.reason, "panic"));
+    CHECK(r.crumb.stage == 0);                                   // the live breadcrumb itself starts clean
   }
-  { beginCase("benign_resets_not_pending");
-    const char *ok[] = { "poweron", "software", "deepsleep", "external", "ota", "brownout" };
-    for (const char *r : ok) {
-      Breadcrumb b; crumbReset(b); crumbSet(b, 4);
-      CrashState st; memset(&st, 0, sizeof st);
-      crashStateFromBoot(st, r, b);
-      if (st.pending) printf("  %s wrongly pending\n", r);
-      CHECK(!st.pending);
-    }
-    const char *bad[] = { "panic", "watchdog", "other" };
-    for (const char *r : bad) {
-      Breadcrumb b; crumbReset(b); crumbSet(b, 4);
-      CrashState st; memset(&st, 0, sizeof st);
-      crashStateFromBoot(st, r, b);
-      CHECK(st.pending && st.info.stage == 4);
-    }
-    // a crash reset with an invalid (never armed) breadcrumb is still reported, stage 0
-    Breadcrumb inv; memset(&inv, 0xA5, sizeof inv);
-    CrashState st; memset(&st, 0, sizeof st);
-    crashStateFromBoot(st, "panic", inv);
-    CHECK(st.pending && st.info.stage == 0 && !st.info.hasPc);
+  { beginCase("decide_panic_then_power_cut_then_dump_found");
+    Breadcrumb garbage; memset(&garbage, 0xA5, sizeof garbage);  // RTC lost
+    DumpSummary ds; memset(&ds, 0, sizeof ds); ds.pc = 0x42000010u; strcpy(ds.task, "comms");
+    ds.bt[0] = 0x42000010u; ds.bt[1] = 0x42000020u; ds.btLen = 2;
+    CrashBootDecision d = crashDecide(1 /*poweron*/, false, garbage, true, &ds);
+    CHECK(d.state.pending && d.state.dumpHeld && !d.dumpGivenUp);
+    CHECK(d.state.info.pc == 0x42000010u && d.state.info.hasPc && d.state.info.btLen == 2 && !strcmp(d.state.info.task, "comms"));
+    CHECK(d.state.info.stage == 0 && !strcmp(d.state.info.reason, "poweron") && !strcmp(d.reset, "poweron"));
+    JsonDocument j; JsonObject o = j.to<JsonObject>(); crashInfoToJson(d.state.info, o);
+    CHECK(o["stage"].isNull());                                   // stage 0 is unknown: null
+    CHECK(d.crumb.panicValid && d.crumb.panicPc == 0x42000010u);
+    // the dump beats the handler's PC / task / bt, but stage + reason stay
+    Breadcrumb b; crumbReset(b); crumbSet(b, 2); crumbSubSet(b, 3); crumbRecordPanic(b, 0x1111u, nullptr, 0);
+    CrashBootDecision e = crashDecide(6, false, b, true, &ds);
+    CHECK(e.state.info.pc == 0x42000010u && e.state.info.btLen == 2 && !strcmp(e.state.info.task, "comms"));
+    CHECK(e.state.info.stage == 2 && e.state.info.sub == 3 && !strcmp(e.state.info.reason, "watchdog"));
+    // dump without a summary (unreadable image): still reported
+    CrashBootDecision u = crashDecide(1, false, garbage, true, nullptr);
+    CHECK(u.state.pending && u.state.dumpHeld && !u.state.info.hasPc);
   }
-  { beginCase("unacked_crash_survives_second_boot");
-    // boot 1 crashes; boot 2 (software restart) has not been acked yet: the RTC panic record is kept
-    // until crashAcked(), so the same crash is reported again from the breadcrumb alone.
-    Breadcrumb b; crumbReset(b); crumbSet(b, 3);
-    crumbRecordPanic(b, 0x400D0777u, nullptr, 0);
-    CrashState st; memset(&st, 0, sizeof st);
-    crashStateFromBoot(st, "software", b);
-    CHECK(st.pending && st.info.pc == 0x400D0777u);            // panic record present => still unacked
-    crashStateAck(st);
-    crumbClearPanic(b);                                        // what crashAcked() also does to the RTC record
-    CrashState st2; memset(&st2, 0, sizeof st2);
-    crashStateFromBoot(st2, "software", b);
-    CHECK(!st2.pending);
+  { beginCase("decide_acked_then_software_restart_not_pending");
+    Breadcrumb b; crumbReset(b); crumbSet(b, 5);
+    CrashBootDecision d = crashDecide(4, false, b, false, nullptr);
+    CHECK(d.state.pending);
+    Breadcrumb live = d.crumb; CrashState st = d.state;
+    crashAckApply(live, st, true);
+    CHECK(!st.pending && !live.panicValid);
+    CrashBootDecision r = crashDecide(3, false, live, false, nullptr);
+    CHECK(!r.state.pending);
+    JsonDocument j; JsonObject o = j.to<JsonObject>(); crashStateToJson(r.state, o); CHECK(o.size() == 0);
+    crashAckApply(live, st, true); CHECK(!st.pending);           // idempotent
   }
-
+  { beginCase("decide_cold_garbage_rtc");
+    Breadcrumb g; memset(&g, 0xA5, sizeof g);
+    CrashBootDecision d = crashDecide(1, false, g, false, nullptr);
+    CHECK(!d.state.pending && crumbValid(d.crumb) && d.crumb.stage == 0 && !d.crumb.panicValid && d.crumb.eraseFails == 0);
+    CrashBootDecision p = crashDecide(4, false, g, false, nullptr);   // panic with RTC lost: still reported
+    CHECK(p.state.pending && p.state.info.stage == 0 && !p.state.info.hasPc && !strcmp(p.state.info.reason, "panic"));
+    Breadcrumb z; memset(&z, 0, sizeof z);
+    CrashBootDecision q = crashDecide(1, false, z, false, nullptr);
+    CHECK(!q.state.pending && crumbValid(q.crumb));
+  }
+  { beginCase("decide_ota_pending_verify");
+    Breadcrumb b; crumbReset(b); crumbSet(b, 6);
+    CrashBootDecision d = crashDecide(3, true, b, false, nullptr);
+    CHECK(!strcmp(d.reset, "ota") && !d.state.pending);
+    CrashBootDecision p = crashDecide(4, true, b, false, nullptr);   // new image panics on first boot
+    CHECK(!strcmp(p.reset, "panic") && p.state.pending);
+  }
+  { beginCase("decide_brownout_poweron_alone_not_pending");
+    Breadcrumb b; crumbReset(b); crumbSet(b, 4);
+    CHECK(!crashDecide(9, false, b, false, nullptr).state.pending);
+    CHECK(!crashDecide(1, false, b, false, nullptr).state.pending);
+    CHECK(!crashDecide(2, false, b, false, nullptr).state.pending);
+    CHECK(!strcmp(crashDecide(9, false, b, false, nullptr).reset, "brownout"));
+  }
+  { beginCase("erase_failure_cap");
+    DumpSummary ds; memset(&ds, 0, sizeof ds); ds.pc = 0x42000010u;
+    Breadcrumb b; crumbReset(b); crumbSet(b, 5);
+    CrashBootDecision d = crashDecide(4, false, b, true, &ds);
+    Breadcrumb live = d.crumb; CrashState st = d.state;
+    CHECK(st.dumpHeld);
+    crashAckApply(live, st, false);                               // erase failed #1: still pending, retry next ack
+    CHECK(st.pending && live.panicValid && live.eraseFails == 1);
+    crashAckApply(live, st, false);                               // #2
+    CHECK(st.pending && live.eraseFails == 2);
+    CrashBootDecision r = crashDecide(3, false, live, true, &ds); // restart between: re-reported, count kept
+    CHECK(r.state.pending && r.crumb.eraseFails == 2 && !r.dumpGivenUp);
+    live = r.crumb; st = r.state;
+    crashAckApply(live, st, false);                               // #3: give up, treated as acked
+    CHECK(!st.pending && !live.panicValid && live.eraseFails == 3);
+    CHECK(crumbEraseFailed(live));
+    CrashBootDecision g = crashDecide(3, false, live, true, &ds); // the dump is still there: never re-sent
+    CHECK(!g.state.pending && g.dumpGivenUp && g.crumb.eraseFails == 3 && !g.state.dumpHeld);
+    // a successful erase resets the count
+    Breadcrumb l2; crumbReset(l2); l2.eraseFails = 2; l2.panicValid = 1; CrashState s2; memset(&s2, 0, sizeof s2); s2.pending = true; s2.dumpHeld = true;
+    crashAckApply(l2, s2, true);
+    CHECK(!s2.pending && l2.eraseFails == 0 && !crumbEraseFailed(l2));
+    // no dump held: erase result is irrelevant
+    Breadcrumb l3; crumbReset(l3); CrashState s3; memset(&s3, 0, sizeof s3); s3.pending = true; l3.panicValid = 1;
+    crashAckApply(l3, s3, true); CHECK(!s3.pending && l3.eraseFails == 0);
+  }
   { beginCase("global_ack_clears_pending_and_rtc_record");
     crumbReset(g_crumb); crumbSet(g_crumb, 5); crumbRecordPanic(g_crumb, 0x400D0555u, nullptr, 0);
-    crashStateFromBoot(g_crash, "panic", g_crumb);
-    CHECK(crashPending());
-    JsonDocument d; JsonObject o = d.to<JsonObject>(); crashToJson(o);
+    CrashBootDecision d = crashDecide(4, false, g_crumb, false, nullptr);
+    crashApply(d);
+    CHECK(crashPending() && !strcmp(crashReason(), "panic"));
+    JsonDocument j; JsonObject o = j.to<JsonObject>(); crashToJson(o);
     CHECK(std::string(o["pc"] | "") == "0x400d0555");
     crashAcked();
     CHECK(!crashPending() && !g_crumb.panicValid && g_crumb.panicPc == 0);
-    JsonDocument d2; JsonObject o2 = d2.to<JsonObject>(); crashToJson(o2); CHECK(o2.size() == 0);
+    JsonDocument j2; JsonObject o2 = j2.to<JsonObject>(); crashToJson(o2); CHECK(o2.size() == 0);
   }
 
   if (getenv("CRASHTEST_CANARY")) { beginCase("canary"); CHECK(false); }
