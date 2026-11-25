@@ -75,7 +75,7 @@ int main() {
     uint16_t d[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     CHECK(restingMv(d, 10) == 5);            // (5+6)/2 rounded down
     uint16_t e[12] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 60000, 60000};
-    CHECK(restingMv(e, 12) == 9);            // only the last 10 count
+    CHECK(restingMv(e, 12) == 9);            // only the first 10 count
   }
 
   beginCase("tx_dips_ignored");
@@ -184,6 +184,50 @@ int main() {
     CHECK(e.shed1_mv == 11800 && e.shed2_mv == 11600 && e.shed3_mv == 11300);
   }
 
+  beginCase("implausible_readings_rejected");
+  {
+    RestRing r;
+    r.push(0, 1000, 0, false);
+    r.push(11000, 2000, 0, false);
+    CHECK(r.count() == 1 && r.resting() == 11000);    // not (0+11000)/2
+    RestRing z;
+    for (int i = 0; i < 20; i++) z.push(0, 1000 + i, 0, false);
+    CHECK(z.count() == 0 && z.resting() == 0);        // all-0 feed is unknown
+    RestRing h;
+    for (int i = 0; i < 10; i++) h.push(11000, 1000 + i, 0, false);
+    for (int i = 0; i < 10; i++) h.push(65535, 2000 + i, 0, false);
+    CHECK(h.resting() == 11000 && powerState(h.resting(), 3, def) == 3);   // no release
+    RestRing e;
+    e.push(8999, 1, 0, false); e.push(16001, 2, 0, false);
+    CHECK(e.count() == 0);
+    e.push(9000, 3, 0, false); e.push(16000, 4, 0, false);
+    CHECK(e.count() == 2);
+  }
+
+  beginCase("unknown_battery_policy");
+  {
+    const uint32_t H6 = 6u * 3600u * 1000u;
+    for (uint8_t s = 0; s < 4; s++) CHECK(powerStateUnknown(s, 0) == s);
+    CHECK(powerStateUnknown(0, H6 - 1) == 0);
+    CHECK(powerStateUnknown(0, H6) == 1);
+    CHECK(powerStateUnknown(1, H6) == 1);
+    CHECK(powerStateUnknown(2, H6 - 1) == 2);
+    CHECK(powerStateUnknown(2, H6) == 2);             // never relaxes
+    CHECK(powerStateUnknown(3, H6 + 100000) == 3);
+    // Task 13 passes (uint32_t)(now - lastValid): wrap-safe by construction
+    uint32_t lastValid = 0xFFFFFFFFu - 60000u;
+    CHECK(powerStateUnknown(0, (uint32_t)((lastValid + H6 - 1) - lastValid)) == 0);
+    CHECK(powerStateUnknown(0, (uint32_t)((lastValid + H6) - lastValid)) == 1);
+    CHECK(powerStateUnknown(9, 0) == 3);              // prev > 3 clamps
+  }
+
+  beginCase("prev_above_3_clamps");
+  {
+    CHECK(powerState(12500, 9, def) == 0);            // acts as state 3, rises fully
+    CHECK(powerState(11499, 200, def) == 3);
+    CHECK(powerState(0, 9, def) == 3);
+  }
+
   beginCase("cal_mv");
   {
     CHECK(calMv(12000, 1.0f) == 12000);
@@ -218,6 +262,9 @@ int main() {
     CHECK(g2 == 1.07f);                                          // untouched on refusal
     CHECK(!pcalFromTwoPoints(10000, 7000, 12000, 8400, g2));     // 0.7
     CHECK(!pcalFromTwoPoints(0, 100, 12000, 12000, g2));         // zero raw
+    CHECK(pcalFromTwoPoints(10000, 10000, 12000, 13200, g2));    // A ratio 1.0, B ratio 1.1
+    CHECK(g2 > 1.0545f && g2 < 1.0546f);                         // 23200/22000, not B alone (1.1) or A alone (1.0)
+    CHECK(pcalFromTwoPoints(12000, 13200, 10000, 10000, g2) && g2 > 1.0545f && g2 < 1.0546f);
     CHECK(pcalFromTwoPoints(12000, 12000, 12000, 12000, g2) && g2 == 1.0f);
     CHECK(pcalFromTwoPoints(10000, 8000, 12000, 9600, g2) && g2 == 0.8f);   // exactly the lower clamp
   }

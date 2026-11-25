@@ -19,6 +19,8 @@
  *   - restingMv(last10, n) is the median of the first min(n,10) values given (callers pass the
  *     already filtered ring). Even count: mean of the two middle values, rounded down.
  *     n == 0 returns 0, which means "unknown": powerState() then holds prev.
+ *   - RestRing drops readings outside 9000..16000 mV (0 = dead ADS) like tx-excluded ones;
+ *     see powerStateUnknown() for what happens when nothing valid arrives.
  *   - A ring that holds no accepted reading returns 0 (unknown); once it has any it keeps
  *     its old readings while new ones are excluded.
  *   - State 3 has no modem flag in BoxSettings (settings.h is not ours), so powerApply sets
@@ -41,6 +43,8 @@ static const uint16_t POWER_FLOOR1_MV = 11800, POWER_FLOOR2_MV = 11600, POWER_FL
 static const uint16_t POWER_UPLOAD_NEVER = 0xFFFF;
 static const uint32_t POWER_TX_QUIET_MS = 60000;
 static const uint8_t REST_RING_N = 10;
+static const uint16_t POWER_PLAUSIBLE_MIN_MV = 9000, POWER_PLAUSIBLE_MAX_MV = 16000;
+static const uint32_t POWER_UNKNOWN_LIMIT_MS = 6u * 3600u * 1000u;
 
 struct PowerCal { float battGain = 1.0f, panelGain = 1.0f; };
 
@@ -124,6 +128,7 @@ struct RestRing {
   uint16_t mv[REST_RING_N] = {0};
   uint8_t n = 0, head = 0;
   void push(uint16_t v, uint32_t takenMs, uint32_t lastTxMs, bool txSeen) {
+    if (v < POWER_PLAUSIBLE_MIN_MV || v > POWER_PLAUSIBLE_MAX_MV) return;  // dead ADS (0) or garbage
     if (txSeen && (uint32_t)(takenMs - lastTxMs) < POWER_TX_QUIET_MS) return;
     mv[head] = v;
     head = (uint8_t)((head + 1) % REST_RING_N);
@@ -149,6 +154,15 @@ inline uint8_t powerState(uint16_t restMv, uint8_t prev, const BoxSettings &s) {
   uint8_t st = prev;
   while (st > 0 && restMv >= (uint32_t)power_detail::thr(st, s) + (uint32_t)SHED_HYSTERESIS_MV) st--;
   return st;
+}
+
+/* No valid resting value (every reading implausible or none yet). Task 13 passes
+   (uint32_t)(nowMs - lastValidRestingMs), so this is millis-wrap-safe. Holds prev until
+   6 h unknown, then max(prev, 1): camera off, hourly upload, modem and data kept, so a dead
+   ADS can neither hide a dying battery under the heaviest load nor cut the data. */
+inline uint8_t powerStateUnknown(uint8_t prev, uint32_t unknownMs) {
+  if (prev > 3) prev = 3;
+  return (unknownMs >= POWER_UNKNOWN_LIMIT_MS && prev < 1) ? 1 : prev;
 }
 
 inline bool powerModemOff(uint8_t state) { return state >= 3; }
