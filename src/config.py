@@ -9,6 +9,9 @@ class Config:
     MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/agrisync")
     DEVICE_API_KEY = os.getenv("DEVICE_API_KEY", "")
     DEVICE_HMAC_SECRET = os.getenv("DEVICE_HMAC_SECRET", "")
+    # Directory holding device-keys.json (per-device 1.7 keys). Falls back to $CREDENTIALS_DIRECTORY.
+    # src/box/devices.py reads the environment itself at call time; this records the setting.
+    ROOTSTOCK_SECRETS_DIR = os.getenv("ROOTSTOCK_SECRETS_DIR", "")
     PHOTO_DIR = os.getenv("PHOTO_DIR", "/home/agrisync/agrisync/data/canopy")
     # Optional. When empty, GET endpoints are open. Set it before you expose
     # the API through a tunnel or a port forward.

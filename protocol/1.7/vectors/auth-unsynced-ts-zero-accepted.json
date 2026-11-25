@@ -2,7 +2,7 @@
   "id": "auth-unsynced-ts-zero-accepted",
   "kind": "http",
   "description": "A box with no clock signs with send time 0 and tq none: accepted, no window at all",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2; firmware plan 4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

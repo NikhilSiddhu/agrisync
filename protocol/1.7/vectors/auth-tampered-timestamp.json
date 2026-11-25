@@ -2,7 +2,7 @@
   "id": "auth-tampered-timestamp",
   "kind": "http",
   "description": "Send time in X-Sig changed after signing",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "ota-chunk-unknown-device-401",
   "kind": "http",
   "description": "A chunk GET naming a device the server does not know (TEST-BOX-9): 401",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

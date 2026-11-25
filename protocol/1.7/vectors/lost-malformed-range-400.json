@@ -2,7 +2,7 @@
   "id": "lost-malformed-range-400",
   "kind": "http",
   "description": "A range with a > b: 400, nothing stored",
-  "task": 3,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

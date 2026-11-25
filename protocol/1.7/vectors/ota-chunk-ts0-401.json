@@ -2,7 +2,7 @@
   "id": "ota-chunk-ts0-401",
   "kind": "http",
   "description": "A chunk GET signed with send time 0: a GET always carries a clock, so the +/-900 s window applies even to ts 0 and it is refused",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

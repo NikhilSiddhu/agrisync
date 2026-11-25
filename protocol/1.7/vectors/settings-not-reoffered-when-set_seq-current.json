@@ -2,7 +2,7 @@
   "id": "settings-not-reoffered-when-set_seq-current",
   "kind": "http",
   "description": "The box now reports set_seq 6: nothing more to offer",
-  "task": 3,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

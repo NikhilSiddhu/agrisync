@@ -23,7 +23,7 @@ import base64
 from flask import Blueprint, Response, jsonify, request
 
 from src import device_link
-from src.hmac_auth import require_signed_get
+from src.box.auth import require_box_get
 
 bp = Blueprint("firmware", __name__, url_prefix="/api/v1/firmware")
 
@@ -33,7 +33,7 @@ MAX_CHUNK = 3072
 
 
 @bp.get("/manifest")
-@require_signed_get
+@require_box_get
 def get_manifest():
     m = device_link.manifest()
     if not m:
@@ -42,7 +42,7 @@ def get_manifest():
 
 
 @bp.get("/chunk")
-@require_signed_get
+@require_box_get
 def get_chunk():
     version = request.args.get("v", "")
     try:

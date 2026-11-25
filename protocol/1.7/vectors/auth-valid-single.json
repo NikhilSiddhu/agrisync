@@ -2,7 +2,7 @@
   "id": "auth-valid-single",
   "kind": "http",
   "description": "Valid per-device signature, one reading",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

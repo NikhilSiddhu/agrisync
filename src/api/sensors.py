@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, current_app, jsonify, request
 
 from src.auth import require_read_key
+from src.box.auth import require_box_post
 from src.hmac_auth import require_device_auth
 
 from src.db import get_db
@@ -112,7 +113,7 @@ MAX_BATCH_READINGS = 32
 
 
 @bp.post("/readings/batch")
-@require_device_auth
+@require_box_post
 def post_batch():
     items = request.get_json(silent=True)
     if not isinstance(items, list) or not items:

@@ -2,7 +2,7 @@
   "id": "auth-missing-xsig",
   "kind": "http",
   "description": "No X-Sig header",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

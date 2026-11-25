@@ -2,7 +2,7 @@
   "id": "auth-empty-array",
   "kind": "http",
   "description": "Validly signed empty array: no device to name",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

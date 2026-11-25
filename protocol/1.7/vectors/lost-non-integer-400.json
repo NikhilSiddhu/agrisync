@@ -2,7 +2,7 @@
   "id": "lost-non-integer-400",
   "kind": "http",
   "description": "A range of strings: 400",
-  "task": 3,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

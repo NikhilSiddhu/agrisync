@@ -2,7 +2,7 @@
   "id": "auth-synced-window-edge-900",
   "kind": "http",
   "description": "tq synced, exactly 900 s off: still inside (the window is |skew| <= 900)",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

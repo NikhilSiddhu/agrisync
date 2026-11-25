@@ -2,7 +2,7 @@
   "id": "lost-bad-sig-401",
   "kind": "http",
   "description": "A lost declaration signed with another device's key: 401, nothing recorded",
-  "task": 3,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

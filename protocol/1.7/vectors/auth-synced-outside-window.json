@@ -2,7 +2,7 @@
   "id": "auth-synced-outside-window",
   "kind": "http",
   "description": "tq synced and the send time an hour off: clock_skew",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "crash-none-no-doc",
   "kind": "http",
   "description": "No crash in the reading: no crashes doc",
-  "task": 3,
+  "task": null,
   "spec": "design 7.8",
   "now": 1795586400,
   "device": "TEST-BOX-1",

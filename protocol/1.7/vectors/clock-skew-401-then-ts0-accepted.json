@@ -2,7 +2,7 @@
   "id": "clock-skew-401-then-ts0-accepted",
   "kind": "http",
   "description": "A synced send an hour off is 401 clock_skew (with a Date header); the box then drops to tq none and signs with ts 0: the same reading is accepted",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

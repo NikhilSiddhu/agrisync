@@ -2,7 +2,7 @@
   "id": "auth-mixed-newest-unsynced-accepted",
   "kind": "http",
   "description": "Newest seq is unsynced and listed FIRST; the older synced one is last. Newest by seq decides: accepted",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

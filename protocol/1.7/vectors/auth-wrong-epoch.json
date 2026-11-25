@@ -2,7 +2,7 @@
   "id": "auth-wrong-epoch",
   "kind": "http",
   "description": "Signed with the device's previous-epoch key",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

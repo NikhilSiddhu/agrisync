@@ -2,7 +2,7 @@
   "id": "auth-synced-outside-window-future",
   "kind": "http",
   "description": "tq synced and the send time 901 s ahead",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

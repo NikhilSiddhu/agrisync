@@ -8,6 +8,8 @@ Mongo pool is pointless on a Pi handling a few requests a minute.
 """
 import logging
 import sys
+import time
+from email.utils import formatdate
 from pathlib import Path
 
 # Running `python main/app.py` puts main/ on the import path, not the repo
@@ -59,6 +61,8 @@ def create_app(config_object=Config):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers.pop("Server", None)
+        # The box sets its clock from this after a clock_skew 401, so every response carries it.
+        response.headers.setdefault("Date", formatdate(time.time(), usegmt=True))
         return response
 
     if not app.config.get("READ_API_KEY"):

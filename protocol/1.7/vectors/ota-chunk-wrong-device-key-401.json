@@ -2,7 +2,7 @@
   "id": "ota-chunk-wrong-device-key-401",
   "kind": "http",
   "description": "A chunk GET naming TEST-BOX-1 but signed with TEST-BOX-2's key: only the named device's key is checked, 401",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

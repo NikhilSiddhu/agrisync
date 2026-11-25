@@ -2,7 +2,7 @@
   "id": "auth-malformed-xsig",
   "kind": "http",
   "description": "X-Sig is not <ts>.<hex>",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -45,7 +45,7 @@ from flask import (Blueprint, abort, current_app, jsonify, redirect,
                    url_for)
 
 from src import notify, visitors, whoami
-from src.hmac_auth import verify_signature
+from src.box.auth import require_box_photo
 
 bp = Blueprint("photos", __name__)
 
@@ -363,6 +363,7 @@ def delete():
 # ---------------------------------------------------------------- upload
 
 @bp.post("/api/v1/photos")
+@require_box_photo
 def upload():
     """Board A posts a JPEG here.
 
@@ -373,14 +374,6 @@ def upload():
     Same signature scheme as sensor readings, so the secret never travels and
     nobody can drop images onto your disk by finding the URL.
     """
-    ok, reason = verify_signature()
-    if not ok:
-        current_app.logger.warning(
-            "rejected photo upload from %s: %s (received %d bytes, name=%s)",
-            request.headers.get("CF-Connecting-IP", request.remote_addr), reason,
-            len(request.get_data()), request.args.get("name"))
-        return jsonify({"error": "unauthorized"}), 401
-
     data = request.get_data()
 
     # The signature is verified above against the body AS RECEIVED, so any

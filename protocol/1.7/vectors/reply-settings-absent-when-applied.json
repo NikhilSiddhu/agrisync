@@ -2,7 +2,7 @@
   "id": "reply-settings-absent-when-applied",
   "kind": "http",
   "description": "The box reports set_seq 5, the current one, signed an hour ago: no settings in the reply",
-  "task": 3,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

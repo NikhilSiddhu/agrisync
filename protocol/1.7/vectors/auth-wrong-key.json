@@ -2,7 +2,7 @@
   "id": "auth-wrong-key",
   "kind": "http",
   "description": "Signed with another device's key",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",

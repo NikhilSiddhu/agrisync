@@ -2,7 +2,7 @@
   "id": "batch-partial-overlap",
   "kind": "http",
   "description": "Two old, two new",
-  "task": 3,
+  "task": null,
   "spec": "design 7.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

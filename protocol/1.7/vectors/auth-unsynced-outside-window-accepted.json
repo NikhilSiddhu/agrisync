@@ -2,7 +2,7 @@
   "id": "auth-unsynced-outside-window-accepted",
   "kind": "http",
   "description": "tq none: the box has no clock, so the window does not apply (two days off)",
-  "task": 3,
+  "task": null,
   "spec": "design 7.2",
   "now": 1795586400,
   "device": "TEST-BOX-1",
