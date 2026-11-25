@@ -518,7 +518,8 @@ static void maybeStartOta(const Reply &R) {
     synced = tqSynced(g_tq, nowE);
     net = tqNetKnown(g_tq);
   }
-  if (!net || !set.ota_enabled) return;
+  if (!set.ota_enabled) return;   // off until signed settings switch it on (settings.h default 0)
+  if (!net) return;
   if (!otaWindowOpen(nowE, synced, g_restMv, queueStats().unacked)) return;
   crumb(STG_OTA);
   ManVerdict mv = MAN_OK;

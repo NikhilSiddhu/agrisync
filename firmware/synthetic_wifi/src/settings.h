@@ -20,7 +20,8 @@
  *
  * Bounds (the box enforces these whatever the Pi sends; they match Rootstock settings.json):
  *   i 60..1800 s   u 300..3600 s   b 1..12   ce -2..2   cg 0..6   hr 90..99   hm 10..120
- *   ota_enabled 0..1 (0 is the OTA kill switch; absent keeps the current value)
+ *   ota_enabled 0..1 (0 is the OTA kill switch; absent keeps the current value). The box's default is 0:
+ *   no download until a signed body says ota_enabled=1 (also after a lost store: see set_flr)
  *   s1, s2, s3 <= 14000 mV (ceiling, applied first), then s1 >= 11800, s2 >= 11600, s3 >= 11300 mV (hard floors)
  *
  * Decisions where the plan was silent:
@@ -37,7 +38,7 @@
  *     behind what was applied (a failed set_kv write leaves it ahead, which is only more conservative:
  *     a valid set_kv still wins, and a lost one still keeps the newest kill switch). When set_kv
  *     is missing or corrupt and set_flr is valid, load gives the defaults with ota_enabled = floor.ota and
- *     seq = floor.seq - 1 (0 when 0): the Pi re-offers its current seq and the box takes it, while anything
+ *     seq = floor.seq - 1 (a floor with seq 0 is ignored: nothing was signed, so OTA stays off): the Pi re-offers its current seq and the box takes it, while anything
  *     older than the floor is still refused and a kill switch survives a lost store.
  *   - The main copy is one k=v string, written in one NVS write. A load takes it only if
  *     all 13 keys are present, none clamps and the string is well formed; otherwise (also when the
@@ -69,7 +70,7 @@ struct BoxSettings {
   uint8_t heat_rh = 95, heat_min = 30;
   uint16_t shed1_mv = 12000, shed2_mv = 11800, shed3_mv = 11500;
   uint32_t seq = 0;
-  uint8_t ota_enabled = 1;
+  uint8_t ota_enabled = 0;   // OFF until a signed body sets it (settings.json says 1; the Pi's per-device default is 0)
 };
 
 enum SetVerdict { SET_OK, SET_CLAMPED, SET_BADSIG, SET_OLD, SET_PARSE };
@@ -237,7 +238,7 @@ inline void settingsLoad(BoxSettings &out) {
   if (s.length() > 0 && s.length() <= SETTINGS_BODY_MAX &&
       settings_detail::parse(s.c_str(), def, got, &clamped, true) && !clamped) { out = got; return; }
   uint32_t fs; uint8_t fo;
-  if (f.length() > 0 && f.length() <= 24 && settingsParseFloor(f.c_str(), fs, fo)) {
+  if (f.length() > 0 && f.length() <= 24 && settingsParseFloor(f.c_str(), fs, fo) && fs > 0) {   // seq 0: nothing signed yet
     out.ota_enabled = fo;
     out.seq = fs > 0 ? fs - 1 : 0;
   }

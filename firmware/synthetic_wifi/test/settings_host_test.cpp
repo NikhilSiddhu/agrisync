@@ -12,7 +12,8 @@
  * clamp_interval_59_to_60, clamp_all_ranges, clamp_shed_below_hard_floor,
  * shed_descending_rule, ct_list_rules, body_seq_mismatch_rejected,
  * unknown_key_ignored, parse_rejects, apply_is_atomic,
- * ota_enabled_parsed_and_clamped, sign_vectors, kv_vectors,
+ * ota_enabled_parsed_and_clamped, sign_vectors, kv_vectors, settings_sign_vectors,
+ * settings_json_bounds (protocol/1.7/settings.json),
  * save_load_roundtrip, corrupt_store_loads_defaults.
  * SETTEST_CANARY=1 adds one check that must fail.
  */
@@ -90,7 +91,7 @@ int main() {
     CHECK(d.cam_min[0] == 630 && d.cam_min[1] == 735 && d.cam_min[2] == 840 && d.cam_min[3] == 0);
     CHECK(d.cam_ev == 0 && d.cam_gain == 4 && d.heat_rh == 95 && d.heat_min == 30);
     CHECK(d.shed1_mv == 12000 && d.shed2_mv == 11800 && d.shed3_mv == 11500);
-    CHECK(d.seq == 0 && d.ota_enabled == 1); }
+    CHECK(d.seq == 0 && d.ota_enabled == 0); }          // no OTA until signed settings say so (review item 5)
 
   beginCase("apply_valid");
   { BoxSettings c;
@@ -291,7 +292,11 @@ int main() {
 
   beginCase("ota_enabled_parsed_and_clamped");
   { BoxSettings c;
-    CHECK(c.ota_enabled == 1);
+    CHECK(c.ota_enabled == 0);
+    CHECK(ap1("seq=1;i=200", c) == SET_OK && c.ota_enabled == 0);              // absent from the first body: still off
+    CHECK(ap1("seq=1;ota_enabled=0", c) == SET_OLD);
+    CHECK(ap1("seq=2;ota_enabled=1", c) == SET_OK && c.ota_enabled == 1);
+    c = BoxSettings();
     CHECK(ap1("seq=1;ota_enabled=0", c) == SET_OK && c.ota_enabled == 0);
     CHECK(ap1("seq=2;ota_enabled=1", c) == SET_OK && c.ota_enabled == 1);
     CHECK(ap1("seq=3;ota_enabled=2", c) == SET_CLAMPED && c.ota_enabled == 1);
@@ -348,7 +353,7 @@ int main() {
         CHECK(out.seq == 2);
         nDec++;
       } else if (op == "encode" && id == "kv-encode-settings-defaults") {
-        BoxSettings s; s.seq = d["values"]["seq"] | 0;
+        BoxSettings s; s.seq = d["values"]["seq"] | 0; s.ota_enabled = d["values"]["ota_enabled"] | 0;   // Rootstock defaults 1, the box 0
         char buf[SETTINGS_BODY_MAX + 1];
         CHECK(settingsEncode(s, buf, sizeof buf) > 0);
         CHECK(std::string(buf) == (const char *)d["expect"]);
@@ -359,6 +364,116 @@ int main() {
     }
     printf("  kv vectors: %d decode, %d reject, %d encode\n", nDec, nRej, nEnc);
     CHECK(nDec == 1 && nRej >= 2 && nEnc == 1); }
+
+  beginCase("settings_sign_vectors");
+  { // Rootstock's signer guards (settings_sign): the box takes the same body and, where the signer
+    // refuses, still ends inside the same bounds. PROTOCOL.md: the box clamps the merged set (CLAMPED);
+    // "seq = last + 1" is the signer's rule, the box's is "above its own seq" (a box that missed a
+    // daily re-sign must still take the current seq).
+    bool dirOk = false;
+    std::vector<JsonDocument> vs = vecLoad("settings-", &dirOk);
+    CHECK(dirOk);
+    int n = 0, nSigned = 0, nShed = 0, nSeq = 0;
+    for (auto &d : vs) {
+      if (strcmp(d["kind"] | "", "settings_sign") != 0) continue;
+      JsonObject v = d["values"];
+      BoxSettings want;
+      want.seq = d["seq"] | 0u;
+      want.interval_s = v["i"]; want.upload_s = v["u"]; want.batch = v["b"];
+      want.cam_ev = v["ce"]; want.cam_gain = v["cg"]; want.heat_rh = v["hr"]; want.heat_min = v["hm"];
+      want.shed1_mv = v["s1"]; want.shed2_mv = v["s2"]; want.shed3_mv = v["s3"]; want.ota_enabled = v["ota_enabled"];
+      { std::string ct = v["ct"] | ""; want.cam_n = 0; memset(want.cam_min, 0, sizeof want.cam_min);
+        for (size_t at = 0; !ct.empty() && want.cam_n < 4;) {
+          size_t e = ct.find(',', at); want.cam_min[want.cam_n++] = (uint16_t)atoi(ct.c_str() + at);
+          if (e == std::string::npos) break; at = e + 1; } }
+      char body[SETTINGS_BODY_MAX + 1];
+      CHECK(settingsEncode(want, body, sizeof body) > 0);                     // the box's canonical body
+      if (d["expect_body"].is<const char *>()) CHECK(strcmp(body, d["expect_body"]) == 0);
+      long s1 = v["s1"], s2 = v["s2"], s3 = v["s3"];
+      bool shedBad = s1 > 14000 || s2 > 14000 || s3 > 14000 || s1 - s2 < 200 || s2 - s3 < 200;
+      uint32_t last = d["last_seq"] | 0u;
+      bool seqJump = want.seq != last + 1;
+      bool refused = strcmp(d["expect"] | "", "refused") == 0;
+      CHECK(refused == (shedBad || seqJump));                                // the box's bounds name the same refusals
+      BoxSettings c; c.seq = last;
+      SetVerdict r = ap(body, want.seq, c);
+      CHECK(c.shed1_mv <= 14000 && c.shed2_mv <= 14000 && c.shed3_mv <= 14000);
+      CHECK(c.shed1_mv - c.shed2_mv >= 200 && c.shed2_mv - c.shed3_mv >= 200);
+      CHECK(c.seq == want.seq);
+      if (shedBad) { CHECK(r == SET_CLAMPED); nShed++; }
+      else { CHECK(r == SET_OK && eq(c, want)); }
+      if (seqJump) {
+        nSeq++;
+        BoxSettings old; old.seq = want.seq;                                  // never at or below its own seq
+        CHECK(ap(body, want.seq, old) == SET_OLD);
+      }
+      if (!refused) nSigned++;
+      n++;
+    }
+    printf("  %d settings_sign vectors (%d signed, %d shed refusals, %d seq refusals)\n", n, nSigned, nShed, nSeq);
+    CHECK(n >= 5 && nSigned >= 1 && nShed >= 3 && nSeq >= 1); }
+
+  beginCase("settings_json_bounds");
+  { // protocol/1.7/settings.json: key order, every range and every default, against the box.
+    std::string text;
+    JsonDocument sj;
+    CHECK(vecRead(vecDir() + "/settings.json", text) && !deserializeJson(sj, text));
+    BoxSettings def;
+    char enc[SETTINGS_BODY_MAX + 1];
+    CHECK(settingsEncode(def, enc, sizeof enc) > 0);
+    std::string order;
+    for (JsonVariant k : sj["order"].as<JsonArray>()) order += std::string(order.empty() ? "" : ";") + k.as<const char *>() + "=";
+    std::string encKeys;                                                      // "seq=;i=;..." from the box's own encoding
+    for (const char *p = enc; *p;) {
+      const char *eqp = strchr(p, '='), *sc = strchr(p, ';');
+      encKeys += std::string(encKeys.empty() ? "" : ";") + std::string(p, eqp - p + 1);
+      if (!sc) break; p = sc + 1;
+    }
+    CHECK(order == encKeys);
+    int nKeys = 0;
+    for (JsonPair kv : sj["keys"].as<JsonObject>()) {
+      std::string key = kv.key().c_str();
+      JsonObject k = kv.value();
+      if (key == "seq") { nKeys++; continue; }
+      long lo = k["min"], hi = k["max"];
+      if (key == "ct") {
+        CHECK(lo == 0 && hi == 1439 && (k["max_items"] | 0) == 4);
+        BoxSettings c; CHECK(ap1("seq=1;ct=-1,1440,0,1439,5", c) == SET_CLAMPED);
+        CHECK(c.cam_n == 4 && c.cam_min[0] == 0 && c.cam_min[1] == 1439 && c.cam_min[2] == 0 && c.cam_min[3] == 1439);
+        CHECK(std::string(enc).find(std::string("ct=") + (const char *)k["default"] + ";") != std::string::npos);
+        nKeys++; continue;
+      }
+      auto one = [&](long x, SetVerdict wantV, long wantGot) {
+        BoxSettings c; c.shed1_mv = 14000; c.shed2_mv = 12000; c.shed3_mv = 11300;   // room for any single step
+        if (key == "s1") c.shed1_mv = 14000, c.shed2_mv = 11600, c.shed3_mv = 11300;
+        std::string b = "seq=1;" + key + "=" + std::to_string(x);
+        SetVerdict r = ap(b, 1, c);
+        long got = key == "i" ? c.interval_s : key == "u" ? c.upload_s : key == "b" ? c.batch : key == "ce" ? c.cam_ev
+                 : key == "cg" ? c.cam_gain : key == "hr" ? c.heat_rh : key == "hm" ? c.heat_min : key == "s1" ? c.shed1_mv
+                 : key == "s2" ? c.shed2_mv : key == "s3" ? c.shed3_mv : c.ota_enabled;
+        if (r != wantV || got != wantGot) printf("  %s=%ld -> verdict %d got %ld\n", key.c_str(), x, (int)r, got);
+        CHECK(r == wantV && got == wantGot);
+      };
+      if (key == "s2" || key == "s3") {                                       // the descending rule lowers these when at the
+        one(lo, SET_OK, lo); one(lo - 1, SET_CLAMPED, lo); nKeys++;          // ceiling, so only the floors are seen alone
+        BoxSettings c; CHECK(ap1("seq=1;s1=14000;s2=14001;s3=14001", c) == SET_CLAMPED);
+        CHECK(c.shed1_mv == 14000 && c.shed2_mv == 13800 && c.shed3_mv == 13600);
+      } else {
+        one(lo, SET_OK, lo); one(hi, SET_OK, hi); one(lo - 1, SET_CLAMPED, lo); one(hi + 1, SET_CLAMPED, hi); nKeys++;
+      }
+      long dv = k["default"];
+      if (key == "ota_enabled") CHECK(def.ota_enabled == 0 && dv == 1);      // the box starts OFF (review item 5); the Pi's
+      else {                                                                 // per-device default is 0 too (plan, R10)
+        std::string want = key + "=" + std::to_string(dv);
+        size_t at = std::string(";") .append(enc).find(";" + want + ";");
+        if (at == std::string::npos && std::string(enc).size() >= want.size())
+          at = std::string(enc).compare(std::string(enc).size() - want.size(), want.size(), want) == 0 ? 0 : std::string::npos;
+        if (at == std::string::npos) printf("  default %s not in '%s'\n", want.c_str(), enc);
+        CHECK(at != std::string::npos);
+      }
+    }
+    printf("  settings.json: %d keys checked\n", nKeys);
+    CHECK(nKeys == 13); }
 
   beginCase("save_load_roundtrip");
   { g_nvs.clear();
@@ -441,7 +556,7 @@ int main() {
     CHECK(ap1("seq=5;i=200", y) == SET_OK && y.seq == 5 && y.ota_enabled == 0);
     g_nvs.erase("ps17/set_kv");                                                // missing main + floor (0,1): plain defaults
     g_nvs["ps17/set_flr"] = "0,1";
-    BoxSettings z; settingsLoad(z); CHECK(eq(z, def));
+    BoxSettings z; settingsLoad(z); CHECK(eq(z, def) && z.ota_enabled == 0);   // seq 0: nothing signed, OTA stays off
     const char *badf[] = { "garbage", "", "5", "5,", ",1", "5,2", "5,-1", "-1,0", "4294967296,0", "5,0,1", "5;0", "a,b" };
     for (const char *b : badf) {
       g_nvs["ps17/set_flr"] = b; BoxSettings w; w.seq = 77; settingsLoad(w);
@@ -458,8 +573,8 @@ int main() {
     std::string gv = g_nvs["ps17/set_kv"];
     size_t at = gv.find("i=900");
     g_nvs["ps17/set_kv"] = gv.substr(0, at) + "i=99999" + gv.substr(at + 5);
-    BoxSettings t; settingsLoad(t);                                            // clamps, so refused; floor (7,1) applies
-    CHECK(t.interval_s == 300 && t.seq == 6 && t.ota_enabled == 1);
+    BoxSettings t; settingsLoad(t);                                            // clamps, so refused; floor (7,0) applies
+    CHECK(t.interval_s == 300 && t.seq == 6 && t.ota_enabled == good.ota_enabled);
     g_nvs["ps17/set_kv"] = gv.substr(0, at) + "i=9";                           // really cut short inside the number
     BoxSettings t2; settingsLoad(t2); CHECK(t2.interval_s == 300 && t2.seq == 6);
     g_nvs.erase("ps17/set_flr");

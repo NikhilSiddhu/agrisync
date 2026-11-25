@@ -175,7 +175,7 @@ bool otaInstallEnd() {
 bool otaInstallSigBad() { return pi.sigBad; }
 void otaInstallAbort() { pi.aborted = true; }
 
-static BoxSettings ST;                       // ota_enabled = 1
+static BoxSettings ST;                       // ota_enabled = 1 (set in world(); the box's default is 0)
 static ManVerdict g_mv;
 static OtaStart startOf(const Offer &o, const char *running = "1.7.0", uint32_t nowMs = 1000, const BoxSettings *st = nullptr) {
   return otaStartWith(st ? *st : ST, o.body.c_str(), o.sig.c_str(), running, NOW, nowMs, SLOT, K1t->pub, K2t->pub, &g_mv);
@@ -190,6 +190,7 @@ static void world(const std::string &img) {      // a fresh box: new Pi, empty N
   g_nvs.clear(); g_nvsFailWrites = false; g_nvsFailAfter = -1; g_millis = 0;
   otaReset();
   ST = BoxSettings();
+  ST.ota_enabled = 1;                            // as if signed settings had switched OTA on
 }
 static std::string nvs(const char *k) { auto it = g_nvs.find(std::string("ps17/") + k); return it == g_nvs.end() ? "<none>" : it->second; }
 static std::string rep() { return std::string(otaReport.c_str()); }
