@@ -79,12 +79,27 @@ struct SensorApi {
   virtual uint8_t  agcGain() = 0;
 };
 
+/* Holds "the current frame". A failed grab (null) never discards a good one. */
+template <typename F>
+struct FrameKeeper {
+  F* cur = nullptr;
+  template <typename Release>
+  bool offer(F* fresh, Release release) {
+    if (!fresh) return false;
+    if (cur) release(cur);
+    cur = fresh;
+    return true;
+  }
+};
+
 /* A camera. grabMean() takes a frame, keeps it as "the current frame" (the
-   one the caller will send), and reports its mean luma 0..255. */
+   one the caller will send), and reports its mean luma 0..255. A failed grab
+   returns false and MUST keep the previous good frame. */
 struct FrameSource {
   virtual ~FrameSource() {}
   virtual SensorApi& sensor() = 0;
-  virtual bool grabMean(uint8_t& mean) = 0;   // false: no frame this time
+  virtual bool grabMean(uint8_t& mean) = 0;   // false: no new frame this time
+  virtual bool haveFrame() = 0;               // any good frame held?
   virtual uint32_t nowMs() = 0;
   virtual bool psram() = 0;
 };
@@ -193,6 +208,13 @@ static inline CapMeta captureOne(FrameSource& fs, const CamCfg& cfg) {
   return meta;
 }
 
+/* The one capture attempt of a power-up. False means no usable frame at all;
+   the caller then idles (Board A times out, its designed path). Never loops. */
+static inline bool captureAttempt(FrameSource& fs, const CamCfg& cfg, CapMeta& meta) {
+  meta = captureOne(fs, cfg);
+  return fs.haveFrame();
+}
+
 /* ------------------------------------------------------------ CAMCFG parse */
 
 /* Decimal, 1..3 digits, no leading zero unless the value is "0". */
@@ -237,6 +259,23 @@ static inline bool parseCamCfg(const char* line, CamCfg& out) {
   return true;
 }
 
+/* Length-aware: rejects an embedded NUL and any byte outside printable ASCII
+   (0x20..0x7E), other than a trailing \r and/or \n. */
+static inline bool parseCamCfgN(const char* line, size_t n, CamCfg& out) {
+  if (!line || n == 0 || n >= 64) return false;
+  size_t m = n;
+  if (line[m - 1] == '\n') m--;
+  if (m && line[m - 1] == '\r') m--;
+  for (size_t i = 0; i < m; i++) {
+    unsigned char c = (unsigned char)line[i];
+    if (c < 0x20 || c > 0x7E) return false;
+  }
+  char tmp[64];
+  memcpy(tmp, line, n);
+  tmp[n] = 0;
+  return parseCamCfg(tmp, out);
+}
+
 static inline CamCfg camCfgOrDefault(const char* line) {
   CamCfg c;
   return parseCamCfg(line, c) ? c : CAMCFG_DEFAULT;
@@ -264,7 +303,7 @@ struct CamCfgReader {
     const bool isCfg = strncmp(buf, "CAMCFG", 6) == 0;
     bool done = false;
     if (isCfg) {
-      valid = !tooLong && parseCamCfg(buf, cfg);
+      valid = !tooLong && parseCamCfgN(buf, len, cfg);
       if (!valid) cfg = CAMCFG_DEFAULT;
       done = true;
     }

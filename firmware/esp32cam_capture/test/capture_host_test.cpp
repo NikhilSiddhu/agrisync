@@ -40,14 +40,18 @@ struct FakeSource : FrameSource {
   size_t grabs = 0;
   uint32_t clock = 0, msPerGrab = 10;
   bool hasPsram = true;
+  FrameKeeper<int> keep;
+  int nextId = 1;
+  ~FakeSource() { if (keep.cur) delete keep.cur; }
   SensorApi& sensor() override { return sensor_; }
+  bool haveFrame() override { return keep.cur != nullptr; }
   bool grabMean(uint8_t& m) override {
     size_t i = grabs < means.size() ? grabs : means.size() - 1;
     grabs++;
     clock += msPerGrab;
-    if (means[i] < 0) return false;
+    if (means[i] < 0) return keep.offer((int*)nullptr, [](int*) {});
     m = (uint8_t)means[i];
-    return true;
+    return keep.offer(new int(nextId++), [](int* p) { delete p; });
   }
   uint32_t nowMs() override { return clock; }
   bool psram() override { return hasPsram; }
@@ -300,6 +304,60 @@ static void photo_name_carries_meta() {
   CHECK(!photoNameWithMeta("a_very_long_file_name_that_will_never_fit_in_the_frame_header.jpg", m, name, sizeof name));
 }
 
+static void mean_216_retries_215_does_not() {
+  FakeSource a; a.means = rep(215, 10);
+  CapMeta ma = captureOne(a, kCfg);
+  CHECK(ma.tries == 1); CHECK(count(a.sensor_.calls, "set_ae_level 0") == 1);
+  FakeSource b; b.means = cat(rep(216, 4), rep(150, 10));
+  CapMeta mb = captureOne(b, kCfg);
+  CHECK(mb.tries == 2); CHECK(b.sensor_.calls.back() == "set_ae_level -1");
+}
+static void every_manual_grab_fails_single_attempt() {
+  FakeSource f; f.means = cat(cat(rep(230, 4), rep(225, 4)), rep(-1, 3));
+  CapMeta m;
+  CHECK(captureAttempt(f, kCfg, m));     // the last good frame is still held
+  CHECK(m.tries == 3);
+  CHECK(m.mean == 225);
+  CHECK(f.grabs == 11);                  // one pass: 4 + 4 + 3, no loop
+  CHECK(f.keep.cur != nullptr && *f.keep.cur == 8);   // frame #8, from the retry
+}
+static void failed_final_grab_keeps_last_good_frame() {
+  FakeSource f; f.means = {100, 100, 100, 100, -1};
+  uint8_t last = 0;
+  CHECK(warmUpUntilStable(f, 5, 3000, &last));       // stable at 4, stops before the failure
+  FakeSource g; g.means = {100, 101, 150, 100, 130, -1};
+  warmUpUntilStable(g, 6, 3000, &last);
+  CHECK(g.grabs == 6);
+  CHECK(g.keep.cur != nullptr && *g.keep.cur == 5);  // the failed 6th grab did not drop frame 5
+  CHECK(last == 130);
+}
+static void no_frame_at_all_is_one_bounded_attempt() {
+  FakeSource f; f.means = rep(-1, 1);
+  CapMeta m;
+  CHECK(!captureAttempt(f, kCfg, m));
+  CHECK(f.grabs <= 20 + 20 + 3);
+  CHECK(!f.haveFrame());
+}
+static void camcfg_embedded_nul_defaults() {
+  CamCfg c = {9, 9, 9};
+  const char nul[] = "CAMCFG ev=1;g=2;f=8\0junk";
+  CHECK(!parseCamCfgN(nul, sizeof nul - 1, c));
+  const char nul2[] = "CAMCFG ev=1;g=2;f=8\0";
+  CHECK(!parseCamCfgN(nul2, sizeof nul2 - 1, c));
+  const char ctl[] = "CAMCFG ev=1;g=\x01" "2;f=8";
+  CHECK(!parseCamCfgN(ctl, sizeof ctl - 1, c));
+  const char hi[] = "CAMCFG ev=1;g=2;f=8\x7f";
+  CHECK(!parseCamCfgN(hi, sizeof hi - 1, c));
+  const char hi2[] = "CAMCFG ev=1;g=2;f=8\xff";
+  CHECK(!parseCamCfgN(hi2, sizeof hi2 - 1, c));
+  const char ok[] = "CAMCFG ev=1;g=2;f=8\r\n";
+  CHECK(parseCamCfgN(ok, sizeof ok - 1, c));
+  CamCfgReader r;
+  for (size_t i = 0; i < sizeof nul - 1; i++) r.feed(nul[i]);
+  CHECK(r.feed('\n'));
+  CHECK(!r.valid); CHECK(r.cfg.ev == 0 && r.cfg.gain == 2 && r.cfg.frame == 8);
+}
+
 int main() {
   struct { const char* n; void (*f)(); } tests[] = {
     {"stable_after_settling", stable_after_settling},
@@ -325,6 +383,11 @@ int main() {
     {"camcfg_reader", camcfg_reader},
     {"meta_query_format", meta_query_format},
     {"photo_name_carries_meta", photo_name_carries_meta},
+    {"mean_216_retries_215_does_not", mean_216_retries_215_does_not},
+    {"every_manual_grab_fails_single_attempt", every_manual_grab_fails_single_attempt},
+    {"failed_final_grab_keeps_last_good_frame", failed_final_grab_keeps_last_good_frame},
+    {"no_frame_at_all_is_one_bounded_attempt", no_frame_at_all_is_one_bounded_attempt},
+    {"camcfg_embedded_nul_defaults", camcfg_embedded_nul_defaults},
   };
   int nt = (int)(sizeof tests / sizeof tests[0]);
   for (int i = 0; i < nt; i++) {

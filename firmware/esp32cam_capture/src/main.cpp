@@ -20,7 +20,7 @@
  *   - Reply timeout 12 s (F9).
  *
  * 1.1.0: hardware-JPEG with RGB565 software fallback for clone sensors, sensor
- * PID print, zeroed camera_config_t, camera init retry every 60 s.
+ * PID print, zeroed camera_config_t, camera init retry every 60 s (removed in 1.2.0: one attempt per power-up).
  */
 
 #ifndef CAM_FIRMWARE_VERSION
@@ -30,6 +30,8 @@
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <img_converters.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <FS.h>
 #include <SD_MMC.h>
 #include "capture.h"
@@ -60,9 +62,7 @@
 
 static_assert(PHOTOLINK_NAME_MAX == PHOTOLINK_MAX_NAME, "capture.h and photolink.h disagree on the name limit");
 
-unsigned long lastCamRetry = 0;
 unsigned long imageCount   = 0;
-bool          captureDone  = false;   // one photo per power-up
 CamCfg        camCfg       = CAMCFG_DEFAULT;
 unsigned long bootId       = 0;    // survives power loss, unlike imageCount
 Preferences   prefs;
@@ -244,18 +244,17 @@ static bool frameMean(const camera_fb_t* fb, bool rgb565, uint8_t& mean) {
 
 struct EspFrameSource : FrameSource {
   EspSensor sens;
-  camera_fb_t* fb = nullptr;      // the current frame, the one that will be sent
+  FrameKeeper<camera_fb_t> keep;   // the current frame, the one that will be sent
   bool rgb565;
   explicit EspFrameSource(bool softwareJpeg) : rgb565(softwareJpeg) {}
-  ~EspFrameSource() { release(); }
-  void release() { if (fb) { esp_camera_fb_return(fb); fb = nullptr; } }
+  ~EspFrameSource() { if (keep.cur) esp_camera_fb_return(keep.cur); }
   SensorApi& sensor() override { return sens; }
+  bool haveFrame() override { return keep.cur != nullptr; }
   bool grabMean(uint8_t& mean) override {
-    release();
-    fb = esp_camera_fb_get();
-    if (!fb) return false;
-    if (!frameMean(fb, rgb565, mean)) { release(); return false; }
-    return true;
+    camera_fb_t* fresh = esp_camera_fb_get();
+    if (!fresh) return false;                       // keep the last good frame
+    if (!frameMean(fresh, rgb565, mean)) { esp_camera_fb_return(fresh); return false; }
+    return keep.offer(fresh, esp_camera_fb_return);
   }
   uint32_t nowMs() override { return millis(); }
   bool psram() override { return psramFound(); }
@@ -285,12 +284,12 @@ static CamCfg waitForCamCfg(uint32_t timeoutMs) {
 /* Capture, save, relay. Returns false if no frame could be taken. */
 static bool captureAndRelay() {
   EspFrameSource src(needsSoftwareJpeg);
-  CapMeta meta = captureOne(src, camCfg);
-  camera_fb_t* fb = src.fb;
-  if (!fb) {
-    Serial.println("[img] capture failed");
+  CapMeta meta;
+  if (!captureAttempt(src, camCfg, meta)) {
+    Serial.println("[img] no usable frame");
     return false;
   }
+  camera_fb_t* fb = src.keep.cur;
   Serial.printf("[img] aec=%u agc=%u mean=%u tries=%u psram=%d\n",
                 meta.aec, meta.agc, meta.mean, meta.tries, meta.psram ? 1 : 0);
 
@@ -338,16 +337,33 @@ static bool captureAndRelay() {
   return true;                                    // src destructor returns the frame
 }
 
-/* Bring up what is missing, then take the one photo. */
-static void attempt() {
-  if (!cameraReady) cameraReady = startCamera(camCfg.frame);
-  if (!sdReady)     sdReady     = startSD();
+/* Park the board until Board A cuts power: camera off (PWDN high), GPIO4
+   held low, SD unmounted, then deep sleep with no wake source. */
+static void sleepUntilPowerCut() {
+  Serial.println("[sleep] done, waiting for Board A to cut power");
+  Serial.flush();
+  if (cameraReady) esp_camera_deinit();
+  if (sdReady) SD_MMC.end();
+  pinMode(PWDN_GPIO_NUM, OUTPUT);
+  digitalWrite(PWDN_GPIO_NUM, HIGH);              // camera power-down
+  digitalWrite(FLASH_LED_PIN, LOW);
+  gpio_hold_en((gpio_num_t)PWDN_GPIO_NUM);
+  gpio_hold_en((gpio_num_t)FLASH_LED_PIN);
+  gpio_deep_sleep_hold_en();
+  esp_deep_sleep_start();
+}
+
+/* The one and only attempt of this power-up. No retry: if no frame comes out,
+   Board A times out with NO_REPLY, which is its designed path. */
+static void attemptOnce() {
+  cameraReady = startCamera(camCfg.frame);
+  sdReady     = startSD();
   if (!cameraReady) {
-    Serial.println("[fatal] camera unavailable, retrying every 60 s");
+    Serial.println("[fatal] camera unavailable, no photo this power-up");
     return;
   }
   digitalWrite(PIN_STATUS_LED, LOW);              // on = camera healthy
-  captureDone = captureAndRelay();
+  captureAndRelay();
 }
 
 void setup() {
@@ -368,18 +384,11 @@ void setup() {
 
   photoSenderBegin();
   camCfg = waitForCamCfg(CAMCFG_WAIT_MS);
-  attempt();
-  lastCamRetry = millis();
+  attemptOnce();
+  digitalWrite(PIN_STATUS_LED, HIGH);
+  sleepUntilPowerCut();
 }
 
 void loop() {
-  // One photo per power-up, then idle until Board A cuts power. If the camera
-  // never came up (a brown-out at power-on is the usual reason) keep trying
-  // rather than sitting dead.
-  if (!captureDone && millis() - lastCamRetry >= 60000UL) {
-    lastCamRetry = millis();
-    Serial.println("[retry] re-initialising");
-    attempt();
-  }
-  delay(1000);
+  delay(1000);                                    // not reached: setup() ends in deep sleep
 }
