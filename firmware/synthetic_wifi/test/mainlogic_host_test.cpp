@@ -107,6 +107,14 @@ int main() {
     BootGate h = bootGateBegin(r2, true, 3700, 11500);   // previous boot ran 61 min
     CHECK(h.holdMs == 0);
     CHECK(h.gateMv == 11900);
+    // the boot-time edge: 3599 s after the first still counts, 3600 s does not
+    BrownoutRtc r4;
+    memset(&r4, 0, sizeof r4);
+    bootGateBegin(r4, true, 0, 11500);
+    CHECK(bootGateBegin(r4, true, 3599, 11500).holdMs == 60 * MIN_MS);
+    memset(&r4, 0, sizeof r4);
+    bootGateBegin(r4, true, 0, 11500);
+    CHECK(bootGateBegin(r4, true, 3600, 11500).holdMs == 0);
     // cleared at run time too, so a long boot then one brownout does not hold
     BrownoutRtc r3;
     memset(&r3, 0, sizeof r3);
