@@ -143,6 +143,7 @@ struct FakePi {
   size_t beginSize = 0;
   int beginKey = 0;
   std::string fcAtBegin = "<unset>";          // ps17/ota_fc as it was in NVS when Update.begin was called
+  long cutAfterEnd = -1;                      // >= 0: arm a power cut this many NVS/flash changes after Update.end
   bool failBegin = false, failWrite = false, failEnd = false, sigBad = false;
 };
 static FakePi pi;
@@ -165,7 +166,12 @@ bool otaInstallBegin(size_t size, int key) {
   return !pi.failBegin && size <= SLOT;
 }
 bool otaInstallWrite(const uint8_t *p, size_t n) { if (pi.failWrite) return false; pi.written.append((const char *)p, n); return true; }
-bool otaInstallEnd() { if (pi.failEnd || pi.sigBad) return false; pi.ended = true; return true; }
+bool otaInstallEnd() {
+  if (pi.failEnd || pi.sigBad) return false;
+  pi.ended = true;
+  if (pi.cutAfterEnd >= 0) g_fs.cutAfterOps = pi.cutAfterEnd;
+  return true;
+}
 bool otaInstallSigBad() { return pi.sigBad; }
 void otaInstallAbort() { pi.aborted = true; }
 
@@ -524,7 +530,7 @@ int main() {
     CHECK(startOf(offerOf(img, "1.7.1", 7), "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);
     CHECK(rep() == "fail:sig:1.7.1" && nvs("ota_bad") == "1.7.1");
     // a failed save of ota_bad still stops a retry in this boot
-    world(img); g_nvsFailWrites = true; pi.sigBad = true;
+    world(img); g_nvsFailAfter = 4; pi.sigBad = true;      // att, sig count, att, sig count work; the ota_bad put fails
     CHECK(startOf(offerOf(img, "1.7.1", 7)) == OTA_START_OK && runToEnd() == -1);
     g_millis += MIN15 + 1;
     CHECK(startOf(offerOf(img, "1.7.1", 7), "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);
@@ -793,24 +799,56 @@ int main() {
     CHECK(nvs("ota_bad") == "<none>" && nvs("ota_fc") == fc("1.7.1", 0, 1, 0, 0, 0, 2));   // one sha strike, two attempts
     pi.tamper = nullptr; g_millis += MIN15;
     CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == 1 && nvs("ota_fc") == "<none>");
-    // the attempt's own put failing does not stop the download
+    // the attempt's own put failing: no Update.begin, fail:fetch, backoff; a retry that can save goes through
     world(img); g_nvsFailAfter = 0;
-    CHECK(startOf(o) == OTA_START_OK && runToEnd() == 1 && pi.written == img);
-    // every put failing: a reset still cannot ban a version, and a full run still installs
-    world(img); g_nvsFailWrites = true;
-    CHECK(startOf(o) == OTA_START_OK && runToEnd() == 1 && otaFloorSaveFailed()); }
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    CHECK(rep() == "fail:fetch:1.7.1" && !pi.begun && pi.calls == 0 && nvs("ota_fc") == "<none>" && nvs("ota_bad") == "<none>");
+    CHECK(otaBackoffMs() == MIN15 && startOf(o, "1.7.0", 1000) == OTA_START_BACKOFF);
+    g_millis += MIN15;
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == 1 && pi.written == img);
+    CHECK(nvs("ota_fc") == "<none>"); }
 
-  beginCase("counter_write_failure_counts_in_ram");
+  beginCase("dead_nvs_never_begins_and_stops_after_eight");
   { world(img);
     g_nvsFailWrites = true;                                                            // NVS refuses every write
-    pi.tamper = flipFirst;
     Offer o = offerOf(img, "1.7.1", 7);
-    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1 && nvs("ota_fc") == "<none>");
-    g_millis += MIN15;
-    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);   // the RAM strike made this the second
-    char b[16]; CHECK(otaBadVersion(b, sizeof b) && std::string(b) == "1.7.1");
-    g_millis += DAY;
-    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_BAD); }
+    for (int i = 1; i <= 8; i++) {
+      g_millis += DAY;
+      CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_OK && runToEnd() == -1);
+      CHECK(rep() == "fail:fetch:1.7.1" && !pi.begun && pi.calls == 0 && nvs("ota_fc") == "<none>");
+    }
+    g_millis += DAY;                                                                   // the RAM count reached 8 this boot
+    CHECK(startOf(o, "1.7.0", (uint32_t)g_millis) == OTA_START_BAD && pi.calls == 0);
+    g_nvsFailWrites = false; otaReset(); shimReboot();                                  // a reboot with a healthy NVS: not banned
+    world(img); CHECK(startOf(o) == OTA_START_OK && runToEnd() == 1); }
+
+  // The floors are saved first and the count cleared last, so a power cut in between can never leave
+  // "count cleared, old floors": after the reboot either the attempt is still counted, or the floors are new.
+  beginCase("power_cut_during_success_save_keeps_count_or_floors");
+  { Offer o = offerOf(img, "1.7.1", 7);
+    for (long k = 0; k <= 3; k++) {              // cut before man_seq, ver_floor, the count's removal, or not at all
+      world(img); pi.cutAfterEnd = k;
+      CHECK(startOf(o) == OTA_START_OK);
+      bool cut = false; int r = 0;
+      try { r = runToEnd(); } catch (const PowerCut &) { cut = true; }
+      g_fs.cutAfterOps = -1;
+      CHECK(cut == (k < 3) && (cut || r == 1));
+      otaReset(); shimReboot();
+      bool counted = nvs("ota_fc") == fc("1.7.1", 0, 0, 0, 0, 0, 1);
+      bool newFloors = nvs("man_seq") == "7" && nvs("ver_floor") == "1.7.0";
+      CHECK(counted || newFloors);               // never: count cleared with old floors
+      if (k == 3) CHECK(!counted && newFloors);
+      if (k < 2) CHECK(counted);
+    } }
+
+  beginCase("job_strike_total_capped");
+  { world(img);
+    Offer o = offerOf(img, "1.7.1", 7);
+    int n = 0;                                   // 5 failures, then one good chunk, again and again: never 6 in a row
+    pi.tamper = [&n](long, long, std::string &) { return (n++ % 6) == 5 ? 0 : 503; };
+    CHECK(startOf(o) == OTA_START_OK && runToEnd() == -1);
+    CHECK(rep() == "fail:chunk:1.7.1" && pi.calls == 20 + 3);                           // 20 failures, 3 good chunks between
+    CHECK(nvs("ota_fc") == fc("1.7.1", 0, 0, 0, 0, 0, 1) && nvs("ota_bad") == "<none>"); }
 
   beginCase("bad_signature_manifest_marks_nothing");
   { world(img);
@@ -918,6 +956,7 @@ int main() {
   beginCase("floor_save_failure_reported");
   { world(img);
     CHECK(startOf(offerOf(img)) == OTA_START_OK);
+    CHECK(otaStep(ST, 0) == 0 && pi.begun);                                      // attempt saved, begun
     g_nvsFailWrites = true;                                                      // NVS refuses from here on
     int r = runToEnd();
     CHECK(r == 1 && pi.ended);                                                   // the image is installed: reboot is still right

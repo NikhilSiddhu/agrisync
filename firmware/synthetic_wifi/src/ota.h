@@ -91,7 +91,12 @@
    that version is refused, it is recorded bad and the report says fail:chunk:<ver> (otaDetail "attempts"). A
    manifest that fails before install begin (a refused manifest, a failed manifest fetch, an
    offer dropped by the kill switch before the first slice) is not an attempt. One attempt that
-   takes several loops is still one attempt. No byte budget: the cap is on attempts.
+   takes several loops is still one attempt. If the attempt cannot be saved (NVS refuses the
+   write) Update.begin is not called: the report says fail:fetch, the backoff is armed, and the RAM
+   count still rises, so a box whose NVS is dead stops after 8 tries this boot. Worst case: 8
+   attempts, each at most the image (slot size) plus OTA_MAX_JOB_STRIKES (20) failed fetches of at
+   most 4096 characters each, i.e. at most 8 x (size + 80 KB) over the air before the version is
+   dropped. The floors are saved before the count is cleared (see otaStep).
 
    KEY SELF-CHECK. Before the install builds its Updater verifier, the same 65-byte public key
    is parsed here, with sigverify.h's own path (otaKeyParses). If it does not parse, OTA does not
@@ -136,6 +141,7 @@ void otaInstallAbort();
 
 static const long OTA_CHUNK = 3072;                    // 4096 characters of base64
 static const unsigned long OTA_BUDGET_MS = 60UL * 1000UL;
+static const int OTA_MAX_JOB_STRIKES = 20;             // failed fetches in one job, in all
 static const int OTA_MAX_STRIKES = 6;                  // failed fetches in a row before giving up this boot
 static const uint32_t OTA_BACKOFF_BASE_MS = 15UL * 60UL * 1000UL;
 static const uint32_t OTA_BACKOFF_MAX_MS = 6UL * 3600UL * 1000UL;
@@ -392,9 +398,9 @@ inline uint8_t otaFailCount(const char *ver, int slot) {
 }
 
 /* One more at `slot` for `ver` (another version's counts are dropped first). Returns the new
-   count. The RAM copy is kept whether or not the NVS write works; the record written merges the
+   count; *saved (if given) says whether the record reached flash. The RAM copy is kept whether or not the NVS write works; the record written merges the
    RAM and NVS counts, so an earlier lost write is repaired by the next one that works. */
-inline uint8_t otaFailBump(const char *ver, int slot) {
+inline uint8_t otaFailBump(const char *ver, int slot, bool *saved = nullptr) {
   OtaFc r;
   strncpy(r.ver, ver, 15);
   r.ver[15] = 0;
@@ -405,10 +411,12 @@ inline uint8_t otaFailBump(const char *ver, int slot) {
   snprintf(v, sizeof v, "%s,%u,%u,%u,%u,%u,%u", r.ver, (unsigned)r.n[0], (unsigned)r.n[1], (unsigned)r.n[2],
            (unsigned)r.n[3], (unsigned)r.n[4], (unsigned)r.n[5]);
   Preferences p;
+  bool ok = false;
   if (p.begin("ps17", false)) {
-    p.putString("ota_fc", v);
+    ok = p.putString("ota_fc", v) != 0;
     p.end();
   }
+  if (saved) *saved = ok;
   return r.n[slot];
 }
 
@@ -459,6 +467,7 @@ struct OtaJob {
   long size = 0;
   long off = 0;
   int strikes = 0;
+  int strikesTotal = 0;           // failed fetches over the whole job, not reset by a good chunk
   const uint8_t *pub = nullptr;   // the release key that verified the manifest (checked before begin)
   Sha256 hash;
 };
@@ -580,7 +589,9 @@ inline int otaStep(const BoxSettings &st, unsigned long budgetMs = OTA_BUDGET_MS
       otaJob.active = false;
       return -1;
     }
-    otaFailBump(otaJob.man.ver, FC_ATT);                  // on flash BEFORE Update.begin and the first byte
+    bool saved = false;
+    otaFailBump(otaJob.man.ver, FC_ATT, &saved);          // on flash BEFORE Update.begin and the first byte
+    if (!saved) return otaFail(OTA_STG_FETCH);            // an unrecorded attempt could loop unbounded: no begin, wait
     if (!otaInstallBegin((size_t)otaJob.size, otaJob.key)) return otaFail(OTA_STG_BEGIN);
     otaJob.begun = true;
   }
@@ -592,6 +603,8 @@ inline int otaStep(const BoxSettings &st, unsigned long budgetMs = OTA_BUDGET_MS
     int code = otaFetch(chunkPath(String(otaJob.man.ver), otaJob.off, len), b64);
     long got = code == 200 ? b64decode(b64.c_str(), b64.length(), bin, sizeof(bin)) : -1;
     if (got != len) {
+      otaJob.strikesTotal++;
+      if (otaJob.strikesTotal >= OTA_MAX_JOB_STRIKES) return otaFail(OTA_STG_CHUNK);   // the attempt is already counted
       if (++otaJob.strikes >= OTA_MAX_STRIKES) return otaFail(code == 200 ? OTA_STG_CHUNK : OTA_STG_FETCH);
       return 0;                               // try again next loop
     }
@@ -611,11 +624,11 @@ inline int otaStep(const BoxSettings &st, unsigned long budgetMs = OTA_BUDGET_MS
   }
   otaJob.active = false;
   otaBo = OtaBackoff();
-  otaFailClear();
   Preferences p;
   bool ok = p.begin("ps17", false) && p.putUInt("man_seq", otaJob.man.seq) != 0 &&
             p.putString("ver_floor", otaJob.man.min) != 0;
   p.end();
+  otaFailClear();                                          // last: a cut before this leaves the attempt counted
   otaFloorFail = !ok;
   if (!ok) Serial.println("[ota] installed, but NVS refused man_seq/ver_floor: replay floor not saved");
   Serial.printf("[ota] %s checked and installed: rebooting into it on trial\n", otaJob.man.ver);

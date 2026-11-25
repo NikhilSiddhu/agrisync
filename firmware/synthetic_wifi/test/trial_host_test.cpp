@@ -505,3 +505,5 @@ int main() {
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
+#include <type_traits>
+static_assert(std::is_const<decltype(otaMinImage)>::value, "otaMinImage must be const outside OTA_HOST_TEST");
