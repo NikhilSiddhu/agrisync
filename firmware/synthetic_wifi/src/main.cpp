@@ -653,19 +653,21 @@ static void batchCycle(const BoxSettings &eff, bool &sentOk) {
     crumb(STG_POST);
     int st = g_modem.postBatch(CELL_HOST, s_body, blen, g_key, ts, s_reply, sizeof s_reply, s_date, sizeof s_date);
     noteLink(st);
-    offerDate(s_date);
     size_t rl = strlen(s_reply);
     char code[40] = "";
     if (st >= 400 && rl) parseErrorCode(s_reply, rl, code, sizeof code);
     ReplyClass rc = classifyReply(st, code, nl > 0);
+    bool skew = rc == ReplyClass::ClockSkew && attempt == 0;
+    {
+      int64_t de = s_date[0] ? parseHttpDate(s_date) : 0;
+      uint64_t um = upMs();
+      Sh l;
+      tqOnReply(g_tq, de, skew, um);   // the Date first, then a clock_skew drops it (tq none)
+    }
     lostOnReply(g_lostSt, rc, nl ? lost : nullptr, nl, n ? last : 0);
     Serial.printf("[batch] %d records, %d lost ranges, ts %lu: %d %s\n", n, nl, (unsigned long)ts, st, code);
 
-    if (rc == ReplyClass::ClockSkew && attempt == 0) {
-      {
-        Sh l;
-        timeDrop(g_tq);
-      }
+    if (skew) {
       int nb = mlDesyncBatch(s_body, blen, sizeof s_body);
       if (nb < 0) { g_failStreak++; return; }
       blen = (size_t)nb;

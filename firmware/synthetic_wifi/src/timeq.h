@@ -71,6 +71,14 @@ inline bool timeOffer(TimeQ &q, int64_t epoch, uint8_t src, int64_t nowEpoch, ui
 
 inline void timeDrop(TimeQ &q) { q.src = TS_NONE; q.netSeen = false; }
 
+// A Pi reply's effect on the clock, in this order: its Date (epoch, 0 if none) is offered, then a
+// 401 clock_skew drops the clock, so the 401's own Date never leaves it set and the retry goes
+// with ts=0. The next 2xx Date sets it again.
+inline void tqOnReply(TimeQ &q, int64_t dateEpoch, bool clockSkew, uint64_t upMs) {
+  if (dateEpoch > 0) timeOffer(q, dateEpoch, TS_DATE, tqNow(q, upMs), upMs);
+  if (clockSkew) timeDrop(q);
+}
+
 inline bool tqNetKnown(const TimeQ &q) { return q.netSeen; }
 
 inline bool tqSynced(const TimeQ &q, int64_t nowEpoch) {

@@ -13,6 +13,7 @@
 #include "crashlog.h"
 #include "record.h"
 #include "mainlogic.h"
+#include "vectors.h"
 
 static int g_pass = 0, g_fail = 0;
 static const char *g_case = "";
@@ -211,6 +212,19 @@ int main() {
       }
     }
     for (int i = 0; i < 9; i++) CHECK(seen[i]);       // every contract string is reachable
+    // ...and the list is exactly fields.json's reset enum (Rootstock, read only)
+    std::string text;
+    JsonDocument f;
+    CHECK(vecRead(vecDir() + "/fields.json", text) && !deserializeJson(f, text));
+    JsonArrayConst en = f["fields"]["reset"]["enum"];
+    CHECK(en.size() == 9);
+    for (JsonVariantConst e : en) {
+      const char *s = e.as<const char *>();
+      CHECK(s && resetStringValid(s));
+      bool listed = false;
+      for (const char *w : want) if (s && !strcmp(s, w)) listed = true;
+      CHECK(listed);
+    }
   }
 
   beginCase("upload_backoff_never_tight");

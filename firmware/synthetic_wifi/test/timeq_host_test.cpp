@@ -125,6 +125,45 @@ int main() {
     CHECK(q.stepped);
   }
 
+  beginCase("step_back_of_one_second");
+  {
+    // The smallest step back is still held and flagged; an equal stamp is not a step.
+    TimeQ q;
+    CHECK(timeOffer(q, T0, TS_CNTP, 0, 0));
+    CHECK(monotonicSampledAt(q, T0 + 1000) == T0 + 1000);
+    CHECK(!q.stepped);
+    CHECK(monotonicSampledAt(q, T0 + 999) == T0 + 1000);
+    CHECK(q.stepped);
+    CHECK(q.lastSampled == T0 + 1000);
+    CHECK(monotonicSampledAt(q, T0 + 1000) == T0 + 1000);
+    CHECK(!q.stepped);
+    CHECK(monotonicSampledAt(q, T0 + 1001) == T0 + 1001);
+    CHECK(!q.stepped && q.lastSampled == T0 + 1001);
+  }
+
+  beginCase("reply_date_then_clock_skew_drop");
+  {
+    // PROTOCOL 1.7: a 401 clock_skew carries a Date; the box drops to tq=none and retries with
+    // ts=0. Date first, then the drop: the 401's own Date must not leave the clock set.
+    TimeQ q;
+    CHECK(timeOffer(q, T0, TS_CNTP, 0, 0));
+    CHECK(tqSendTs(q, tqNow(q, 1000)) == (uint32_t)(T0 + 1));
+    tqOnReply(q, T0 + 1200, true, 2000);                  // 401 clock_skew, Date 20 min ahead
+    CHECK(q.src == TS_NONE);
+    CHECK(!tqNetKnown(q));
+    CHECK(strcmp(tqName(q, tqNow(q, 2000)), "none") == 0);
+    CHECK(tqSendTs(q, tqNow(q, 2000)) == 0);              // the retry goes with ts=0
+    tqOnReply(q, T0 + 1202, false, 4000);                 // the retry's 2xx Date sets it again
+    CHECK(q.src == TS_DATE && tqNetKnown(q));
+    CHECK(tqNow(q, 5000) == T0 + 1203);
+    CHECK(tqSendTs(q, tqNow(q, 5000)) == (uint32_t)(T0 + 1203));
+    // no Date on a skew still drops; no Date and no skew changes nothing
+    tqOnReply(q, 0, false, 6000);
+    CHECK(q.src == TS_DATE);
+    tqOnReply(q, 0, true, 6000);
+    CHECK(q.src == TS_NONE);
+  }
+
   beginCase("clock_runs_on_uptime");
   {
     TimeQ q;
