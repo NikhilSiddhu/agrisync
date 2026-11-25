@@ -1128,3 +1128,23 @@ def test_skip_reason_says_vectors_not_replayed(monkeypatch):
     with pytest.raises(pytest.skip.Exception) as e:
         _vector("anything.json")
     assert "NOT REPLAYED" in str(e.value) and "ROOTSTOCK_PROTOCOL_DIR" in str(e.value)
+
+
+@pytest.mark.parametrize("flag", ["0", "true", "yes", ""])
+def test_force_only_exactly_one_is_an_override(full, flag):
+    c = Client(full)
+    seq = c.state()["settings_seq"]
+    assert c.raw("GET", f"/_settings?s1=14500&force={flag}")[0] == 400
+    assert c.state()["settings_seq"] == seq
+
+
+@pytest.mark.parametrize("field", ["device_id", "seq", "tq", "ts_src", "boot", "up_s", "power_state",
+                                   "sens", "modem_steps", "core", "idf", "firmware", "q_unacked",
+                                   "free_heap", "interval_s", "set_seq"])
+def test_none_in_a_non_nullable_field_is_quarantined(c, field):
+    r = reading(1)
+    r[field] = None
+    st, j, _ = c.batch(body=json.dumps([r]))
+    if field in ("device_id", "seq"):
+        return                                       # no device / no seq: 401 or quarantined as no_seq
+    assert st == 200 and j["stored"] == 0 and j["quarantined"] == 1, field
