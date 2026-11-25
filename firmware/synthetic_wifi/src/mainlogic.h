@@ -397,3 +397,62 @@ inline PhotoNext mlPhotoNext(int st, uint8_t triesBefore, uint8_t &triesAfter) {
   }
   return PHN_KEEP;
 }
+
+// ------------------------------------------------------------------ camera slot (camctl.h)
+// camDue is polled every minute: its window is +-5 min and interval_s can reach 1800 s.
+static const uint32_t ML_CAM_POLL_MS = 60000;
+static const uint32_t ML_CAM_NEVER = 0xFFFFFFFFu;            // == camctl.h CAM_NEVER
+static const size_t ML_CAM_NAME_MAX = 47;                     // photoService's name[48]
+static const uint32_t ML_CAM_B64_MAX = 60000;                 // == PHOTORX_B64_MAX, the link's photo body cap
+static const size_t ML_CAM_FS_RESERVE = 96u * 1024 + 8192;    // queue.h Q_MIN_FREE + the .m file and a block
+static const uint32_t ML_CAM_MAX_PENDING = 6;                 // photos waiting for the modem (6 x 60 KB)
+
+// Absolute local (IST, UTC+05:30 as otaWindowOpen) minutes for camDue: days * 1440 + minute of day.
+// -1 while the clock is unknown (tq none).
+inline int mlLocalMinutes(int64_t epoch, bool known) {
+  if (!known || epoch <= 0) return -1;
+  return (int)((epoch + 19800) / 60);
+}
+
+// camDue's lastShotMin after a camRun: every result but CAM_GUARDED closes the slot.
+inline uint32_t mlCamLastShot(bool guarded, uint32_t last, int nowMin) {
+  return (guarded || nowMin < 0) ? last : (uint32_t)nowMin;
+}
+
+// The buffer's own name for a shot, "<local minute>-<B's name>", cut to 47 chars. B's name is only
+// a hint: anything outside [A-Za-z0-9_.-], empty or dot-first becomes "cam". cap must be >= 48.
+inline int mlCamFileName(int localMin, const char *bName, char *out, size_t cap) {
+  if (!out || cap < ML_CAM_NAME_MAX + 1) {
+    if (out && cap) out[0] = 0;
+    return ML_EARG;
+  }
+  const char *b = (bName && *bName && bName[0] != '.' && mlQuerySafe(bName, false)) ? bName : "cam";
+  char tmp[16 + 64];
+  snprintf(tmp, sizeof tmp, "%ld-%.63s", (long)(localMin < 0 ? 0 : localMin), b);
+  size_t n = strlen(tmp);
+  if (n > ML_CAM_NAME_MAX) n = ML_CAM_NAME_MAX;
+  memcpy(out, tmp, n);
+  out[n] = 0;
+  return (int)n;
+}
+
+// The .m file beside it: Board B's meta as mlPhotoQuery appends it, or "" when there is none.
+inline int mlCamMeta(bool has, unsigned aec, unsigned agc, unsigned mean, unsigned tries, bool psram, char *out,
+                     size_t cap) {
+  if (!out || !cap) return ML_EARG;
+  out[0] = 0;
+  if (!has) return 0;
+  int n = snprintf(out, cap, "aec=%u&agc=%u&mean=%u&tries=%u&psram=%u", aec, agc, mean, tries, psram ? 1u : 0u);
+  if (n < 0 || (size_t)n >= cap) { out[0] = 0; return ML_ELONG; }
+  return n;
+}
+
+constexpr uint64_t mlB64Len(uint64_t n) { return (n + 2) / 3 * 4; }
+
+// May a JPEG of jpegLen bytes go into /photo? Within the link's cap, never into the queue's free
+// space, and at most ML_CAM_MAX_PENDING waiting. A refusal NAKs it: Board B keeps the file.
+inline bool mlCamStoreOk(uint32_t jpegLen, size_t fsFree, uint32_t pending) {
+  if (!jpegLen || pending >= ML_CAM_MAX_PENDING) return false;
+  uint64_t b = mlB64Len(jpegLen);
+  return b <= ML_CAM_B64_MAX && (uint64_t)fsFree >= b + ML_CAM_FS_RESERVE;
+}

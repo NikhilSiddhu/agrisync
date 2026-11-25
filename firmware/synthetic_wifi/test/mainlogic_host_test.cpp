@@ -515,6 +515,97 @@ int main() {
     CHECK(mlPhotoNext(ML_EARG, 7, t) == PHN_QUARANTINE && t == 8);
   }
 
+  beginCase("camera_slot_local_minutes");
+  {
+    // Absolute IST minutes (days * 1440 + minute of day); -1 while the clock is unknown.
+    CHECK(mlLocalMinutes(1795584060, false) == -1);
+    CHECK(mlLocalMinutes(0, true) == -1);
+    CHECK(mlLocalMinutes(-5, true) == -1);
+    int m = mlLocalMinutes(1795584060, true);           // 2026-11-25 05:21:00 UTC = 10:51 IST
+    CHECK(m == (int)((1795584060LL + 19800) / 60));
+    CHECK(m % 1440 == 10 * 60 + 51);
+    CHECK(mlLocalMinutes(1795584060 + 59, true) == m);  // whole minutes
+    CHECK(mlLocalMinutes(1795584060 + 60, true) == m + 1);
+    // 18:30 UTC is local midnight: the day rolls over there, not at UTC midnight.
+    int mid = mlLocalMinutes(1795631400, true);         // 2026-11-25 18:30:00 UTC
+    CHECK(mid % 1440 == 0);
+    CHECK(mlLocalMinutes(1795631400 - 60, true) % 1440 == 1439);
+    CHECK(ML_CAM_POLL_MS <= 60000);                     // camDue's window is +-5 min; interval_s reaches 1800 s
+  }
+
+  beginCase("camera_slot_last_shot_moves_on_every_result_but_guarded");
+  {
+    CHECK(mlCamLastShot(false, ML_CAM_NEVER, 1000) == 1000);   // OK, NO_REPLY, BAD_FRAME
+    CHECK(mlCamLastShot(false, 990, 1000) == 1000);
+    CHECK(mlCamLastShot(true, ML_CAM_NEVER, 1000) == ML_CAM_NEVER);   // GUARDED: the slot stays open
+    CHECK(mlCamLastShot(true, 990, 1000) == 990);
+    CHECK(mlCamLastShot(false, 990, -1) == 990);                // never with an unknown clock
+  }
+
+  beginCase("camera_store_file_name");
+  {
+    char n[48];
+    CHECK(mlCamFileName(2992640, "20261125_1051.jpg", n, sizeof n) == (int)strlen(n));
+    CHECK(!strcmp(n, "2992640-20261125_1051.jpg"));
+    // Board B's longest legal name (47) still gives at most 47 chars: photoService's name[48].
+    char b47[48];
+    memset(b47, 'a', 47); b47[47] = 0;
+    CHECK(mlCamFileName(2992640, b47, n, sizeof n) == 47 && strlen(n) == 47);
+    CHECK(!strncmp(n, "2992640-aaa", 11));
+    CHECK(mlQuerySafe(n, false));
+    // Never trusts B's name: unsafe, empty, dot-first and null become "cam".
+    CHECK(mlCamFileName(5, "a b", n, sizeof n) > 0 && !strcmp(n, "5-cam"));
+    CHECK(mlCamFileName(5, "x&y=1", n, sizeof n) > 0 && !strcmp(n, "5-cam"));
+    CHECK(mlCamFileName(5, "", n, sizeof n) > 0 && !strcmp(n, "5-cam"));
+    CHECK(mlCamFileName(5, ".hidden", n, sizeof n) > 0 && !strcmp(n, "5-cam"));
+    CHECK(mlCamFileName(5, nullptr, n, sizeof n) > 0 && !strcmp(n, "5-cam"));
+    CHECK(mlCamFileName(-1, "p.jpg", n, sizeof n) > 0 && !strcmp(n, "0-p.jpg"));
+    // A buffer under 48 is refused, never cut short silently.
+    char small[20] = "x";
+    CHECK(mlCamFileName(5, "p.jpg", small, sizeof small) == ML_EARG && small[0] == 0);
+    // Two slots never share a name (the minute differs), even when B repeats its fallback name.
+    char a[48], b[48];
+    mlCamFileName(2992630, "unnamed.jpg", a, sizeof a);
+    mlCamFileName(2992735, "unnamed.jpg", b, sizeof b);
+    CHECK(strcmp(a, b) != 0);
+  }
+
+  beginCase("camera_store_meta_feeds_the_photo_query");
+  {
+    char m[96], q[256];
+    CHECK(mlCamMeta(true, 300, 4, 112, 1, true, m, sizeof m) > 0);
+    CHECK(!strcmp(m, "aec=300&agc=4&mean=112&tries=1&psram=1"));
+    CHECK(mlPhotoQuery("TEST-BOX-1", "5-p.jpg", m, q, sizeof q) > 0);
+    CHECK(!strcmp(q, "device=TEST-BOX-1&name=5-p.jpg&enc=b64&aec=300&agc=4&mean=112&tries=1&psram=1"));
+    CHECK(mlCamMeta(false, 300, 4, 112, 1, true, m, sizeof m) == 0 && m[0] == 0);   // no meta: no fields
+    CHECK(mlPhotoQuery("TEST-BOX-1", "5-p.jpg", m, q, sizeof q) > 0 && !strcmp(q, "device=TEST-BOX-1&name=5-p.jpg&enc=b64"));
+    CHECK(mlCamMeta(true, 65535, 255, 255, 3, false, m, 10) == ML_ELONG && m[0] == 0);
+    // The longest meta plus a 47-char name fits photoService's query buffer (256).
+    char n47[48];
+    memset(n47, 'n', 47); n47[47] = 0;
+    CHECK(mlCamMeta(true, 65535, 255, 255, 3, true, m, sizeof m) > 0);
+    char id64[65];
+    memset(id64, 'D', 64); id64[64] = 0;
+    CHECK(mlPhotoQuery(id64, n47, m, q, sizeof q) > 0);
+  }
+
+  beginCase("camera_store_is_capped");
+  {
+    CHECK(mlB64Len(0) == 0 && mlB64Len(1) == 4 && mlB64Len(3) == 4 && mlB64Len(4) == 8);
+    CHECK(mlB64Len(45000) == 60000);                    // CAM_JPEG_MAX: exactly the link's body cap
+    const size_t plenty = 1024 * 1024;
+    CHECK(mlCamStoreOk(45000, plenty, 0));
+    CHECK(!mlCamStoreOk(45001, plenty, 0));             // over 60000 base64 chars
+    CHECK(!mlCamStoreOk(0, plenty, 0));
+    // The queue's free space is never spent on photos.
+    CHECK(mlCamStoreOk(3000, 4000 + ML_CAM_FS_RESERVE, 0));
+    CHECK(!mlCamStoreOk(3000, 4000 + ML_CAM_FS_RESERVE - 1, 0));
+    CHECK(ML_CAM_FS_RESERVE >= 96u * 1024);             // queue.h Q_MIN_FREE
+    // At most ML_CAM_MAX_PENDING photos wait for the modem; B keeps the rest (NAK).
+    CHECK(mlCamStoreOk(3000, plenty, ML_CAM_MAX_PENDING - 1));
+    CHECK(!mlCamStoreOk(3000, plenty, ML_CAM_MAX_PENDING));
+  }
+
   printf("\nmainlogic: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

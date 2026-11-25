@@ -80,6 +80,12 @@ static_assert(ML_ETOOBIG == MODEM_ETOOBIG, "mainlogic.h and modemctl.h disagree 
 #ifndef CAM_EN_ON
 #define CAM_EN_ON HIGH   // Board B supply switch ON level; the bench confirms (Task 17)
 #endif
+#include "camctl.h"   // after CAM_EN_ON: its chGpio reads the same level
+static_assert(ML_CAM_NEVER == CAM_NEVER, "mainlogic.h and camctl.h disagree on NEVER");
+static_assert(ML_CAM_NAME_MAX == CAM_NAME_MAX, "the /photo name must fit photoService's name[48]");
+static_assert(ML_CAM_B64_MAX == PHOTORX_B64_MAX, "the /photo cap must be the link's photo body cap");
+static_assert(ML_CAM_FS_RESERVE >= Q_MIN_FREE, "a photo must never eat the queue's free space");
+static_assert(mlB64Len(CAM_JPEG_MAX) <= ML_CAM_B64_MAX, "camctl's JPEG cap must fit the /photo cap");
 
 // initArduino() marks a pending image valid at boot unless this returns true: trial.h decides.
 extern "C" bool verifyRollbackLater() { return true; }
@@ -138,6 +144,8 @@ RTC_NOINIT_ATTR static HeartbeatRtc g_hb;
 // ------------------------------------------------------------------ shared state
 static TimeQ g_tq;                       // sh
 static BoxSettings g_set, g_eff;         // sh
+static BoxSettings s_camSet;             // comms only: camBind's copy of g_set, rebound on every apply
+static CamHw s_camHw;                    // comms only: camctl keeps a pointer to it
 static PowerCal g_pcal;                  // sh
 static Loads g_loads;                    // sh
 static char g_steps[MODEM_STEPS_JSON_MAX] = "{}";   // sh
@@ -156,6 +164,7 @@ static char g_idf[24] = "";
 static char g_imei[24] = "", g_iccid[32] = "", g_mfw[48] = "";
 
 static volatile uint8_t g_pstate = 0;
+static volatile int16_t g_panelMv = -1;          // calibrated panel for camDue; -1: absent
 static volatile uint16_t g_restMv = 0;           // 0: unknown
 static volatile uint32_t g_lastValidMs = 0;      // last accepted resting sample (boot time until one)
 static volatile bool g_validArmed = false;
@@ -222,8 +231,13 @@ static void sampleOnce() {
     battMv = calMv((uint16_t)lroundf(raw.batt_mv), cal.battGain);
     r.battery_v = battMv / 1000.0f;
   }
-  if (!isnan(raw.panel_mv) && raw.panel_mv >= 0 && raw.panel_mv < 65535.0f)
-    r.panel_v = calMv((uint16_t)lroundf(raw.panel_mv), cal.panelGain) / 1000.0f;
+  int16_t panelMv = -1;
+  if (!isnan(raw.panel_mv) && raw.panel_mv >= 0 && raw.panel_mv < 65535.0f) {
+    uint16_t pm = calMv((uint16_t)lroundf(raw.panel_mv), cal.panelGain);
+    r.panel_v = pm / 1000.0f;
+    panelMv = pm > 32767 ? 32767 : (int16_t)pm;
+  }
+  g_panelMv = panelMv;
 
   // Resting battery and power state.
   uint8_t h0 = g_ring.head;
@@ -545,6 +559,8 @@ static void applySettings(const Reply &R) {
       g_set = cur;
       powerApply(g_pstate, g_set, g_eff);
     }
+    s_camSet = cur;                 // comms is the only reader: camRun runs on this task
+    camBind(s_camHw, s_camSet);
     g_setDirty = true;
   }
   saveSettingsIfDirty();
@@ -605,9 +621,142 @@ static void otaService() {
   }
 }
 
-// The camera slot. Task 15 wires camRun here (power the modem down, capture into /photo, cut
-// PIN_CAM_EN, then wake the modem: loadsAllowed decides, G3).
-static void doCameraSlot() {}
+// ------------------------------------------------------------------ camera slot
+// camRun runs here, on comms: comms owns the modem that must be off for the shot, and every wait
+// in camctl/photoreceiver checks in for T_COMMS (<= 500 ms; worst case ~33 s against the 60 s
+// TWDT). The sampler (core 1, higher priority) keeps sampling and appending meanwhile: it shares
+// only short Sh sections and fsLock, whose waiters check in.
+static int s_shotMin = -1;               // the local minute of the slot being shot (names the file)
+static uint32_t s_lastShotMin = ML_CAM_NEVER;
+
+static bool camModemOn(void *) {
+  Sh l;
+  return g_loads.modem;
+}
+// Published before B's supply goes on and after it goes off: modemUp and desk M refuse meanwhile.
+static void camPowerHook(void *, bool on) {
+  Sh l;
+  if (on) loadsCamOn(g_loads);
+  else loadsCamOff(g_loads);
+}
+static void camLog(void *, const char *s) { Serial.printf("[cam] %s\n", s); }
+
+static uint32_t camPending() {   // under fsLock
+  uint32_t n = 0;
+  File d = LittleFS.open("/photo");
+  if (d && d.isDirectory()) {
+    for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+      const char *nm = f.name();
+      size_t l = strlen(nm);
+      if (!f.isDirectory() && l > 4 && !strcmp(nm + l - 4, ".b64")) n++;
+      f.close();
+    }
+  }
+  if (d) d.close();
+  return n;
+}
+
+/* camctl's store: the JPEG as /photo/<name>.b64 (+ .m meta) for photoService. Size-capped
+   (mlCamStoreOk), all under fsLock, no modem call; the base64 goes out in 4 KB chunks with a
+   check-in each, via a temp file renamed last so photoService never sees half a photo. */
+static bool camStore(void *, const CamShot &s) {
+  static unsigned char enc[4100];
+  char name[ML_CAM_NAME_MAX + 1], meta[96], pB64[80], pMeta[80];
+  static const char *const pTmp = "/photo/cam.tmp";
+  if (mlCamFileName(s_shotMin, s.name, name, sizeof name) <= 0) return false;
+  if (mlCamMeta(s.hasMeta, s.meta.aec, s.meta.agc, s.meta.mean, s.meta.tries, s.meta.psram, meta, sizeof meta) < 0)
+    meta[0] = 0;
+  snprintf(pB64, sizeof pB64, "/photo/%s.b64", name);
+  snprintf(pMeta, sizeof pMeta, "/photo/%s.m", name);
+  bool ok = false;
+  fsLock();
+  if (!LittleFS.exists("/photo")) LittleFS.mkdir("/photo");
+  uint32_t pending = camPending();
+  size_t freeB = qFree();
+  if (!mlCamStoreOk(s.len, freeB, pending)) {
+    fsUnlock();
+    Serial.printf("[cam] %lu B not kept: %lu waiting, %lu B free\n", (unsigned long)s.len, (unsigned long)pending,
+                  (unsigned long)freeB);
+    return false;
+  }
+  File f = LittleFS.open(pTmp, "w");
+  if (f) {
+    ok = true;
+    for (uint32_t off = 0; ok && off < s.len; off += 3072) {
+      size_t n = s.len - off < 3072 ? s.len - off : 3072, olen = 0;
+      ok = mbedtls_base64_encode(enc, sizeof enc, &olen, s.jpeg + off, n) == 0 && f.write(enc, olen) == olen;
+      supCheckIn(T_COMMS);
+    }
+    f.close();
+  }
+  if (ok && meta[0]) {
+    File m = LittleFS.open(pMeta, "w");
+    ok = m && m.print(meta) == strlen(meta);
+    if (m) m.close();
+  } else if (ok) {
+    LittleFS.remove(pMeta);         // no meta: no stale .m from an earlier file of this name
+  }
+  if (ok) {
+    LittleFS.remove(pB64);
+    ok = LittleFS.rename(pTmp, pB64);
+  }
+  if (!ok) {
+    LittleFS.remove(pTmp);
+    LittleFS.remove(pMeta);
+  }
+  fsUnlock();
+  Serial.printf("[cam] %s: %lu B jpeg %s\n", name, (unsigned long)s.len, ok ? "kept" : "NOT kept (write failed)");
+  return ok;
+}
+
+static void camSetup() {
+  photoReceiverBegin();
+  s_camHw = camHwDefault();
+  s_camHw.modemOn = camModemOn;
+  s_camHw.store = camStore;
+  s_camHw.log = camLog;
+  s_camHw.camPower = camPowerHook;
+  {
+    Sh l;
+    s_camSet = g_set;
+  }
+  camBind(s_camHw, s_camSet);
+}
+
+// Polled every comms tick, acting once a minute (camDue's window is +-5 min; interval_s can be
+// 1800 s). A due slot powers the modem down first (G3); the next commsCycle wakes it.
+static void doCameraSlot() {
+  static uint32_t lastPoll = 0;
+  static bool polled = false;
+  uint32_t now = millis();
+  if (polled && (uint32_t)(now - lastPoll) < ML_CAM_POLL_MS) return;
+  polled = true;
+  lastPoll = now;
+  int64_t nowE;
+  bool known;
+  {
+    Sh l;
+    nowE = tqNow(g_tq, upMs());
+    known = g_tq.src != TS_NONE;
+  }
+  int localMin = mlLocalMinutes(nowE, known);
+  if (!camDue(s_camSet, localMin, g_pstate, s_lastShotMin, known, g_panelMv)) return;
+  CamResult r;
+  if (camDeadHold(now)) {
+    r = CAM_NO_REPLY;               // dead: no power-up, and the modem stays as it is
+  } else {
+    if (g_modemOn) { Serial.println("[modem] off for the camera slot (G3)"); modemDown(); }
+    s_shotMin = localMin;
+    crumbTask(2);
+    crumb(STG_CAM);
+    r = camRun(millis());
+  }
+  s_lastShotMin = mlCamLastShot(r == CAM_GUARDED, s_lastShotMin, localMin);
+  static const char *const rn[] = {"ok", "no reply", "bad frame", "guarded"};
+  const char *st = camStateName();
+  Serial.printf("[cam] slot %d: %s, state %s, f=%u%s\n", localMin, rn[r], st ? st : "ok", (unsigned)camFrame(),
+                camFrameFloorHit() ? " (floor hit)" : "");
+}
 
 // One stored photo per cycle: /photo/<name>.b64 with its meta in /photo/<name>.m.
 // Local tries of the photo at the head of /photo, kept in /photo/<name>.n (one byte) so they
@@ -872,9 +1021,9 @@ static void commsTask(void *) {
     supCheckIn(T_COMMS);
     if (g_cutReq) { g_cutReq = false; doCut(); }
     if (g_deskHold && (uint32_t)(millis() - g_deskHoldMs) >= 600000u) g_deskHold = false;
-    if (g_deskHold || (uint32_t)(millis() - last) < wait) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
-    doCameraSlot();
-    last = millis();
+    if (g_deskHold) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+    doCameraSlot();                 // acts at most once a minute
+    if ((uint32_t)(millis() - last) < wait) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
     wait = commsCycle();
     last = millis();
   }
@@ -996,6 +1145,11 @@ static void cmdStatus() {
                 (unsigned long)qs.dropped_unacked, (unsigned long)qs.oldestSeq, (unsigned long)qs.newestSeq,
                 (unsigned long)qs.skipped, (unsigned long)g_lastSeq);
   Serial.printf("photo: set aside this boot %lu (latest in /photo/bad.q)\n", (unsigned long)g_photoBad);
+  {
+    const char *cs = camStateName();   // PROTOCOL's sens has no camera slot: reported here and in [cam] lines
+    Serial.printf("cam: state %s  frame f=%u  floor %s  last shot min %ld\n", cs ? cs : "ok", (unsigned)camFrame(),
+                  camFrameFloorHit() ? "hit" : "no", s_lastShotMin == ML_CAM_NEVER ? -1L : (long)s_lastShotMin);
+  }
   Serial.printf("health: twdt %s  crash %s  dump-erase %s  guard %s  trial %s mask %u  ota_state %s  ota %s\n",
                 supTwdtOk() ? "ok" : "OFF", crashPending() ? "pending" : "none", crashEraseFailed() ? "FAILED" : "ok",
                 guardPayloadName() ? guardPayloadName() : "none", trialActive() ? "active" : "no", trialMask(),
@@ -1272,6 +1426,7 @@ void setup() {
                 g_gate.gateMv, (unsigned long)g_gate.holdMs, trialActive() ? "active" : "no",
                 g_keyOk ? "stored" : "MISSING");
 
+  camSetup();                       // after settingsLoad, before the tasks
   supBegin();
   modemSetFeedHook([] { supCheckIn(T_COMMS); });
   xTaskCreatePinnedToCore(samplerTask, "sampler", 8192, nullptr, 3, &g_samplerTask, 1);
