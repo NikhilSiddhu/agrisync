@@ -32,7 +32,7 @@ typedef uint8_t byte;
 #define LOW 0
 
 static unsigned long g_ms = 0;
-inline unsigned long millis() { return g_ms; }
+inline uint32_t millis() { return (uint32_t)g_ms; }   // 32 bits, as on the ESP32: it wraps
 static std::function<void()> g_tick;
 inline void delay(unsigned long ms) { g_ms += ms; if (g_tick) g_tick(); }
 

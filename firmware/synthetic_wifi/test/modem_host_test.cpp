@@ -11,7 +11,7 @@
  *   cf_access_headers_only_with_cfid, denied_cut_once_per_episode, link_up_transport_failures_feed_ladder,
  *   watchdog_fed_during_long_waits, denied_episode_spans_searching,
  *   stuck_link_day_climbs_and_bounds_restarts, get_signed17_header_and_clock, post_photo17,
- *   cut_forgets_clock
+ *   cut_forgets_clock, date_adoption_rule, photo_2xx_never_ebig
  *
  * Run: firmware/synthetic_wifi/test/run_all.sh modem
  * post_signs_send_time reads $PROTOCOL_DIR (vectors + TEST-ONLY device key) and FAILS without it.
@@ -1227,6 +1227,139 @@ static void cut_forgets_clock() {
   CHECK(c.steps[MS_POWERCUT] == 1 && !m.timeSynced() && m.clockNow() == 0);
 }
 
+/* The Date rule: a 401's Date always resets the clock (ours was wrong); any other reply's Date is
+   taken only when the box has no clock, so NTP or an earlier Date is not overwritten. Batch, GET and
+   photo alike: a 2xx batch reply after a cut is how the box learns the time without NTP. */
+/* Within 5 s: the AT exchanges themselves take simulated time. */
+static bool near(long got, long want) { return got >= want && got <= want + 5; }
+
+static void date_adoption_rule() {
+  beginCase("date_adoption_rule");
+  g_tick = nullptr; g_nvs.clear(); modemSetFeedHook(nullptr);
+  const char *D0600 = "HTTP/1.1 200 OK\r\nDate: Wed, 25 Nov 2026 06:00:00 GMT\r\n\r\n";
+  const char *D0700 = "HTTP/1.1 200 OK\r\nDate: Wed, 25 Nov 2026 07:00:00 GMT\r\n\r\n";
+  const char *D0720 = "HTTP/1.1 401 Unauthorized\r\nDate: Wed, 25 Nov 2026 07:20:00 GMT\r\n\r\n";
+  char out[64], date[48];
+  // No clock: a 2xx batch reply's Date becomes the clock, and a signed GET can go at once.
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    CHECK(m.setLink17("h", FAKE_KEY_HEX) && m.clockNow() == 0);
+    fake.head = D0600;
+    CHECK(m.postBatch("h", "[]", 2, FAKE_KEY_HEX, 0, out, sizeof out, nullptr, 0) == 200);
+    CHECK(near(m.clockNow(), (long)TS_0600) && std::string(m.lastDate()) == "Wed, 25 Nov 2026 06:00:00 GMT");
+    // With a clock, a later 2xx / 403 / 500 Date leaves it alone (batch, GET, photo).
+    fake.head = D0700;
+    CHECK(m.postBatch("h", "[]", 2, FAKE_KEY_HEX, 0, out, sizeof out, date, sizeof date) == 200);
+    CHECK(std::string(date) == "Wed, 25 Nov 2026 07:00:00 GMT" && near(m.clockNow(), (long)TS_0600));
+    CHECK(m.getSigned17("/x", out, sizeof out) == 200 && near(m.clockNow(), (long)TS_0600));
+    CHECK(std::string(m.lastDate()) == "Wed, 25 Nov 2026 07:00:00 GMT");
+    for (int st : {201, 403, 500}) {
+      fake.status = st;
+      CHECK(m.postPhoto17("device=B", (const uint8_t *)"QUJD", 4, out, sizeof out) == st);
+      CHECK(near(m.clockNow(), (long)TS_0600));
+    }
+    // A 401 on the batch path: its Date wins.
+    fake.status = 401; fake.head = D0720;
+    CHECK(m.postBatch("h", "[]", 2, FAKE_KEY_HEX, 0, out, sizeof out, date, sizeof date) == 401);
+    CHECK(near(m.clockNow(), (long)TS_0600 + 4800));
+  }
+  // No clock: a photo's 2xx Date is taken too (ts=0 needs none).
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    CHECK(m.setLink17("h", FAKE_KEY_HEX));
+    fake.status = 201; fake.head = D0700;
+    CHECK(m.postPhoto17("device=B", (const uint8_t *)"QUJD", 4, out, sizeof out) == 201);
+    CHECK(near(m.clockNow(), (long)TS_0600 + 3600));
+  }
+  // NTP-synced: a 2xx Date does not replace the modem's clock; a 401's Date does, and the box stops
+  // trusting the modem clock until NTP runs again.
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    port.onLine = [&](const std::string &l) {
+      if (l == "AT+CCLK?") port.reply("\r\n+CCLK: \"26/11/25,05:00:00+00\"\r\n\r\nOK\r\n");
+      else if (l == "AT+CNTP") port.reply("\r\nOK\r\n\r\n+CNTP: 0\r\n");
+      else fake.on(l);
+    };
+    CHECK(m.setLink17("h", FAKE_KEY_HEX));
+    m.syncTime();
+    CHECK(m.timeSynced());
+    long ntp = m.clockNow();
+    CHECK(ntp != 0 && ntp != (long)TS_0600 + 3600);
+    fake.head = D0700;
+    CHECK(m.getSigned17("/x", out, sizeof out) == 200);
+    CHECK(m.timeSynced() && m.clockNow() == ntp);
+    fake.status = 401; fake.head = D0720;
+    CHECK(m.getSigned17("/x", out, sizeof out) == 401);
+    CHECK(!m.timeSynced() && near(m.clockNow(), (long)TS_0600 + 4800));
+    // Synced again, then a photo 401: same rule.
+    fake.status = 200;
+    m.syncTime();
+    CHECK(m.timeSynced() && m.clockNow() == ntp);
+    fake.status = 401; fake.head = D0720;
+    CHECK(m.postPhoto17("device=B", (const uint8_t *)"QUJD", 4, out, sizeof out) == 401);
+    CHECK(!m.timeSynced() && near(m.clockNow(), (long)TS_0600 + 4800));
+  }
+  // Implausible Dates are refused and leave the clock as it was: before the epoch floor (2025),
+  // past a 32-bit long, or not an IMF-fixdate.
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    CHECK(!m.adoptDate("Thu, 01 Jan 2015 00:00:00 GMT") && m.clockNow() == 0);
+    CHECK(!m.adoptDate("Tue, 31 Dec 2024 23:59:59 GMT") && m.clockNow() == 0);
+    CHECK(!m.adoptDate("Tue, 19 Jan 2038 03:14:08 GMT") && m.clockNow() == 0);
+    CHECK(!m.adoptDate("Wed, 25 Nov 2026 06:00:00 UTC") && !m.adoptDate(nullptr) && m.clockNow() == 0);
+    CHECK(m.adoptDate("Wed, 01 Jan 2025 00:00:00 GMT") && m.clockNow() == 1735689600L);
+    CHECK(m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    CHECK(!m.adoptDate("Thu, 01 Jan 2015 00:00:00 GMT") && m.clockNow() == (long)TS_0600);
+  }
+  // The Date clock runs on across the millis() wrap at 2^32.
+  {
+    unsigned long saved = g_ms;
+    g_ms = 0xFFFFFFFFul - 1999;                        // 2 s before the wrap
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    CHECK(m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    g_ms += 1500;
+    CHECK(m.clockNow() == (long)TS_0600 + 1);
+    g_ms += 5000;                                      // now past the wrap: millis() is small again
+    CHECK(millis() < 10000u && m.clockNow() == (long)TS_0600 + 6);
+    g_ms += 3600000ul;
+    CHECK(m.clockNow() == (long)TS_0600 + 3606);
+    g_ms = saved;
+  }
+}
+
+/* A stored photo whose reply is larger than the caller's buffer is still stored: the 2xx comes back
+   (out ""), so the box deletes it rather than sending 60 KB again. */
+static void photo_2xx_never_ebig() {
+  beginCase("photo_2xx_never_ebig");
+  g_tick = nullptr; g_nvs.clear(); modemSetFeedHook(nullptr);
+  HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+  HttpModem fake(port);
+  CHECK(m.setLink17("h", FAKE_KEY_HEX));
+  char out[8];
+  std::vector<uint8_t> b64(30000, 'A');
+  for (int st : {201, 200}) {
+    fake.status = st; fake.body = std::string(200, 's');
+    port.sent.clear();
+    out[0] = 'z';
+    int r = m.postPhoto17("device=B", b64.data(), b64.size(), out, sizeof out);
+    CHECK(r == st && out[0] == 0);
+    CHECK(modemPhotoOutcome(r) == PHOTO_DONE);
+    int actions = 0;
+    for (auto &l : port.sent) if (l == "AT+HTTPACTION=1") actions++;
+    CHECK(actions == 1 && port.sent.back() == "AT+HTTPTERM");
+  }
+  // Not a 2xx: a reply too big still says so (the status is not what the box acts on).
+  fake.status = 507; fake.body = std::string(200, 'e');
+  CHECK(m.postPhoto17("device=B", b64.data(), 16, out, sizeof out) == MODEM_EBIG);
+  // A GET keeps MODEM_EBIG for a 2xx: half a firmware chunk is no chunk.
+  CHECK(m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+  fake.status = 200;
+  CHECK(m.getSigned17("/x", out, sizeof out) == MODEM_EBIG);
+}
+
 int main() {
   ladder_order_and_counters();
   ladder_one_step_per_15min();
@@ -1255,6 +1388,8 @@ int main() {
   get_signed17_header_and_clock();
   post_photo17();
   cut_forgets_clock();
+  date_adoption_rule();
+  photo_2xx_never_ebig();
   printf("\nmodem: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

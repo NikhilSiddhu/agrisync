@@ -419,7 +419,7 @@ public:
     _dateKnown = false;
   }
 
-  /* The Date header of the last getSigned17 / postPhoto17 response; "" when it had none. */
+  /* The Date header of the last postBatch / getSigned17 / postPhoto17 response; "" when it had none. */
   const char *lastDate() const { return _lastDate; }
 
   // -------------------------------------------------------------------------
@@ -438,7 +438,8 @@ public:
    * as SIMCom's USERDATA expects. Without both, or over plain HTTP, neither is sent.
    *
    * reply (cap) gets the response body ("" when the read fails); dateHdr (dcap) gets the response's
-   * Date header, whatever the status, cut to fit. Either may be null. An empty or failed body carries
+   * Date header, whatever the status, cut to fit (lastDate() has it too; the Date rule at noteDate
+   * may set the clock from it). Either may be null. An empty or failed body carries
    * no ack_through, so nothing is acked and the batch IS sent again next cycle; the server dedupes
    * the repeat by its seq numbers.
    *
@@ -464,6 +465,7 @@ public:
     memset(key, 0, sizeof key);
     if (!signedOk) return MODEM_EFAIL;
 
+    _lastDate[0] = 0;
     command("AT+HTTPTERM", 3000);                  // clear any half-open session
     if (command("AT+HTTPINIT", 8000) != MODEM_AT_OK) {
       modemDelay(1000);
@@ -514,7 +516,14 @@ public:
       st = actionResult(line, rlen);
       if (st < 100 || st > 599) break;             // a modem status (7xx): no HTTP response to read
 
-      if (dateHdr && dcap) readDate(dateHdr, dcap);
+      readDate(_lastDate, sizeof _lastDate);
+      noteDate(st);
+      if (dateHdr && dcap) {
+        size_t k = strlen(_lastDate);
+        if (k > dcap - 1) k = dcap - 1;
+        memcpy(dateHdr, _lastDate, k);
+        dateHdr[k] = 0;
+      }
       if (reply && cap && rlen > 0) {
         if ((size_t)rlen >= cap) { st = MODEM_EBIG; break; }   // not half a reply that looks whole
         size_t pos = 0;
@@ -554,7 +563,7 @@ public:
    * pathAndQuery is signed exactly as sent; a bare path is signed without a '?'. The Pi checks the
    * GET's ts against +-900 s with no ts=0 exemption, so with no clock (clockNow() == 0) nothing is
    * sent and MODEM_ENOCLOCK comes back. A 401 with a Date: that Date is adopted (lastDate() has it)
-   * and the caller retries once.
+   * and the caller retries once. Other Dates follow the rule at noteDate.
    *
    * out (cap) gets the body, "" on failure. Returns the HTTP status, a 7xx modem status, or
    * MODEM_EBIG (body needs more than cap-1) / EFAIL / EDNS / EKEY / ENOCLOCK / EARG / ELONG.
@@ -582,9 +591,11 @@ public:
    *   header:  X-Sig: <ts>.<hex HMAC-SHA256(key, "<ts>." + body)>    ts = clockNow(), 0 with no clock
    *
    * The body goes from the caller's buffer in paced 256-byte writes (no copy), the watchdog hook
-   * called throughout. A 401 with a Date adopts it, as getSigned17 does. modemPhotoOutcome() says
-   * what the result means: 201 / 200 done; 400 / 413 / 507 final; 401 and transport errors retry.
-   * Returns as getSigned17, or MODEM_ETOOBIG over 60000 bytes; no clock is not an error here.
+   * called throughout. Dates follow the rule at noteDate. modemPhotoOutcome() says what the result
+   * means: 201 / 200 done; 400 / 413 / 507 final; 401 and transport errors retry.
+   * A 2xx is returned as it is even when its reply is bigger than cap (out "", the cut traced): the
+   * photo is stored, and MODEM_EBIG would have it sent again. Otherwise returns as getSigned17, or
+   * MODEM_ETOOBIG over 60000 bytes; no clock is not an error here.
    */
   int postPhoto17(const char *query, const uint8_t *b64, size_t len, char *out, size_t cap) {
     if (out && cap) out[0] = 0;
@@ -1092,6 +1103,17 @@ private:
     }
   }
 
+  /* The Date rule, every 1.7 reply (batch, GET, photo): a 401's Date always resets the clock, since
+     ours was wrong; any other reply's Date is taken only when the box has no clock, so NTP or an
+     earlier Date is never overwritten. After a cut, a 2xx batch reply is how the time comes back. */
+  void noteDate(int st) {
+    if (st == 401) {
+      if (adoptDate(_lastDate)) _timeSynced = false;
+    } else if (!_timeSynced && !_dateKnown) {
+      adoptDate(_lastDate);
+    }
+  }
+
   /* Printable ASCII with no space, '"' or '\': safe inside an AT string and a URL. Non-empty. */
   static bool atSafe(const char *s) {
     if (!*s) return false;
@@ -1165,9 +1187,13 @@ private:
       if (st < 100 || st > 599) break;             // a modem status (7xx): no HTTP response to read
 
       readDate(_lastDate, sizeof _lastDate);
-      if (st == 401 && adoptDate(_lastDate)) _timeSynced = false;   // the server's clock wins
+      noteDate(st);
       if (out && cap && rlen > 0) {
-        if ((size_t)rlen >= cap) { st = MODEM_EBIG; break; }
+        if ((size_t)rlen >= cap) {
+          if (body && st >= 200 && st <= 299) { trace("--", "photo stored; reply larger than cap, dropped"); break; }
+          st = MODEM_EBIG;
+          break;
+        }
         size_t pos = 0;
         bool ok = httpRead(0, rlen, [&](char c) { if (pos + 1 < cap) out[pos++] = c; });
         out[ok && pos == (size_t)rlen ? pos : 0] = 0;
