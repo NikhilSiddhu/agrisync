@@ -192,7 +192,7 @@ implements it may disagree: change the vector, regenerate, and tell 01.
     (`fail:begin|chunk|fetch|write|end` are alerts only: the offer stands). Independently, the release halts when the
     box is back on the previous firmware with a non-power-on reset, or still on the old firmware after 3 offer windows
     (`ota-halts-when-firmware-unchanged-after-3-windows` seeds three `ota_attempts` docs
-    `{device, release, offered_at, progress, result, verdict}`: that seed shape is Rootstock's reading of design section 10).
+    `{device_id, release, offered_at, progress, result, verdict}` (`offered_at` a datetime): that seed shape is Rootstock's reading of design section 10).
     **Probation** (72 h after the install): `panic`, `watchdog`, `other` or an unknown reset trips it; `brownout` only when it
     repeats (2 or more in 72 h) while `battery_v` stays at or above 12.0 V; `ota` and `software` never trip it.
     A seq rate under 90 %, worse `sens`, heap under 80 % and a battery slope also trip it (Task 7's own tests).

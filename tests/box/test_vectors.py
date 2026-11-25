@@ -124,7 +124,9 @@ def test_at_least_40_vectors_and_every_design_17_2_case_is_present():
         # review 2
         "ota-no-offer-settings-ota_enabled-0", "ota-no-offer-rssi-below-floor", "ota-offer-at-rssi-floor",
         "ota-probation-trips-on-one-crash", "ota-probation-no-trip-on-ota-or-software-reset",
-        "ota-probation-trips-on-repeated-brownout", "ota-halts-when-firmware-unchanged-after-3-windows",
+        "ota-probation-trips-on-repeated-brownout",
+        "ota-probation-no-trip-on-single-brownout", "ota-probation-no-trip-on-brownout-with-low-battery",
+        "ota-probation-trips-on-watchdog", "ota-probation-trips-on-other", "ota-probation-trips-on-unknown-reset", "ota-halts-when-firmware-unchanged-after-3-windows",
         "enum-unknown-reset-flagged-stored", "settings-refuse-s1-above-14000", "settings-refuse-not-descending",
         "ota-chunk-wrong-device-key-401", "ota-chunk-ts0-401", "ota-chunk-unknown-device-401",
     }

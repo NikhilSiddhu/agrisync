@@ -822,7 +822,8 @@ def build(b: Builder):
         "so the release is halted",
         [rd(1)], False, releases_expect=halted,
         collections={"ota_attempts": [
-            {"device": "TEST-BOX-1", "release": "1.7.1", "offered_at": NOW - n * DAY, "progress": None,
+            {"device_id": "TEST-BOX-1", "release": "1.7.1", "offered_at": {"$ts": NOW - n * DAY},
+             "progress": None,
              "result": None, "verdict": None} for n in (3, 2, 1)]})
     ota("ota-probation-trips-on-one-crash",
         "Probation (72 h after the install) trips on any panic reset: the release is halted",
@@ -831,6 +832,17 @@ def build(b: Builder):
         "Two brownout resets in probation while battery_v stays at or above 12.0 V: halted",
         [rd(4, boot=10, firmware="1.7.1", reset="brownout")], False, releases_expect=halted,
         setup=install + [b.batch([rd(3, boot=9, firmware="1.7.1", reset="brownout")])])
+    ota("ota-probation-no-trip-on-single-brownout",
+        "One brownout reset in probation does not trip it: it must repeat (2 or more in 72 h)",
+        [rd(3, boot=9, firmware="1.7.1", reset="brownout")], False, releases_expect=live, setup=install)
+    ota("ota-probation-no-trip-on-brownout-with-low-battery",
+        "Two brownouts at battery_v 11.8 (under 12.0 V) are a flat battery, not a bad release: the release stays live",
+        [rd(4, boot=10, firmware="1.7.1", reset="brownout", battery_v=11.8)], False, releases_expect=live,
+        setup=install + [b.batch([rd(3, boot=9, firmware="1.7.1", reset="brownout", battery_v=11.8)])])
+    for vid, reset, what in (("watchdog", "watchdog", "a watchdog reset"), ("other", "other", "a reset reason of other"),
+                             ("unknown-reset", "mystery", "an unknown reset value (also flagged reset:enum)")):
+        ota(f"ota-probation-trips-on-{vid}", f"Probation trips on {what}: the release is halted",
+            [rd(3, boot=9, firmware="1.7.1", reset=reset)], False, releases_expect=halted, setup=install)
     ota("ota-probation-no-trip-on-ota-or-software-reset",
         "A reset reason of ota or software never trips probation: the release stays live",
         [rd(4, boot=10, firmware="1.7.1", reset="software")], False, releases_expect=live,

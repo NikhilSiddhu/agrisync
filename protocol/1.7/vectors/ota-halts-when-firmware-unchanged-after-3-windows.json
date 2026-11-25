@@ -77,25 +77,31 @@
       ],
       "ota_attempts": [
         {
-          "device": "TEST-BOX-1",
+          "device_id": "TEST-BOX-1",
           "release": "1.7.1",
-          "offered_at": 1795327200,
+          "offered_at": {
+            "$ts": 1795327200
+          },
           "progress": null,
           "result": null,
           "verdict": null
         },
         {
-          "device": "TEST-BOX-1",
+          "device_id": "TEST-BOX-1",
           "release": "1.7.1",
-          "offered_at": 1795413600,
+          "offered_at": {
+            "$ts": 1795413600
+          },
           "progress": null,
           "result": null,
           "verdict": null
         },
         {
-          "device": "TEST-BOX-1",
+          "device_id": "TEST-BOX-1",
           "release": "1.7.1",
-          "offered_at": 1795500000,
+          "offered_at": {
+            "$ts": 1795500000
+          },
           "progress": null,
           "result": null,
           "verdict": null
