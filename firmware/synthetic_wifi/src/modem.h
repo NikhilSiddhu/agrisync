@@ -22,8 +22,9 @@
  *
  * HTTPS (F3 of the review, research.md): error 715 against Cloudflare is a
  * failed handshake, and this modem sends no SNI unless told to, which
- * Cloudflare requires. configureLink(true) turns SNI on and pins TLS 1.2; the
- * bench (B10) records whether that is enough. configureLink(false) is the old
+ * Cloudflare requires. configureLink(true) turns SNI on and lets the modem offer
+ * every TLS version it has (sslversion 4 = ALL), so it negotiates the highest
+ * Cloudflare accepts; the bench (B10) records whether that is enough. configureLink(false) is the old
  * plain HTTP, which is still safe: each payload is signed with HMAC-SHA256,
  * so watching the traffic lets nobody forge a reading.
  *
@@ -85,11 +86,7 @@
 #define MODEM_AT_TIMEOUT 0
 #define MODEM_AT_ERROR (-1)
 
-// postBatch() results other than an HTTP status (MODEM_EDNS, -5, is in modemctl.h)
-#define MODEM_EFAIL (-1)     // the exchange did not complete
-#define MODEM_ETOOBIG (-3)   // over AT+HTTPDATA's 60000-byte ceiling
-#define MODEM_EKEY (-6)      // the key is not 64 hex digits; nothing was sent
-#define MODEM_ELONG (-7)     // a command would not fit its buffer; nothing more was sent
+// postBatch() results other than an HTTP status (MODEM_E*) are in modemctl.h: the ladder reads them.
 
 #define MODEM_LINE_MAX 200          // longest modem line judged; longer ones are noise
 #define MODEM_SETTLE_MAX_MS 2000u   // F8
@@ -101,6 +98,25 @@
 #define MODEM_EN_ON HIGH
 #endif
 
+/*
+ * Watchdog check-ins. Several waits here are longer than the supervisor's 60 s task watchdog
+ * (HTTPACTION 90 s, AT+COPS=0 60 s, CGATT + CGACT about 65 s), so every wait and pause in this file
+ * goes through modemDelay(), which calls the hook at least every 500 ms. The timeouts are unchanged.
+ * main.cpp sets the hook (esp_task_wdt_reset); with none set nothing is called.
+ */
+typedef void (*ModemFeedFn)();
+inline ModemFeedFn &modemFeedSlot() { static ModemFeedFn f = nullptr; return f; }
+inline void modemSetFeedHook(ModemFeedFn f) { modemFeedSlot() = f; }
+inline void modemFeed() { ModemFeedFn f = modemFeedSlot(); if (f) f(); }
+inline void modemDelay(uint32_t ms) {
+  while (ms) {
+    uint32_t d = ms > 500 ? 500 : ms;
+    delay(d);
+    ms -= d;
+    modemFeed();
+  }
+}
+
 class Modem {
 public:
   Modem(HardwareSerial &port, int rxPin, int txPin, const char *apn)
@@ -108,7 +124,7 @@ public:
 
   void begin(uint32_t baud = 115200) {
     _s.begin(baud, SERIAL_8N1, _rx, _tx);
-    delay(200);
+    modemDelay(200);
   }
 
   /* One command, one answer. OK -> MODEM_AT_OK; ERROR, +CME ERROR or +CMS ERROR -> MODEM_AT_ERROR the
@@ -132,7 +148,7 @@ public:
         at("AT+CMEE=2", 1000);     // verbose errors, worth having
         return true;
       }
-      delay(800);
+      modemDelay(800);
     }
     return false;
   }
@@ -188,18 +204,18 @@ public:
     snprintf(buf, sizeof(buf), "AT+CGDCONT=1,\"IP\",\"%s\"", _apn);
     at(buf, 5000);
 
-    for (int i = 0; i < 6; i++) { if (attached()) return true; delay(2500); }
+    for (int i = 0; i < 6; i++) { if (attached()) return true; modemDelay(2500); }
 
     trace("--", "not attached, asking");
     at("AT+CGATT=1", 20000);
-    for (int i = 0; i < 6; i++) { if (attached()) return true; delay(2500); }
+    for (int i = 0; i < 6; i++) { if (attached()) return true; modemDelay(2500); }
 
     trace("--", "still not attached, cycling the radio");
     at("AT+CFUN=0", 15000);
-    delay(3000);
+    modemDelay(3000);
     at("AT+CFUN=1", 15000);
-    delay(8000);
-    for (int i = 0; i < 15; i++) { if (attached()) return true; delay(2500); }
+    modemDelay(8000);
+    for (int i = 0; i < 15; i++) { if (attached()) return true; modemDelay(2500); }
 
     return false;
   }
@@ -226,7 +242,7 @@ public:
   // -------------------------------------------------------------------------
 
   /*
-   * Once per attach. https: SNI on and TLS 1.2 for SSL context 0 (postBatch
+   * Once per attach. https: SNI on and every TLS version (4 = ALL) for SSL context 0 (postBatch
    * binds the HTTP session to it). Always: AT+CTZU=1, so the network may set
    * the clock. epoch() takes the zone back off, so the result is UTC either way.
    * Also loads the Cloudflare Access token from NVS. True when every command
@@ -236,8 +252,14 @@ public:
     _https = https;
     bool ok = true;
     if (https) {
+      // authmode stays at its default, 0: no server verification. That is a decision, not an
+      // oversight. Settings and OTA images are ECDSA-signed and checked on the box, so a forged
+      // server can change nothing; the ack (ack_through) is unauthenticated, and a forged ack can only
+      // make the box drop readings it has sent: an accepted risk. Pinning a CA was rejected: a
+      // Cloudflare CA rotation would cut the never-cabled box off for the whole season, its only OTA
+      // path included. TLS here hides the Access token and the readings from the path, no more.
       if (command("AT+CSSLCFG=\"enableSNI\",0,1", 5000) != MODEM_AT_OK) ok = false;
-      if (command("AT+CSSLCFG=\"sslversion\",0,4", 5000) != MODEM_AT_OK) ok = false;
+      if (command("AT+CSSLCFG=\"sslversion\",0,4", 5000) != MODEM_AT_OK) ok = false;   // 4 = ALL
     }
     if (command("AT+CTZU=1", 3000) != MODEM_AT_OK) ok = false;
     loadAccess();
@@ -255,7 +277,7 @@ public:
       digitalWrite(PIN_MODEM_DTR, HIGH);
     } else {
       digitalWrite(PIN_MODEM_DTR, LOW);
-      delay(50);
+      modemDelay(50);
       command("AT+CSCLK=0", 2000);
     }
   }
@@ -350,7 +372,7 @@ public:
       if (got != WL_MATCH) continue;               // no result, try the next server
       if (strncmp(r, "+CNTP: 0", 8) != 0) continue;   // non-zero means it failed
 
-      delay(300);
+      modemDelay(300);
       t = epoch();
       if (t) { _timeSynced = true; return t; }
     }
@@ -375,15 +397,16 @@ public:
    *   ts:      sendEpoch, the send time; 0 when the box has no synced clock
    *   key:     64 hex digits, the 32-byte device key
    *
-   * With the NVS token loaded (configureLink), USERDATA also carries
+   * Over HTTPS with the NVS token loaded (configureLink), USERDATA also carries
    * CF-Access-Client-Id and CF-Access-Client-Secret, joined by a literal "\r\n"
-   * as SIMCom's USERDATA expects. Without both, neither is sent.
+   * as SIMCom's USERDATA expects. Without both, or over plain HTTP, neither is sent.
    *
-   * reply (cap) gets the response body when it fits in cap-1 bytes, else ""; dateHdr (dcap) gets the
-   * response's Date header, cut to fit. Either may be null.
+   * reply (cap) gets the response body ("" when the read fails); dateHdr (dcap) gets the response's
+   * Date header, whatever the status, cut to fit. Either may be null.
    *
    * Returns the HTTP status, a modem status from +HTTPACTION (713/714: DNS; 715: TLS), MODEM_EDNS
-   * when the modem refuses with a DNS +CME ERROR, or MODEM_EFAIL / ETOOBIG / EKEY / ELONG.
+   * when the modem refuses with a DNS +CME ERROR, MODEM_EBIG when the body needs more than cap-1
+   * bytes (reply "", the Date still read), or MODEM_EFAIL / ETOOBIG / EKEY / ELONG.
    * The HTTP session is always closed (AT+HTTPTERM is the last command) once it was opened.
    */
   int postBatch(const char *host, const char *json, size_t len, const char *keyHex, uint32_t sendEpoch,
@@ -405,7 +428,7 @@ public:
 
     command("AT+HTTPTERM", 3000);                  // clear any half-open session
     if (command("AT+HTTPINIT", 8000) != MODEM_AT_OK) {
-      delay(1000);
+      modemDelay(1000);
       if (command("AT+HTTPINIT", 8000) != MODEM_AT_OK) return MODEM_EFAIL;
     }
 
@@ -419,7 +442,7 @@ public:
       if (command(cmd, 5000) != MODEM_AT_OK) break;
       if (command("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 5000) != MODEM_AT_OK) break;
 
-      if (_cfId[0] && _cfSec[0])
+      if (_https && _cfId[0] && _cfSec[0])          // the Access token never goes out in clear text
         n = snprintf(cmd, sizeof cmd,
                      "AT+HTTPPARA=\"USERDATA\",\"X-Sig: %s%s\\r\\nCF-Access-Client-Id: %s"
                      "\\r\\nCF-Access-Client-Secret: %s\"", pfx, sig, _cfId, _cfSec);
@@ -454,7 +477,8 @@ public:
       if (st < 100 || st > 599) break;             // a modem status (7xx): no HTTP response to read
 
       if (dateHdr && dcap) readDate(dateHdr, dcap);
-      if (reply && cap && rlen > 0 && (size_t)rlen < cap) {
+      if (reply && cap && rlen > 0) {
+        if ((size_t)rlen >= cap) { st = MODEM_EBIG; break; }   // not half a reply that looks whole
         size_t pos = 0;
         bool ok = httpRead(0, rlen, [&](char c) { if (pos + 1 < cap) reply[pos++] = c; });
         reply[ok && pos == (size_t)rlen ? pos : 0] = 0;
@@ -490,7 +514,7 @@ public:
 
     at("AT+HTTPTERM", 3000);                       // clear any half-open session
     if (!at("AT+HTTPINIT", 8000)) {
-      delay(1000);
+      modemDelay(1000);
       if (!at("AT+HTTPINIT", 8000)) return -1;
     }
 
@@ -559,7 +583,7 @@ public:
 
     at("AT+HTTPTERM", 3000);
     if (!at("AT+HTTPINIT", 8000)) {
-      delay(1000);
+      modemDelay(1000);
       if (!at("AT+HTTPINIT", 8000)) return -1;
     }
     String u = "AT+HTTPPARA=\"URL\",\"http://" + String(host) + path + "\"";
@@ -659,7 +683,7 @@ public:
 
     at("AT+HTTPTERM", 3000);
     if (!at("AT+HTTPINIT", 8000)) {
-      delay(1000);
+      modemDelay(1000);
       if (!at("AT+HTTPINIT", 8000)) { free(b64); return -1; }
     }
 
@@ -777,7 +801,7 @@ private:
         }
       }
       if ((uint32_t)(millis() - start) >= timeout) return WL_TIMEOUT;
-      delay(5);
+      modemDelay(5);
     }
   }
 
@@ -786,7 +810,7 @@ private:
     for (;;) {
       if (_s.available()) return _s.read();
       if ((uint32_t)(millis() - start) >= timeout) return -1;
-      delay(1);
+      modemDelay(1);
     }
   }
 
@@ -801,7 +825,7 @@ private:
     uint32_t start = millis(), last = start;
     while ((uint32_t)(millis() - last) < quietMs && (uint32_t)(millis() - start) < MODEM_SETTLE_MAX_MS) {
       while (_s.available() && (uint32_t)(millis() - start) < MODEM_SETTLE_MAX_MS) { _s.read(); last = millis(); }
-      delay(5);
+      modemDelay(5);
     }
   }
 
@@ -952,8 +976,8 @@ private:
       _s.write(p + sent, w);
       _s.flush();
       sent += w;
-      delay(4);
-      if ((sent & 2047) == 0) delay(20);
+      modemDelay(4);
+      if ((sent & 2047) == 0) modemDelay(20);
     }
   }
 
@@ -1055,7 +1079,7 @@ private:
 inline void modemPowerCut(uint32_t offMs = 5000) {
   pinMode(PIN_MODEM_EN, OUTPUT);
   digitalWrite(PIN_MODEM_EN, !MODEM_EN_ON);
-  delay(offMs);
+  modemDelay(offMs);
   digitalWrite(PIN_MODEM_EN, MODEM_EN_ON);
 }
 
@@ -1080,7 +1104,7 @@ struct ModemLinkOps : ModemOps {
   }
   void cfunCycle() override {
     m.command("AT+CFUN=0", 15000);
-    delay(3000);
+    modemDelay(3000);
     m.command("AT+CFUN=1", 15000);
   }
   /* Through the NPN, HIGH holds PWRKEY low. A 3 s hold powers a running A7670C down; after 3 s off a
@@ -1089,11 +1113,11 @@ struct ModemLinkOps : ModemOps {
     if (pwrkeyPin < 0) return;
     pinMode(pwrkeyPin, OUTPUT);
     digitalWrite(pwrkeyPin, HIGH);
-    delay(3000);
+    modemDelay(3000);
     digitalWrite(pwrkeyPin, LOW);
-    delay(3000);
+    modemDelay(3000);
     digitalWrite(pwrkeyPin, HIGH);
-    delay(500);
+    modemDelay(500);
     digitalWrite(pwrkeyPin, LOW);
   }
   bool answersAt() override { return m.answersAt(); }

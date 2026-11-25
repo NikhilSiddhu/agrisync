@@ -17,13 +17,18 @@
  *
  * Registration denied (+CEREG: <n>,3 on 2 checks in a row) is a SIM or plan fault that no reset
  * can fix, so the rungs MS_CFUN..MS_RESTART are skipped: only MS_RESYNC runs, once an hour (an
- * hour after the last rung of any kind), and `next` is left where it was. `denied` counts episodes,
+ * hour after the last rung of any kind), and `next` is left where it was. Once per episode, at the
+ * first check after a retry has failed, one clean cut (MS_POWERCUT's action, counted there) makes the
+ * modem read the USIM again; the hourly retries keep their times. `denied` counts episodes,
  * not checks: an episode ends with any success or any answer other than 3, and the ladder then
  * carries on from `next`.
  *
  * Registered with no PDP context (CEREG 1/5, PDP activation fails) is the lapsed-pack signature.
  * The ladder walks normally; `nopdp` counts episodes the same way (ended by success or any other
- * state).
+ * state). A link that reads LINK_UP while MODEM_XPORT_FAILS posts in a row got no HTTP status
+ * (modemNoteHttp: no answer, TLS 715, DNS) is the same fault: a NOPDP episode whose rungs run on
+ * the usual spacing, but modemEnsureUp() still returns true so the next post can prove recovery.
+ * Any HTTP status ends the streak; a new attach or a restart starts it again from 0.
  *
  * DNS: modemNoteHttp() is told every HTTP result. After 2 DNS errors (HTTP 713/714 from the modem,
  * or a DNS +CME ERROR, MODEM_EDNS) on one attach, ModemOps::dnsFallback() runs once for that
@@ -55,11 +60,18 @@ enum LinkState : uint8_t {
   LINK_DEAD,       // no answer to AT
 };
 
-#define MODEM_EDNS (-5)                      // postBatch: a +CME ERROR that names DNS
+// postBatch() results other than an HTTP status
+#define MODEM_EFAIL (-1)                     // the exchange did not complete
+#define MODEM_ETOOBIG (-3)                   // over AT+HTTPDATA's 60000-byte ceiling
+#define MODEM_EDNS (-5)                      // a +CME ERROR that names DNS
+#define MODEM_EKEY (-6)                      // the key is not 64 hex digits; nothing was sent
+#define MODEM_ELONG (-7)                     // a command would not fit its buffer; nothing more was sent
+#define MODEM_EBIG (-8)                      // an HTTP reply larger than the caller's buffer
 #define MODEM_STEPS_JSON_MAX 128             // longest modemStepsJson() output (120) with its NUL, rounded up
 #define MODEM_STEP_MS 900000u                // 15 min between rungs
 #define MODEM_SPACING_MAX_MS 3600000u        // the doubled spacing stops at 60 min
 #define MODEM_DENIED_RETRY_MS 3600000u       // registration retry while denied
+#define MODEM_XPORT_FAILS 3                  // posts in a row with no HTTP status that make a NOPDP episode
 #define MODEMCTL_MAGIC 0x4D43544Cu           // "MCTL": a ModemCtl that survived a restart
 
 struct ModemOps {
@@ -88,6 +100,9 @@ struct ModemCtl {
   bool attached;             // the last check was LINK_UP
   uint8_t dnsErrs;           // DNS errors on this attach
   bool dnsDone;              // the fallback ran on this attach
+  uint8_t deniedRetries;     // registration retries in this denied episode
+  bool deniedCut;            // the episode's one clean cut has run
+  uint8_t xportFails;        // consecutive posts with no HTTP status, on this attach
   int8_t pwrkeyPin;
   uint32_t magic;
   ModemOps *ops;
@@ -115,6 +130,7 @@ inline void modemCtlResume(ModemCtl &c, ModemOps *ops, int pwrkeyPin = PIN_MODEM
   c.attached = false;
   c.deniedStreak = 0;
   c.inDenied = c.inNopdp = false;
+  c.xportFails = 0;
 }
 
 /* The clean cut: CPOF first if the modem still answers AT, then the supply. The supervisor's 6 h
@@ -143,17 +159,33 @@ static inline void modemRun(ModemCtl &c, ModemStep s, uint32_t nowMs) {
   }
 }
 
+/* The next rung, if the spacing since the last one has passed. */
+static inline void modemStep(ModemCtl &c, uint32_t nowMs) {
+  if (c.stepped && (uint32_t)(nowMs - c.lastStepMs) < c.spacingMs) return;
+  ModemStep s = c.next < MS_COUNT ? (ModemStep)c.next : MS_RESYNC;
+  if (s == MS_PWRKEY && c.pwrkeyPin < 0) s = MS_POWERCUT;
+  modemRun(c, s, nowMs);
+}
+
 /* True when data is up. Otherwise at most one rung, as described at the top. */
 inline bool modemEnsureUp(ModemCtl &c, uint32_t nowMs) {
   if (!c.ops) return false;
   LinkState st = c.ops->check();
   if (st == LINK_UP) {
-    if (!c.attached) { c.attached = true; c.dnsErrs = 0; c.dnsDone = false; }
-    c.next = MS_RESYNC;
-    c.spacingMs = MODEM_STEP_MS;
-    c.stepped = false;
+    if (!c.attached) { c.attached = true; c.dnsErrs = 0; c.dnsDone = false; c.xportFails = 0; }
     c.deniedStreak = 0;
-    c.inDenied = c.inNopdp = false;
+    c.inDenied = false;
+    if (c.xportFails < MODEM_XPORT_FAILS) {
+      c.next = MS_RESYNC;
+      c.spacingMs = MODEM_STEP_MS;
+      c.stepped = false;
+      c.inNopdp = false;
+      return true;
+    }
+    // Registered with a PDP context, yet the posts get no HTTP answer: a stuck context in all but
+    // name. A NOPDP episode, one rung per spacing; true so the next post can prove recovery.
+    if (!c.inNopdp) { c.inNopdp = true; modemSat(c.nopdp); }
+    modemStep(c, nowMs);
     return true;
   }
   c.attached = false;
@@ -171,27 +203,38 @@ inline bool modemEnsureUp(ModemCtl &c, uint32_t nowMs) {
   }
 
   if (c.deniedStreak >= 2) {
-    if (!c.inDenied) { c.inDenied = true; modemSat(c.denied); }
+    if (!c.inDenied) { c.inDenied = true; modemSat(c.denied); c.deniedRetries = 0; c.deniedCut = false; }
+    // Once per episode, as soon as a retry has failed: a clean cut, so the modem reads the USIM
+    // afresh (a stale USIM state can keep a rejection alive). The hourly cadence is not moved.
+    if (c.deniedRetries >= 1 && !c.deniedCut) {
+      c.deniedCut = true;
+      modemSat(c.steps[MS_POWERCUT]);
+      modemCleanCut(*c.ops);
+      return false;
+    }
     if (c.stepped && (uint32_t)(nowMs - c.lastStepMs) < MODEM_DENIED_RETRY_MS) return false;
     modemSat(c.steps[MS_RESYNC]);            // registration retry only; `next` is kept
     c.lastStepMs = nowMs;
     c.stepped = true;
+    if (c.deniedRetries < 0xFF) c.deniedRetries++;
     c.ops->resync();
     return false;
   }
 
-  if (c.stepped && (uint32_t)(nowMs - c.lastStepMs) < c.spacingMs) return false;
-  ModemStep s = c.next < MS_COUNT ? (ModemStep)c.next : MS_RESYNC;
-  if (s == MS_PWRKEY && c.pwrkeyPin < 0) s = MS_POWERCUT;
-  modemRun(c, s, nowMs);
+  modemStep(c, nowMs);
   return false;
 }
 
 /* 713 / 714: the modem's DNS failures in +HTTPACTION. MODEM_EDNS: a DNS +CME ERROR. */
 inline bool modemIsDnsError(int status) { return status == 713 || status == 714 || status == MODEM_EDNS; }
 
-/* Tell the ladder each HTTP result (postBatch's return). Runs the DNS fallback when it is due. */
+/* Tell the ladder each HTTP result (postBatch's return). An HTTP status (or a reply too big to keep)
+   proves the path and ends a transport streak; nothing-sent refusals are ignored; every other result
+   (no answer, TLS 715, DNS) extends it. Runs the DNS fallback when it is due. */
 inline void modemNoteHttp(ModemCtl &c, int status) {
+  if ((status >= 100 && status <= 599) || status == MODEM_EBIG) c.xportFails = 0;
+  else if (status != MODEM_EKEY && status != MODEM_ETOOBIG && status != MODEM_ELONG && c.xportFails < 0xFF)
+    c.xportFails++;
   if (!modemIsDnsError(status)) return;
   if (c.dnsErrs < 0xFF) c.dnsErrs++;
   if (c.dnsErrs < 2 || c.dnsDone || !c.ops) return;

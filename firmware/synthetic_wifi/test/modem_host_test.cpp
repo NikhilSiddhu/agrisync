@@ -8,7 +8,8 @@
  *   dns_fallback_after_two_713, dns_fallback_error_ignored, ctl_resume_keeps_backoff,
  *   modem_steps_json_format, error_reply_returns_fast, settle_bounded_under_babble,
  *   configure_link_sni_utc, sleep_allowed_dtr, post_signs_send_time,
- *   cf_access_headers_only_with_cfid
+ *   cf_access_headers_only_with_cfid, denied_cut_once_per_episode, link_up_transport_failures_feed_ladder,
+ *   watchdog_fed_during_long_waits
  *
  * Run: firmware/synthetic_wifi/test/run_all.sh modem
  * post_signs_send_time reads $PROTOCOL_DIR (vectors + TEST-ONLY device key) and FAILS without it.
@@ -119,6 +120,17 @@ static void ladder_across_millis_wrap() {
   modemEnsureUp(c, t0 + STEP);
   CHECK(total(c) == 2);
   CHECK(ops.joined() == "resync,cfun");
+  // last + spacing lands exactly on 2^32: before the wrap, at the last tick, and on the wrap itself.
+  FakeOps o2; ModemCtl d; modemCtlInit(d, &o2, 4);
+  uint32_t last = 0u - STEP;
+  modemEnsureUp(d, last);
+  CHECK(total(d) == 1);
+  modemEnsureUp(d, last + MIN);                        // not wrapped yet, 1 min later
+  CHECK(total(d) == 1);
+  modemEnsureUp(d, 0xFFFFFFFFu);                      // 1 ms short
+  CHECK(total(d) == 1);
+  modemEnsureUp(d, 0u);                               // exactly one spacing later
+  CHECK(total(d) == 2);
 }
 
 static void backoff_doubles_after_full_ladder_caps_60() {
@@ -208,9 +220,10 @@ static void denied_skips_resets_hourly() {
   CHECK(ops.joined() == "resync");
   for (int q = 1; q <= 12; q++) { t += STEP; modemEnsureUp(c, t); }   // 3 h of checks, every 15 min
   CHECK(c.denied == 1);                               // once per episode, not per check
-  CHECK(c.steps[MS_CFUN] == 0 && c.steps[MS_PWRKEY] == 0 && c.steps[MS_POWERCUT] == 0 && c.steps[MS_RESTART] == 0);
+  CHECK(c.steps[MS_CFUN] == 0 && c.steps[MS_PWRKEY] == 0 && c.steps[MS_RESTART] == 0);
+  CHECK(c.steps[MS_POWERCUT] == 1);                   // one clean cut, after the first retry fails
   CHECK(c.steps[MS_RESYNC] == 4);                     // at 0, 60, 120, 180 min
-  CHECK(ops.joined() == "resync,resync,resync,resync");
+  CHECK(ops.joined() == "resync,resync,at,cpof,cut:5000,resync,resync");
   // A non-3 answer ends the episode and the ladder carries on from where it was.
   ops.st = LINK_SEARCHING;
   t += STEP; modemEnsureUp(c, t);
@@ -344,6 +357,7 @@ static void dns_fallback_error_ignored() {
   ModemCtl c; modemCtlInit(c, &ops, 4);
   CHECK(modemEnsureUp(c, 0));
   modemNoteHttp(c, 713); modemNoteHttp(c, 713);
+  modemNoteHttp(c, 200);                              // (3 in a row with no HTTP status would be a NOPDP episode)
   modemNoteHttp(c, 713); modemNoteHttp(c, 713);
   CHECK(c.dnsfb == 1);
   CHECK(modemEnsureUp(c, MIN));
@@ -625,8 +639,22 @@ static void post_signs_send_time() {
     CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, reply, sizeof reply, date, sizeof date) == 200);
     CHECK(std::string(reply) == fake.body);
     char tiny[100];
-    CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, tiny, sizeof tiny, date, sizeof date) == 200);
+    port.sent.clear();
+    CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, tiny, sizeof tiny, date, sizeof date) == MODEM_EBIG);
     CHECK(tiny[0] == 0);
+    CHECK(!port.sent.empty() && port.sent.back() == "AT+HTTPTERM");
+    char exact[300];                                   // 300 bytes need 301 with the NUL
+    CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, exact, sizeof exact, date, sizeof date) == MODEM_EBIG);
+    // A refusal still carries the server's Date (the box uses it to see its own clock is off).
+    fake.status = 403; fake.body = "{\"error\":\"stale\"}";
+    date[0] = 'z';
+    CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, reply, sizeof reply, date, sizeof date) == 403);
+    CHECK(std::string(date) == "Wed, 25 Nov 2026 06:00:00 GMT");
+    CHECK(std::string(reply) == fake.body);
+    fake.status = 500;
+    CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, reply, sizeof reply, date, sizeof date) == 500);
+    CHECK(std::string(date) == "Wed, 25 Nov 2026 06:00:00 GMT");
+    fake.status = 200; fake.body = std::string(300, 'r');
     char shortDate[8];
     CHECK(m.postBatch("h", "[]", 2, keyHex.c_str(), 1, reply, sizeof reply, shortDate, sizeof shortDate) == 200);
     CHECK(strlen(shortDate) < sizeof shortDate);
@@ -676,7 +704,180 @@ static void cf_access_headers_only_with_cfid() {
   g_nvs["ps17/cfsec"] = "fake\"secret";                // a value that would break the AT string is refused
   CHECK(run(ud) == 200);
   CHECK(ud.find("CF-Access") == std::string::npos);
+  g_nvs["ps17/cfsec"] = "fake\\secret";               // so is a backslash
+  CHECK(run(ud) == 200);
+  CHECK(ud.find("CF-Access") == std::string::npos);
+  g_nvs["ps17/cfsec"] = "fake-secret-0123";
+  CHECK(run(ud) == 200);
+  CHECK(ud.find("CF-Access-Client-Secret: fake-secret-0123") != std::string::npos);
+  // Plain HTTP never carries the Access token, even with both keys in NVS.
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    m.configureLink(false);
+    CHECK(m.postBatch("h", "[]", 2, key, 1795586400u, reply, sizeof reply, date, sizeof date) == 200);
+    std::string plain = userdataOf(port);
+    CHECK(plain.rfind("AT+HTTPPARA=\"USERDATA\",\"X-Sig: 1795586400.", 0) == 0);
+    CHECK(plain.find("CF-Access") == std::string::npos);
+    bool leaked = false;
+    for (auto &l : port.sent) if (l.find("fake-secret") != std::string::npos || l.find("fake-id") != std::string::npos) leaked = true;
+    CHECK(!leaked && port.data.find("fake-secret") == std::string::npos);
+    m.configureLink(true);                              // back on TLS, the token returns
+    port.sent.clear();
+    CHECK(m.postBatch("h", "[]", 2, key, 1795586400u, reply, sizeof reply, date, sizeof date) == 200);
+    CHECK(userdataOf(port).find("CF-Access-Client-Id: fake-id.access") != std::string::npos);
+  }
   g_nvs.clear();
+}
+
+static void denied_cut_once_per_episode() {
+  beginCase("denied_cut_once_per_episode");
+  FakeOps ops; ModemCtl c; modemCtlInit(c, &ops, 4);
+  ops.st = LINK_DENIED;
+  uint32_t t = 0;
+  auto cuts = [&] { int n = 0; for (auto &x : ops.log) if (x.rfind("cut:", 0) == 0) n++; return n; };
+  modemEnsureUp(c, t);
+  for (int q = 1; q <= 4; q++) { t += STEP; modemEnsureUp(c, t); }   // up to the first retry (60 min)
+  CHECK(cuts() == 0);                                 // no cut before a retry has failed
+  for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }   // 6 more hours denied
+  CHECK(cuts() == 1 && c.steps[MS_POWERCUT] == 1);
+  CHECK(c.steps[MS_RESYNC] == 8);                     // the hourly cadence is unchanged by the cut
+  CHECK(c.steps[MS_CFUN] == 0 && c.steps[MS_PWRKEY] == 0 && c.steps[MS_RESTART] == 0);
+  CHECK(c.next == MS_CFUN);                           // the ladder's place is kept
+  // A modem that no longer answers AT still gets the supply cut, without CPOF.
+  ops.st = LINK_UP; t += MIN; CHECK(modemEnsureUp(c, t));
+  ops.st = LINK_DENIED; ops.atAnswers = false; ops.log.clear();
+  for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }
+  CHECK(c.denied == 2 && cuts() == 1 && c.steps[MS_POWERCUT] == 2);
+  CHECK(ops.joined().find("cpof") == std::string::npos);
+  // An episode broken by a search, then denied again, is a new episode with its own one cut.
+  ops.st = LINK_SEARCHING; t += STEP; modemEnsureUp(c, t);
+  ops.st = LINK_DENIED; ops.log.clear();
+  for (int q = 0; q < 24; q++) { t += STEP; modemEnsureUp(c, t); }
+  CHECK(c.denied == 3 && cuts() == 1);
+}
+
+static void link_up_transport_failures_feed_ladder() {
+  beginCase("link_up_transport_failures_feed_ladder");
+  FakeOps ops; ModemCtl c; modemCtlInit(c, &ops, 4);
+  ops.st = LINK_UP;
+  uint32_t t = 0;
+  CHECK(modemEnsureUp(c, t));
+  modemNoteHttp(c, MODEM_EFAIL); modemNoteHttp(c, 715);
+  t += MIN; CHECK(modemEnsureUp(c, t));
+  CHECK(total(c) == 0);                               // two failures are not yet a fault
+  modemNoteHttp(c, 200);                              // an HTTP status: the path works, the streak resets
+  modemNoteHttp(c, MODEM_EFAIL); modemNoteHttp(c, 715);
+  t += MIN; CHECK(modemEnsureUp(c, t));
+  CHECK(total(c) == 0);
+  modemNoteHttp(c, MODEM_EFAIL);                      // the third in a row
+  t += MIN; uint32_t t3 = t;
+  CHECK(modemEnsureUp(c, t));                         // still true: the next post is the proof of recovery
+  CHECK(ops.joined() == "resync" && c.nopdp == 1);
+  modemNoteHttp(c, 715);
+  t += MIN; modemEnsureUp(c, t);
+  CHECK(total(c) == 1);                               // one rung per spacing, as for any fault
+  modemNoteHttp(c, MODEM_EFAIL);
+  modemEnsureUp(c, t3 + STEP);
+  CHECK(ops.joined() == "resync,cfun" && c.nopdp == 1);
+  modemNoteHttp(c, 503);                              // any HTTP status ends it
+  CHECK(modemEnsureUp(c, t3 + STEP + MIN));
+  CHECK(c.next == MS_RESYNC && c.spacingMs == STEP);
+  modemEnsureUp(c, t3 + 3 * STEP);
+  CHECK(total(c) == 2);
+  // A reply too big for the buffer is still an HTTP answer. Local refusals (nothing was sent) neither
+  // count nor reset.
+  for (int i = 0; i < 3; i++) modemNoteHttp(c, MODEM_EFAIL);
+  modemNoteHttp(c, MODEM_EBIG);
+  modemNoteHttp(c, MODEM_EFAIL); modemNoteHttp(c, 715);
+  for (int s : {MODEM_EKEY, MODEM_ETOOBIG, MODEM_ELONG}) modemNoteHttp(c, s);
+  CHECK(modemEnsureUp(c, t3 + 4 * STEP));
+  CHECK(total(c) == 2);
+  // A stuck PDP shows first as DNS failures: they count (after their own fallback at 2).
+  modemNoteHttp(c, 713);
+  CHECK(modemEnsureUp(c, t3 + 4 * STEP + MIN));
+  CHECK(total(c) == 3 && c.nopdp == 2 && c.dnsfb == 0);   // one DNS error: its fallback is not due yet
+  // A new attach starts a new count.
+  ops.st = LINK_SEARCHING; modemEnsureUp(c, t3 + 5 * STEP);
+  ops.st = LINK_UP; CHECK(modemEnsureUp(c, t3 + 5 * STEP + MIN));
+  uint16_t before = total(c);
+  modemNoteHttp(c, MODEM_EFAIL); modemNoteHttp(c, MODEM_EFAIL);
+  CHECK(modemEnsureUp(c, t3 + 7 * STEP));
+  CHECK(total(c) == before);
+  // ModemCtl survives a restart; the streak does not.
+  for (int i = 0; i < 3; i++) modemNoteHttp(c, MODEM_EFAIL);
+  modemCtlResume(c, &ops, 4);
+  before = total(c);
+  CHECK(modemEnsureUp(c, 5000));
+  CHECK(total(c) == before);
+}
+
+static std::vector<unsigned long> g_feeds;
+static void feedRec() { g_feeds.push_back(g_ms); }
+/* The longest stretch in [t0, t1] with no hook call. */
+static unsigned long feedGap(unsigned long t0, unsigned long t1) {
+  unsigned long prev = t0, gap = 0;
+  for (unsigned long f : g_feeds) if (f >= t0 && f <= t1) { if (f - prev > gap) gap = f - prev; prev = f; }
+  if (t1 - prev > gap) gap = t1 - prev;
+  return gap;
+}
+
+static void watchdog_fed_during_long_waits() {
+  beginCase("watchdog_fed_during_long_waits");
+  g_tick = nullptr; g_nvs.clear(); g_feeds.clear(); g_ms = 200000;
+  modemSetFeedHook(feedRec);
+  HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+  ModemLinkOps hw(m);
+  char key[65]; memset(key, 'c', 64); key[64] = 0;
+  char reply[32], date[32];
+  // HTTPACTION accepted, its result never comes: the full 90 s wait.
+  port.onLine = [&](const std::string &l) {
+    if (l.rfind("AT+HTTPDATA=", 0) == 0) {
+      port.reply("\r\nDOWNLOAD\r\n");
+      port.dataLeft = (size_t)atoi(l.c_str() + 12);
+      port.onDataDone = [&] { port.reply("\r\nOK\r\n"); };
+    } else port.reply("\r\nOK\r\n");
+  };
+  unsigned long t0 = g_ms;
+  CHECK(m.postBatch("h", "[]", 2, key, 1, reply, sizeof reply, date, sizeof date) == MODEM_EFAIL);
+  CHECK(g_ms - t0 >= 90000);                          // the timeout itself is kept
+  CHECK(feedGap(t0, g_ms) <= 2000);
+  // AT+COPS=0 that never answers: 60 s.
+  port.onLine = [&](const std::string &l) { if (l != "AT+COPS=0") port.reply("\r\nOK\r\n"); };
+  t0 = g_ms;
+  hw.resync();
+  CHECK(g_ms - t0 >= 60000);
+  CHECK(feedGap(t0, g_ms) <= 2000);
+  // Registered, no PDP, CGATT and CGACT both silent: the whole NOPDP path.
+  port.onLine = [&](const std::string &l) {
+    if (l == "AT+CEREG?") port.reply("\r\n+CEREG: 0,1\r\n\r\nOK\r\n");
+    else if (l == "AT+CGACT?") port.reply("\r\n+CGACT: 1,0\r\n\r\nOK\r\n");
+    else if (l == "AT+CGATT=1" || l == "AT+CGACT=1,1") {}
+    else port.reply("\r\nOK\r\n");
+  };
+  t0 = g_ms;
+  CHECK(hw.check() == LINK_NOPDP);
+  CHECK(g_ms - t0 >= 50000);
+  CHECK(feedGap(t0, g_ms) <= 2000);
+  // Every other rung, against a silent modem.
+  port.onLine = nullptr;
+  t0 = g_ms;
+  hw.cfunCycle();
+  hw.pwrkey();
+  hw.powerCut(5000);
+  hw.cpof();
+  modemCleanCut(hw, 5000);
+  hw.restart();
+  m.sync(3);
+  CHECK(g_ms - t0 >= 40000);
+  CHECK(feedGap(t0, g_ms) <= 2000);
+  // No hook: nothing is called and nothing breaks.
+  modemSetFeedHook(nullptr);
+  size_t before = g_feeds.size();
+  t0 = g_ms;
+  CHECK(m.command("AT", 3000) == MODEM_AT_TIMEOUT);
+  hw.pwrkey();
+  CHECK(g_feeds.size() == before && g_ms - t0 >= 3000);
 }
 
 int main() {
@@ -699,6 +900,9 @@ int main() {
   sleep_allowed_dtr();
   post_signs_send_time();
   cf_access_headers_only_with_cfid();
+  denied_cut_once_per_episode();
+  link_up_transport_failures_feed_ladder();
+  watchdog_fed_during_long_waits();
   printf("\nmodem: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
