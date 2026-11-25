@@ -1,0 +1,120 @@
+{
+  "id": "ota-no-offer-settings-ota_enabled-0",
+  "kind": "http",
+  "description": "The Pi's current signed settings for this device carry ota_enabled=0: no offer, release untouched",
+  "task": 7,
+  "spec": "design 8.4",
+  "now": 1795586400,
+  "device": "TEST-BOX-1",
+  "signed_with": "TEST-BOX-1@2",
+  "sig_check": "valid",
+  "state": {
+    "env": {
+      "OTA_ENABLED": "1"
+    },
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 5,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ],
+      "settings_log": [
+        {
+          "device_id": "TEST-BOX-1",
+          "seq": 5,
+          "values": {
+            "i": 300,
+            "u": 900,
+            "b": 12,
+            "ct": "630,735,840",
+            "ce": 0,
+            "cg": 4,
+            "hr": 95,
+            "hm": 30,
+            "s1": 12000,
+            "s2": 11800,
+            "s3": 11500,
+            "ota_enabled": 0
+          },
+          "reason": "test",
+          "signed_at": {
+            "$ts": 1795582800
+          }
+        }
+      ]
+    },
+    "releases": [
+      {
+        "fw": "1.7.1",
+        "min": "1.7.0",
+        "size": 25,
+        "sha256": "05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e",
+        "seq": 7,
+        "exp": 1798178400,
+        "stage": "canary",
+        "key": "k1",
+        "manifest_body": "fw=1.7.1;min=1.7.0;size=25;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=7;exp=1798178400;hw=phytoplex-a-wroom32d",
+        "manifest_sig": "dff44522651e9170e1764ebc17a8d9c871e3b5e008c278781f1f7586c70506d8904d9c1009acee1d70b12cd3b908ed60a54d26c4fa0b3e81f4bf3349e7cd6de6",
+        "image_b64": "VEVTVC1GSVJNV0FSRS1JTUFHRS0xLjcuMQ=="
+      }
+    ]
+  },
+  "setup": [],
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/sensors/readings/batch",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Sig": "1795586400.898dab8a8aeb44526747b39bd9516bd842f3727a982d7fec151b5593b0ca7ded"
+    },
+    "body": "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795584060,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]"
+  },
+  "expect": {
+    "status": 200,
+    "json_absent": [
+      "ota"
+    ],
+    "releases": [
+      {
+        "fw": "1.7.1",
+        "stage": "canary"
+      }
+    ],
+    "headers": [
+      "Date"
+    ]
+  }
+}

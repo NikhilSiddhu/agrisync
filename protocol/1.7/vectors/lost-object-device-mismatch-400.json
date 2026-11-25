@@ -2,7 +2,7 @@
   "id": "lost-object-device-mismatch-400",
   "kind": "http",
   "description": "A reading whose device_id differs from the body's device_id: 400, nothing stored",
-  "task": 4,
+  "task": 3,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

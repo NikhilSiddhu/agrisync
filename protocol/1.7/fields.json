@@ -243,7 +243,19 @@
       "min": null,
       "max": null,
       "nullable": true,
-      "owner": "supervisor"
+      "owner": "supervisor",
+      "enum": [
+        "poweron",
+        "brownout",
+        "panic",
+        "watchdog",
+        "software",
+        "deepsleep",
+        "external",
+        "other",
+        "ota"
+      ],
+      "doc": "reset reason. 'poweron' is exactly the power-on value; an unknown value is flagged reset:enum and stored"
     },
     "core": {
       "type": "str",

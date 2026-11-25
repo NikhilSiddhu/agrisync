@@ -1,7 +1,7 @@
 {
   "id": "photo-good",
   "kind": "http",
-  "description": "A signed base64 JPEG with exposure fields: stored",
+  "description": "A signed base64 JPEG with exposure fields: stored, and the exposure fields are kept on the photo doc",
   "task": 9,
   "spec": "design 7.7",
   "now": 1795586400,
@@ -73,7 +73,11 @@
           {
             "device_id": "TEST-BOX-1",
             "name": "img_00062_000004.jpg",
-            "sha256": "429a0ca27b3067f1739ba9f41cc8ed2f530f44e6459e2a12ecc1e3fe44cdc6d3"
+            "sha256": "429a0ca27b3067f1739ba9f41cc8ed2f530f44e6459e2a12ecc1e3fe44cdc6d3",
+            "aec": 300,
+            "agc": 4,
+            "mean": 118,
+            "psram": 1
           }
         ]
       }

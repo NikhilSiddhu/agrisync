@@ -2,7 +2,7 @@
   "id": "lost-nine-ranges-400",
   "kind": "http",
   "description": "Nine ranges: more than the 8 allowed, 400",
-  "task": 4,
+  "task": 3,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

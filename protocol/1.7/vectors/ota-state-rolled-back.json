@@ -1,7 +1,7 @@
 {
   "id": "ota-state-rolled-back",
   "kind": "http",
-  "description": "rolled_back:1.7.1 is an alert, not a halt: the offer stands",
+  "description": "rolled_back:1.7.1 means the box refused or reverted the image: the release is halted at once, no offer",
   "task": 7,
   "spec": "design 8.4",
   "now": 1795586400,
@@ -26,7 +26,7 @@
             "seq": 0
           },
           "ack_through": 0,
-          "settings_seq": 0,
+          "settings_seq": 5,
           "settings_applied_seq": 0,
           "replays": 0
         },
@@ -49,6 +49,30 @@
         {
           "_id": "esp32-legacy-01",
           "protocol": "1.x"
+        }
+      ],
+      "settings_log": [
+        {
+          "device_id": "TEST-BOX-1",
+          "seq": 5,
+          "values": {
+            "i": 300,
+            "u": 900,
+            "b": 12,
+            "ct": "630,735,840",
+            "ce": 0,
+            "cg": 4,
+            "hr": 95,
+            "hm": 30,
+            "s1": 12000,
+            "s2": 11800,
+            "s3": 11500,
+            "ota_enabled": 1
+          },
+          "reason": "test",
+          "signed_at": {
+            "$ts": 1795582800
+          }
         }
       ]
     },
@@ -80,19 +104,13 @@
   },
   "expect": {
     "status": 200,
-    "json": {
-      "ota": {
-        "body": "fw=1.7.1;min=1.7.0;size=25;sha256=05e6034f87eea9efdcb865d73324b4b9bd014b227cee75ddf2cac8deb001179e;seq=7;exp=1798178400;hw=phytoplex-a-wroom32d",
-        "key": "k1",
-        "sig": {
-          "$verifies_body_with": "ota-k1.pub.pem"
-        }
-      }
-    },
+    "json_absent": [
+      "ota"
+    ],
     "releases": [
       {
         "fw": "1.7.1",
-        "stage": "canary"
+        "stage": "halted"
       }
     ],
     "headers": [

@@ -1,0 +1,24 @@
+{
+  "id": "settings-refuse-s2-s3-gap-under-200",
+  "kind": "settings_sign",
+  "description": "s2 - s3 = 150 mV: refused, nothing signed",
+  "task": 6,
+  "spec": "design 7.4; plan 6 signer guards",
+  "values": {
+    "i": 300,
+    "u": 900,
+    "b": 12,
+    "ct": "630,735,840",
+    "ce": 0,
+    "cg": 4,
+    "hr": 95,
+    "hm": 30,
+    "s1": 12000,
+    "s2": 11800,
+    "s3": 11650,
+    "ota_enabled": 1
+  },
+  "seq": 6,
+  "last_seq": 5,
+  "expect": "refused"
+}

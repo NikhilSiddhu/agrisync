@@ -68,6 +68,7 @@ def test_settings_clamps_match_firmware_table():
     assert (s["hm"]["min"], s["hm"]["max"]) == (10, 120)
     assert s["ct"]["max_items"] == 4
     assert (s["s1"]["min"], s["s2"]["min"], s["s3"]["min"]) == (11800, 11600, 11300)
+    assert (s["s1"]["max"], s["s2"]["max"], s["s3"]["max"]) == (14000, 14000, 14000)
     assert (s["ota_enabled"]["min"], s["ota_enabled"]["max"]) == (0, 1)
     assert set(s) == set(registry.settings_order())
 
@@ -76,6 +77,8 @@ def test_enums_and_humidity_ceiling():
     f = registry.fields()
     assert f["ts_src"]["enum"] == ["none", "cntp", "nitz", "date"]
     assert f["tq"]["enum"] == ["synced", "holdover", "none", "stepped"]
+    assert f["reset"]["enum"] == ["poweron", "brownout", "panic", "watchdog", "software", "deepsleep",
+                                  "external", "other", "ota"]
     assert f["sht_rh_pct"]["max"] == f["humidity_pct"]["max"] == 105.0
 
 

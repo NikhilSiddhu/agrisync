@@ -23,15 +23,21 @@ from tests.box.harness import (KEY_DIR, PROTOCOL_DIR, TEST_ONLY_DIR, load_vector
 HTTP = [pytest.param(v, id=v["id"], marks=pending_mark(v)) for v in load_vectors({"http"})]
 KV = [pytest.param(v, id=v["id"]) for v in load_vectors({"kv"})]
 SIGN = [pytest.param(v, id=v["id"]) for v in load_vectors({"sign"})]
+SETTINGS_SIGN = [pytest.param(v, id=v["id"], marks=pending_mark(v)) for v in load_vectors({"settings_sign"})]
 ALL = load_vectors()
 
 
 # ---------------------------------------------------------------- replay
 
-def replay(client, vec):
+def replay(client, db, vec):
+    """Setup steps run first. A step with its own `expect` is checked like the main request;
+    any other must merely not be a 5xx."""
     for step in vec.get("setup") or []:
         resp = harness.send(client, step)
         assert resp.status_code < 500, f"setup step failed: {resp.status_code} {resp.data[:200]!r}"
+        if step.get("expect"):
+            problems = harness.check_response(resp, db, step["expect"])
+            assert not problems, "setup step: " + "; ".join(problems)
     return harness.send(client, vec["request"])
 
 
@@ -41,7 +47,7 @@ def test_http_vector(vec, vector_env):
         if key in (vec.get("state") or {}) or key in vec["expect"]:
             pytest.fail(f"the harness cannot yet load/check {key!r} (owned by Task {vec['task']})")
     client, db = vector_env(vec)
-    resp = replay(client, vec)
+    resp = replay(client, db, vec)
     problems = harness.check_response(resp, db, vec["expect"])
     assert not problems, "; ".join(problems)
 
@@ -61,6 +67,20 @@ def test_kv_vector(vec):
                 kv.decode(vec["body"])
         else:
             assert kv.decode(vec["body"]) == vec["expect"]
+
+
+@pytest.mark.parametrize("vec", SETTINGS_SIGN)
+def test_settings_sign_vector(vec):
+    """The signer contract (Task 6 builds `src.box.settings.sign_settings`): full values, the new seq and
+    the last signed seq in; `{"body", "sig"}` out, or ValueError when the box would clamp or the seq jumps."""
+    signer = importlib.import_module("src.box.settings").sign_settings
+    if vec["expect"] == "refused":
+        with pytest.raises(ValueError):
+            signer(vec["values"], seq=vec["seq"], last_seq=vec["last_seq"])
+        return
+    out = signer(vec["values"], seq=vec["seq"], last_seq=vec["last_seq"])
+    assert out["body"] == vec["expect_body"]
+    assert kv.verify_body((KEY_DIR / "settings.pub.pem").read_bytes(), out["body"], out["sig"])
 
 
 @pytest.mark.parametrize("vec", SIGN)
@@ -94,17 +114,24 @@ def test_at_least_40_vectors_and_every_design_17_2_case_is_present():
         "auth-unsynced-ts-zero-accepted", "auth-synced-window-edge-900", "clock-skew-401-then-ts0-accepted",
         "enum-unknown-tq-flagged-stored", "enum-unknown-ts-src-flagged-stored", "rh-overshoot-stored",
         "photo-same-name-different-bytes", "ota-chunk-served", "ota-chunk-wrong-path-signature-401",
-        "ota-halts-release-on-firmware-regression", "ota-halts-release-on-crash-loop",
+        "ota-halts-release-on-firmware-regression",
         "ota-offer-ignores-q_unacked", "ota-offer-without-optional-fields",
         "settings-reoffered-until-set_seq", "settings-not-reoffered-when-set_seq-current",
         "gap-stays-missing-without-lost", "lost-advances-ack", "lost-only-batch-empty-readings",
         "lost-above-high-water-400", "lost-object-device-mismatch-400", "lost-does-not-hide-stored",
         "lost-then-late-reading-stored", "restore-resend-from-then-lost-clears",
         "object-body-without-lost-400", "object-body-empty-lost-400",
+        # review 2
+        "ota-no-offer-settings-ota_enabled-0", "ota-no-offer-rssi-below-floor", "ota-offer-at-rssi-floor",
+        "ota-probation-trips-on-one-crash", "ota-probation-no-trip-on-ota-or-software-reset",
+        "ota-probation-trips-on-repeated-brownout", "ota-halts-when-firmware-unchanged-after-3-windows",
+        "enum-unknown-reset-flagged-stored", "settings-refuse-s1-above-14000", "settings-refuse-not-descending",
+        "ota-chunk-wrong-device-key-401", "ota-chunk-ts0-401", "ota-chunk-unknown-device-401",
     }
     # the void-gap inference was replaced by explicit `lost` declarations
     assert not {"ack-through-skips-void-gap-after-reboot", "ack-through-void-gap-inside-batch",
-                "restore-sends-resend-from-before-voiding", "ota-no-offer-buffer-full"} & ids
+                "restore-sends-resend-from-before-voiding", "ota-no-offer-buffer-full",
+                "ota-halts-release-on-crash-loop"} & ids
     assert required <= ids, sorted(required - ids)
 
 
@@ -124,6 +151,9 @@ def test_every_vector_has_the_required_shape():
             assert v["op"] in {"encode", "decode"}, v["id"]
         elif v["kind"] == "sign":
             assert {"pub", "body", "sig_hex", "expect"} <= set(v), v["id"]
+        elif v["kind"] == "settings_sign":
+            assert {"values", "seq", "last_seq", "expect"} <= set(v), v["id"]
+            assert v["expect"] in {"signed", "refused"} and (v["expect"] == "refused" or "expect_body" in v), v["id"]
         else:
             pytest.fail(f"unknown kind in {v['id']}")
 

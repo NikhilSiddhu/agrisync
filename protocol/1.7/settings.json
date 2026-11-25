@@ -20,7 +20,7 @@
       "min": 1,
       "max": 4294967295,
       "unit": "",
-      "doc": "settings sequence; equals the reply's settings.seq"
+      "doc": "settings sequence; equals the reply's settings.seq. A new seq is exactly the last signed seq + 1"
     },
     "i": {
       "type": "int",
@@ -90,26 +90,26 @@
     "s1": {
       "type": "int",
       "min": 11800,
-      "max": null,
+      "max": 14000,
       "unit": "mV",
       "default": 12000,
-      "doc": "load-shed step 1 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
+      "doc": "load-shed step 1 (mV). Firmware floor: s1 >= 11800, s2 >= 11600, s3 >= 11300; ceiling 14000. The steps must descend by at least 200 mV (s1 - s2 >= 200, s2 - s3 >= 200): the box checks the merged set and clamps otherwise, so the Pi signer refuses such a body"
     },
     "s2": {
       "type": "int",
       "min": 11600,
-      "max": null,
+      "max": 14000,
       "unit": "mV",
       "default": 11800,
-      "doc": "load-shed step 2 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
+      "doc": "load-shed step 2 (mV). Firmware floor: s1 >= 11800, s2 >= 11600, s3 >= 11300; ceiling 14000. The steps must descend by at least 200 mV (s1 - s2 >= 200, s2 - s3 >= 200): the box checks the merged set and clamps otherwise, so the Pi signer refuses such a body"
     },
     "s3": {
       "type": "int",
       "min": 11300,
-      "max": null,
+      "max": 14000,
       "unit": "mV",
       "default": 11500,
-      "doc": "load-shed step 3 (firmware sets a hard floor only: s1 >= 11800, s2 >= 11600, s3 >= 11300; no upper clamp is specified)"
+      "doc": "load-shed step 3 (mV). Firmware floor: s1 >= 11800, s2 >= 11600, s3 >= 11300; ceiling 14000. The steps must descend by at least 200 mV (s1 - s2 >= 200, s2 - s3 >= 200): the box checks the merged set and clamps otherwise, so the Pi signer refuses such a body"
     },
     "ota_enabled": {
       "type": "int",

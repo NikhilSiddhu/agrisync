@@ -54,9 +54,9 @@
   "setup": [],
   "request": {
     "method": "GET",
-    "path": "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9",
+    "path": "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9&device=TEST-BOX-1",
     "headers": {
-      "X-Sig": "1795586400.80e8a00436ed0921af8099b3d9eba2fce1946dfe2d3ca18b17499b81ab6853f3"
+      "X-Sig": "1795586400.670601a80eca991d5f6b694dc51a2a303dc9542e12894a1ecaf17c6d5081ae75"
     },
     "body": ""
   },

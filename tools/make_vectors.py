@@ -54,7 +54,13 @@ DONE_TASKS = set()
 # the first task after which it passes, so no task meets a surprise XPASS. Checked by
 # running every vector against a server with Task 3's auth stubbed in.
 PASSES_AFTER = {"batch-partial-overlap": 3, "crash-none-no-doc": 3,
-                "reply-settings-absent-when-applied": 3, "settings-not-reoffered-when-set_seq-current": 3}
+                "reply-settings-absent-when-applied": 3, "settings-not-reoffered-when-set_seq-current": 3,
+                # the legacy handler already answers these shape errors once auth passes (Task 3
+                # makes the device id come from the object body's top-level device_id)
+                **{vid: 3 for vid in (
+                    "batch-oversized-33", "lost-malformed-range-400", "lost-nine-ranges-400",
+                    "lost-zero-seq-400", "lost-non-integer-400", "object-body-without-lost-400",
+                    "object-body-empty-lost-400", "lost-object-device-mismatch-400")}}
 
 
 def task_of(group, task=None):
@@ -210,8 +216,9 @@ class Builder:
         """The object form of a /batch body: the only one that can declare lost seqs."""
         return self.req(compact({"device_id": device, "readings": readings, "lost": lost}), **kw)
 
-    def chunk_get(self, version, off, length, **kw):
-        path = f"/api/v1/firmware/chunk?v={version}&off={off}&len={length}"
+    def chunk_get(self, version, off, length, device="TEST-BOX-1", **kw):
+        """A 1.7 GET: `&device=<id>` is the last query parameter, inside the signed path+query."""
+        path = f"/api/v1/firmware/chunk?v={version}&off={off}&len={length}&device={device}"
         return self.req("", path=path, method="GET", **kw)
 
     @staticmethod
@@ -258,6 +265,15 @@ class Builder:
     def add_kv(self, vid, desc, spec, **fields):
         self.vectors.append({"id": vid, "kind": "kv", "description": desc, "task": task_of("kv"),
                              "spec": spec, **fields})
+
+    def add_settings_sign(self, vid, desc, values, seq, last_seq, expect_body=None):
+        """The settings signer given full `values` for `seq` after `last_seq`: it either returns the
+        signed body or refuses (raises ValueError, signs nothing). Owned by Task 6."""
+        self.vectors.append({
+            "id": vid, "kind": "settings_sign", "description": desc, "task": task_of("settings"),
+            "spec": "design 7.4; plan 6 signer guards", "values": values, "seq": seq, "last_seq": last_seq,
+            "expect": "signed" if expect_body else "refused",
+            **({"expect_body": expect_body} if expect_body else {})})
 
     def add_sign(self, vid, desc, label, body, sig_hex, expect, verify_with=None):
         self.vectors.append({
@@ -446,7 +462,8 @@ def build(b: Builder):
                "A synced send an hour off is 401 clock_skew (with a Date header); the box then drops to tq none "
                "and signs with ts 0: the same reading is accepted",
                "design 7.2", b.batch([rd(1, tq="none")], ts=0), {"status": 200, "json": ok_json},
-               setup=[b.batch([rd(1)], ts=NOW - 3600)])
+               setup=[{**b.batch([rd(1)], ts=NOW - 3600),
+                       "expect": {"status": 401, "json": {"error": "clock_skew"}, "headers": ["Date"]}}])
     b.add_http("auth-unsynced-outside-window-accepted", "auth",
                "tq none: the box has no clock, so the window does not apply (two days off)", "design 7.2",
                b.batch([rd(1, tq="none")], ts=NOW - 2 * DAY), {"status": 200, "json": ok_json})
@@ -543,6 +560,11 @@ def build(b: Builder):
            [rd(1, ts_src="gps")], {"stored": 1, "quarantined": 0},
            {**stored_has(1, {"seq": 1, "$flags": ["ts_src:enum"]}), "quarantine": {"count": 0}},
            spec="firmware plan 4")
+    ingest("enum-unknown-reset-flagged-stored",
+           "reset is poweron|brownout|panic|watchdog|software|deepsleep|external|other|ota; any other value is "
+           "flagged reset:enum, never quarantined",
+           [rd(1, reset="mystery")], {"stored": 1, "quarantined": 0},
+           {**stored_has(1, {"seq": 1, "$flags": ["reset:enum"]}), "quarantine": {"count": 0}}, spec="firmware plan 4")
     ingest("rh-overshoot-stored", "Humidity up to 105% is a real sensor overshoot: stored (and flagged censored)",
            [rd(1, humidity_pct=104.2, sht_rh_pct=105.0)], {"stored": 1, "quarantined": 0},
            stored_has(1, {"seq": 1, "$flags": ["humidity_pct:censored"]}), spec="firmware plan 4")
@@ -687,8 +709,9 @@ def build(b: Builder):
         b.add_http(vid, "settings", desc, "design 7.4", b.batch(readings),
                    {"status": 200, "json_absent": ["settings"]}, state=b.state(box1=box1, collections=collections))
 
-    def log(hours, seq=5):
-        return {"settings_log": [{"device_id": "TEST-BOX-1", "seq": seq, "values": dict(SETTINGS_DEFAULTS),
+    def log(hours, seq=5, **values):
+        return {"settings_log": [{"device_id": "TEST-BOX-1", "seq": seq,
+                                  "values": {**SETTINGS_DEFAULTS, **values},
                                   "reason": "test", "signed_at": {"$ts": NOW - hours * 3600}}]}
 
     settings_vec("reply-settings-first", "A new device gets seq 1 with the defaults", settings_body(1), 1)
@@ -711,6 +734,22 @@ def build(b: Builder):
                     "The box now reports set_seq 6: nothing more to offer",
                     {"settings_seq": 6, "settings_applied_seq": 6}, log(1, seq=6), [rd(1, set_seq=6)])
 
+    # The signer guards: the full key set is always signed; a body the box would clamp is never signed.
+    top = {**SETTINGS_DEFAULTS, "s1": 14000, "s2": 13800, "s3": 13600}
+    b.add_settings_sign("settings-sign-accepts-14000-and-200mv-steps",
+                        "s1 at the 14000 mV ceiling with steps exactly 200 mV apart is signed, full key set, "
+                        "seq = last + 1", top, 6, 5, expect_body=settings_body(6, **top))
+    b.add_settings_sign("settings-refuse-s1-above-14000", "s1 = 14001 mV is above the ceiling: refused, nothing signed",
+                        {**SETTINGS_DEFAULTS, "s1": 14001}, 6, 5)
+    b.add_settings_sign("settings-refuse-not-descending",
+                        "s1 - s2 = 100 mV (steps must descend by at least 200): refused, nothing signed",
+                        {**SETTINGS_DEFAULTS, "s1": 12000, "s2": 11900}, 6, 5)
+    b.add_settings_sign("settings-refuse-s2-s3-gap-under-200",
+                        "s2 - s3 = 150 mV: refused, nothing signed",
+                        {**SETTINGS_DEFAULTS, "s2": 11800, "s3": 11650}, 6, 5)
+    b.add_settings_sign("settings-refuse-seq-jump", "A new seq is exactly last + 1: seq 8 after 5 is refused",
+                        dict(SETTINGS_DEFAULTS), 8, 5)
+
     # ---------------- OTA (Task 7)
     # The Pi decides from what the box sends: firmware, reset, up_s, battery_v, power_state,
     # sampled_at. It never reads q_unacked or ota_state (alerts only); the box gates itself.
@@ -719,7 +758,14 @@ def build(b: Builder):
     halted = [{"fw": "1.7.1", "stage": "halted"}]
     live = [{"fw": "1.7.1", "stage": "canary"}]
 
-    def ota(vid, desc, readings, offered, now=NOW, rel=None, env=None, releases_expect=None, setup=()):
+    # The offer gate includes the Pi's current signed settings for the device carrying ota_enabled=1.
+    # Every offer vector seeds that explicitly (settings seq 5, ota_enabled 1). The box has applied
+    # none of it (settings_applied_seq 0): set_seq is not a gate, so the offer is made regardless.
+    ota_box = {"settings_seq": 5, "settings_applied_seq": 0}
+
+    def ota(vid, desc, readings, offered, now=NOW, rel=None, env=None, releases_expect=None, setup=(),
+            settings_log=None, collections=None):
+        cols = {**(settings_log or log(1, seq=5, ota_enabled=1)), **(collections or {})}
         exp = {"status": 200}
         if offered:
             exp["json"] = ota_json
@@ -728,7 +774,7 @@ def build(b: Builder):
         if releases_expect:
             exp["releases"] = releases_expect
         b.add_http(vid, "ota", desc, "design 8.4", b.batch(readings, ts=now), exp, now=now, setup=setup,
-                   state=b.state(env=env or ota_env, releases=[rel or release]))
+                   state=b.state(box1=ota_box, env=env or ota_env, releases=[rel or release], collections=cols))
 
     ota("reply-ota-offer", "Canary release, box in window, battery fine: the manifest is offered",
         [rd(1)], True)
@@ -748,30 +794,69 @@ def build(b: Builder):
         [bare], True)
     ota("ota-state-ok", "ok:1.7.1 from a box now on 1.7.1: stored, nothing more on offer",
         [rd(1, firmware="1.7.1", ota_state="ok:1.7.1")], False, releases_expect=live)
-    ota("ota-state-rolled-back", "rolled_back:1.7.1 is an alert, not a halt: the offer stands",
-        [rd(1, ota_state="rolled_back:1.7.1")], True, releases_expect=live)
-    for step in ("begin", "chunk", "fetch", "write", "end", "sha", "sig"):
+    ota("ota-state-rolled-back",
+        "rolled_back:1.7.1 means the box refused or reverted the image: the release is halted at once, no offer",
+        [rd(1, ota_state="rolled_back:1.7.1")], False, releases_expect=halted)
+    for step in ("sha", "sig"):
+        ota(f"ota-state-fail-{step}",
+            f"fail:{step}:1.7.1 means the image or manifest is bad: the release is halted at once, no offer",
+            [rd(1, ota_state=f"fail:{step}:1.7.1")], False, releases_expect=halted)
+    for step in ("begin", "chunk", "fetch", "write", "end"):
         ota(f"ota-state-fail-{step}", f"fail:{step}:1.7.1 is an alert only: the offer stands",
             [rd(1, ota_state=f"fail:{step}:1.7.1")], True, releases_expect=live)
+    ota("ota-no-offer-settings-ota_enabled-0",
+        "The Pi's current signed settings for this device carry ota_enabled=0: no offer, release untouched",
+        [rd(1)], False, releases_expect=live, settings_log=log(1, seq=5, ota_enabled=0))
+    ota("ota-no-offer-rssi-below-floor", "rssi -100 dBm is under the -93 dBm floor (OTA_MIN_RSSI_DBM)",
+        [rd(1, rssi=-100)], False)
+    ota("ota-offer-at-rssi-floor", "rssi -93 dBm is at the floor: still offered", [rd(1, rssi=-93)], True)
+
+    # Release health. A box that installed 1.7.1 resets with reason "ota"; that and "software" never
+    # count against the release.
+    install = [b.batch([rd(1, boot=7)]), b.batch([rd(2, boot=8, firmware="1.7.1", reset="ota")])]
     ota("ota-halts-release-on-firmware-regression",
-        "The box ran 1.7.1 and now reports 1.7.0 after a reboot: it rolled back, so the release is halted",
-        [rd(3, boot=9, reset="software")], False, releases_expect=halted,
-        setup=[b.batch([rd(1, boot=7)]), b.batch([rd(2, boot=8, firmware="1.7.1", reset="software")])])
-    ota("ota-halts-release-on-crash-loop",
-        "Three panic resets in a row after installing 1.7.1 (a placeholder threshold, Task 7 confirms): halted",
-        [rd(5, boot=11, firmware="1.7.1", reset="panic")], False, releases_expect=halted,
-        setup=[b.batch([rd(1, boot=7)]), b.batch([rd(2, boot=8, firmware="1.7.1", reset="software")]),
-               b.batch([rd(3, boot=9, firmware="1.7.1", reset="panic")]),
-               b.batch([rd(4, boot=10, firmware="1.7.1", reset="panic")])])
-    chunk_path = "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9"
+        "The box ran 1.7.1 and now reports 1.7.0 after a non-power-on reset: it rolled back, so the release is halted",
+        [rd(3, boot=9, reset="software")], False, releases_expect=halted, setup=install)
+    ota("ota-halts-when-firmware-unchanged-after-3-windows",
+        "Offered in each of the last 3 daily windows and the box still runs 1.7.0: the install is not happening, "
+        "so the release is halted",
+        [rd(1)], False, releases_expect=halted,
+        collections={"ota_attempts": [
+            {"device": "TEST-BOX-1", "release": "1.7.1", "offered_at": NOW - n * DAY, "progress": None,
+             "result": None, "verdict": None} for n in (3, 2, 1)]})
+    ota("ota-probation-trips-on-one-crash",
+        "Probation (72 h after the install) trips on any panic reset: the release is halted",
+        [rd(3, boot=9, firmware="1.7.1", reset="panic")], False, releases_expect=halted, setup=install)
+    ota("ota-probation-trips-on-repeated-brownout",
+        "Two brownout resets in probation while battery_v stays at or above 12.0 V: halted",
+        [rd(4, boot=10, firmware="1.7.1", reset="brownout")], False, releases_expect=halted,
+        setup=install + [b.batch([rd(3, boot=9, firmware="1.7.1", reset="brownout")])])
+    ota("ota-probation-no-trip-on-ota-or-software-reset",
+        "A reset reason of ota or software never trips probation: the release stays live",
+        [rd(4, boot=10, firmware="1.7.1", reset="software")], False, releases_expect=live,
+        setup=install + [b.batch([rd(3, boot=9, firmware="1.7.1", reset="ota")])])
+    chunk_path = "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9&device=TEST-BOX-1"
     b.add_http("ota-chunk-served", "ota",
                "A signed chunk GET (path and query signed) returns that slice of the image, base64",
                "design 8.3", b.chunk_get("1.7.1", 5, 9),
                {"status": 200, "text": base64.b64encode(OTA_IMAGE[5:14]).decode()},
-               state=b.state(env=ota_env, releases=[release]))
+               state=b.state(box1=ota_box, env=ota_env, releases=[release],
+                             collections=log(1, seq=5, ota_enabled=1)))
     b.add_http("ota-chunk-wrong-path-signature-401", "auth",
                "A chunk GET whose signature was made for another path (off=0): 401", "design 7.2",
                b.chunk_get("1.7.1", 5, 9, sig_body=chunk_path.replace("off=5", "off=0")),
+               {"status": 401, "json": {"error": "unauthorized"}})
+    b.add_http("ota-chunk-wrong-device-key-401", "auth",
+               "A chunk GET naming TEST-BOX-1 but signed with TEST-BOX-2's key: only the named device's key is "
+               "checked, 401", "design 7.2", b.chunk_get("1.7.1", 5, 9, label="TEST-BOX-2@1"),
+               {"status": 401, "json": {"error": "unauthorized"}})
+    b.add_http("ota-chunk-ts0-401",
+               "auth", "A chunk GET signed with send time 0: a GET always carries a clock, so the +/-900 s window "
+               "applies even to ts 0 and it is refused", "design 7.2",
+               b.chunk_get("1.7.1", 5, 9, ts=0), {"status": 401})
+    b.add_http("ota-chunk-unknown-device-401", "auth",
+               "A chunk GET naming a device the server does not know (TEST-BOX-9): 401", "design 7.2",
+               b.chunk_get("1.7.1", 5, 9, device="TEST-BOX-9", label="TEST-BOX-9@1"),
                {"status": 401, "json": {"error": "unauthorized"}})
 
     # ---------------- crash (Task 8)
@@ -789,8 +874,9 @@ def build(b: Builder):
     sha1 = hashlib.sha256(JPEG1).hexdigest()
     sha2 = hashlib.sha256(JPEG2).hexdigest()
     good = photo_request(b, JPEG1)
-    photo_doc = {"device_id": "TEST-BOX-1", "name": "img_00062_000004.jpg", "sha256": sha1}
-    b.add_http("photo-good", "photo", "A signed base64 JPEG with exposure fields: stored", "design 7.7",
+    photo_doc = {"device_id": "TEST-BOX-1", "name": "img_00062_000004.jpg", "sha256": sha1,
+                 "aec": 300, "agc": 4, "mean": 118, "psram": 1}   # plan 9 doc shape; tries is a diagnostic
+    b.add_http("photo-good", "photo", "A signed base64 JPEG with exposure fields: stored, and the exposure fields are kept on the photo doc", "design 7.7",
                good, {"status": 201, "json": {"status": "stored"},
                       "db": {"photos": {"count": 1, "has": [photo_doc]}}})
     b.add_http("photo-same-bytes", "photo", "The same bytes under another name: already here", "design 7.7",

@@ -1,0 +1,24 @@
+{
+  "id": "settings-refuse-seq-jump",
+  "kind": "settings_sign",
+  "description": "A new seq is exactly last + 1: seq 8 after 5 is refused",
+  "task": 6,
+  "spec": "design 7.4; plan 6 signer guards",
+  "values": {
+    "i": 300,
+    "u": 900,
+    "b": 12,
+    "ct": "630,735,840",
+    "ce": 0,
+    "cg": 4,
+    "hr": 95,
+    "hm": 30,
+    "s1": 12000,
+    "s2": 11800,
+    "s3": 11500,
+    "ota_enabled": 1
+  },
+  "seq": 8,
+  "last_seq": 5,
+  "expect": "refused"
+}

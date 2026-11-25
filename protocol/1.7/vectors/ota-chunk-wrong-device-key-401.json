@@ -1,0 +1,72 @@
+{
+  "id": "ota-chunk-wrong-device-key-401",
+  "kind": "http",
+  "description": "A chunk GET naming TEST-BOX-1 but signed with TEST-BOX-2's key: only the named device's key is checked, 401",
+  "task": 3,
+  "spec": "design 7.2",
+  "now": 1795586400,
+  "device": "TEST-BOX-1",
+  "signed_with": "TEST-BOX-2@1",
+  "sig_check": "valid",
+  "state": {
+    "env": {},
+    "collections": {
+      "devices": [
+        {
+          "_id": "TEST-BOX-1",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-1",
+          "key_epoch": 2,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "TEST-BOX-2",
+          "protocol": "1.7",
+          "key_id": "TEST-BOX-2",
+          "key_epoch": 1,
+          "status": "active",
+          "seq_base": 0,
+          "high_water": {
+            "boot": 0,
+            "seq": 0
+          },
+          "ack_through": 0,
+          "settings_seq": 0,
+          "settings_applied_seq": 0,
+          "replays": 0
+        },
+        {
+          "_id": "esp32-legacy-01",
+          "protocol": "1.x"
+        }
+      ]
+    }
+  },
+  "setup": [],
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9&device=TEST-BOX-1",
+    "headers": {
+      "X-Sig": "1795586400.48f1407c35673933a31a728f11288e54577c074e739f170031b75946e4dc977c"
+    },
+    "body": ""
+  },
+  "expect": {
+    "status": 401,
+    "json": {
+      "error": "unauthorized"
+    },
+    "headers": [
+      "Date"
+    ]
+  }
+}

@@ -2,7 +2,7 @@
   "id": "lost-zero-seq-400",
   "kind": "http",
   "description": "A range starting at 0: seqs start at 1, 400",
-  "task": 4,
+  "task": 3,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

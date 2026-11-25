@@ -26,7 +26,7 @@
             "seq": 0
           },
           "ack_through": 0,
-          "settings_seq": 0,
+          "settings_seq": 5,
           "settings_applied_seq": 0,
           "replays": 0
         },
@@ -50,6 +50,30 @@
           "_id": "esp32-legacy-01",
           "protocol": "1.x"
         }
+      ],
+      "settings_log": [
+        {
+          "device_id": "TEST-BOX-1",
+          "seq": 5,
+          "values": {
+            "i": 300,
+            "u": 900,
+            "b": 12,
+            "ct": "630,735,840",
+            "ce": 0,
+            "cg": 4,
+            "hr": 95,
+            "hm": 30,
+            "s1": 12000,
+            "s2": 11800,
+            "s3": 11500,
+            "ota_enabled": 1
+          },
+          "reason": "test",
+          "signed_at": {
+            "$ts": 1795582800
+          }
+        }
       ]
     },
     "releases": [
@@ -71,9 +95,9 @@
   "setup": [],
   "request": {
     "method": "GET",
-    "path": "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9",
+    "path": "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9&device=TEST-BOX-1",
     "headers": {
-      "X-Sig": "1795586400.6d68fd42347f2fb172f6fe4db1dfd983db0ec0bcd60329ddd155045a1643c199"
+      "X-Sig": "1795586400.3edd6fa205dad279b0d3f9ae92777bee140260728d0b570c5b67f67ca21eab41"
     },
     "body": ""
   },
