@@ -554,8 +554,40 @@ static void queryEdge() {
   camPostQuery(s, guard, 20); CHECK((unsigned char)guard[20] == 0x5A && (unsigned char)guard[21] == 0x5A);
 }
 
+static void shot(size_t n) { F.log.clear(); F.script.clear(); F.next = 0; at(2000, frame("s.jpg", n)); }
+static void stepUp() {
+  beginCase("f_steps_back_up_bounded");
+  const size_t small = CAM_JPEG_MAX / 2 - 1, half = CAM_JPEG_MAX / 2;
+  // Climbs back: one oversize drops f to 7; three small OK frames in a row raise it to 8.
+  fresh(); shot(CAM_JPEG_MAX + 1); run(); CHECK(camFrame() == 7);
+  shot(small); CHECK(run() == CAM_OK); shot(small); run(); CHECK(camFrame() == 7);
+  shot(small); run(); CHECK(camFrame() == 8);
+  // Never above the default 8, however many small frames follow.
+  for (int i = 0; i < 12; i++) { shot(small); CHECK(run() == CAM_OK); }
+  CHECK(camFrame() == 8);
+  shot(small); run(); CHECK(has("TX:CAMCFG ev=0;g=4;f=8"));
+  // Climbs from the floor one step per three small frames: 4 -> 8 takes 12.
+  fresh(); for (int i = 0; i < 4; i++) { shot(CAM_JPEG_MAX + 1); run(); } CHECK(camFrame() == 4);
+  for (int i = 0; i < 12; i++) { shot(1000); run(); CHECK(camFrame() == 4 + (i + 1) / 3); }
+  // No oscillation on a size that hovers near the cap: half the cap or more is not "small", f never moves.
+  fresh(); shot(CAM_JPEG_MAX + 1); run(); CHECK(camFrame() == 7);
+  for (int i = 0; i < 12; i++) { shot(half + (i % 3) * 5000); CHECK(run() == CAM_OK); CHECK(camFrame() == 7); }
+  shot(half - 1); run(); shot(half - 1); run(); shot(half); run(); shot(half - 1); run(); shot(half - 1); run(); CHECK(camFrame() == 7);   // the edge: 50% is not under 50%
+  // The streak must be consecutive: a big OK, a bad frame or an oversize in between starts it again.
+  fresh(); shot(CAM_JPEG_MAX + 1); run();
+  shot(small); run(); shot(small); run(); shot(half + 100); run(); shot(small); run(); CHECK(camFrame() == 7);
+  shot(small); run(); shot(small); run(); CHECK(camFrame() == 8);
+  fresh(); shot(CAM_JPEG_MAX + 1); run();
+  shot(small); run(); shot(small); run(); F.log.clear(); F.script.clear(); F.next = 0; at(2000, frame("b.jpg", 500, true)); CHECK(run() == CAM_BAD_FRAME);
+  shot(small); run(); CHECK(camFrame() == 7);
+  fresh(); shot(CAM_JPEG_MAX + 1); run(); shot(CAM_JPEG_MAX + 1); run(); CHECK(camFrame() == 6);
+  shot(small); run(); shot(small); run(); shot(CAM_JPEG_MAX + 1); run(); CHECK(camFrame() == 5);   // oversize resets the count
+  shot(small); run(); shot(small); run(); CHECK(camFrame() == 5);
+  shot(small); run(); CHECK(camFrame() == 6);
+}
+
 int main() {
-  hostile(); due(); okSeq(); silent(); babble(); dead3(); guarded(); everyExit(); frameBound(); wrap(); interlock(); polarity(); staleRx(); sizeChain(); checkIns(); queryEdge();
+  hostile(); due(); okSeq(); silent(); babble(); dead3(); guarded(); everyExit(); frameBound(); wrap(); interlock(); polarity(); staleRx(); sizeChain(); checkIns(); queryEdge(); stepUp();
   if (getenv("CAMCTLTEST_CANARY")) { beginCase("canary"); CHECK(1 == 2); }
   printf("\ncamctl_host_test: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

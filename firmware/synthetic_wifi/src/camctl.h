@@ -44,6 +44,8 @@ static const uint8_t CAM_DEAD_AFTER = 3;
 static const uint8_t CAM_FRAME_DEFAULT = 8;         // f=4..12 (4 QVGA, 8 SVGA, 12 UXGA): B's own default; smaller f = smaller JPEG
 static const uint8_t CAM_FRAME_MIN = 4;
 static const uint32_t CAM_JPEG_MAX = PHOTORX_JPEG_MAX;   // 45000 B = 60000 base64 chars, the modem's photo body limit
+static const uint8_t CAM_STEPUP_OK = 3;            // consecutive small OK frames that earn one step back up (never above CAM_FRAME_DEFAULT)
+static const uint32_t CAM_STEPUP_BELOW = CAM_JPEG_MAX / 2;   // "small" = strictly under half the cap, so a size hovering near it never steps up
 static const uint32_t CAM_FLUSH_BYTES = 8192;       // the UART RX buffer: all a refused frame can have left behind
 static const uint32_t CAM_FLUSH_MS = 1000;
 static const size_t CAM_NAME_MAX = 47;
@@ -151,6 +153,7 @@ struct CamCtl {
   bool dead = false;
   uint32_t deadAtMs = 0;       // when the last NO_REPLY made or kept it dead
   uint8_t frame = CAM_FRAME_DEFAULT;   // CAMCFG f: lowered one step per oversize frame, RAM only (a reboot starts again)
+  uint8_t smallOk = 0;         // consecutive OK frames under CAM_STEPUP_BELOW; any other result restarts it
   bool floorHit = false;       // an oversize frame arrived at f=CAM_FRAME_MIN: the smallest size is still too big
 };
 static CamCtl g_camctl;
@@ -201,6 +204,7 @@ inline CamResult camRun(uint32_t nowMs) {
   hw.gpio(hw.ctx, PIN_CAM_IO0, true);                              // normal boot, never the update wire
   camctl_detail::flushRx(io);                                      // leftovers of a refused frame must not count as babble
   CamResult res;
+  bool smallFrame = false;
   {
     camctl_detail::PowerCut cut(hw);                               // main now publishes "camera on" and refuses a modem start
     if (!loadsAllowed(true, hw.modemOn(hw.ctx))) return CAM_GUARDED;   // it began in the gap: B is never powered
@@ -236,6 +240,7 @@ inline CamResult camRun(uint32_t nowMs) {
         CamShot shot;
         camParseName(f.name, shot);
         shot.jpeg = f.data; shot.len = f.len;
+        smallFrame = f.len < CAM_STEPUP_BELOW;
         if (shot.malformed && hw.log) hw.log(hw.ctx, "[cam] malformed name/meta from Board B, meta dropped");
         bool kept = hw.store(hw.ctx, shot);
         free(f.data);
@@ -262,6 +267,12 @@ inline CamResult camRun(uint32_t nowMs) {
     g_camctl.dead = false;
     if (res == CAM_OK) g_camctl.floorHit = false;
   }
+  if (res == CAM_OK && smallFrame) {
+    if (++g_camctl.smallOk >= CAM_STEPUP_OK) {
+      g_camctl.smallOk = 0;
+      if (g_camctl.frame < CAM_FRAME_DEFAULT) g_camctl.frame++;
+    }
+  } else g_camctl.smallOk = 0;
   return res;
 }
 
