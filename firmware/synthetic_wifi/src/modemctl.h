@@ -71,6 +71,8 @@ enum LinkState : uint8_t {
 #define MODEM_EKEY (-6)                      // the key is not 64 hex digits; nothing was sent
 #define MODEM_ELONG (-7)                     // a command would not fit its buffer; nothing more was sent
 #define MODEM_EBIG (-8)                      // an HTTP reply larger than the caller's buffer
+#define MODEM_ENOCLOCK (-9)                  // getSigned17: no clock this power-up; nothing was sent
+#define MODEM_EARG (-10)                     // a path, query or body the driver cannot send; nothing was sent
 #define MODEM_STEPS_JSON_MAX 128             // longest modemStepsJson() output (120) with its NUL, rounded up
 #define MODEM_STEP_MS 900000u                // 15 min between rungs
 #define MODEM_SPACING_MAX_MS 3600000u        // the doubled spacing stops at 60 min
@@ -242,7 +244,8 @@ inline void modemNoteHttp(ModemCtl &c, int status) {
     c.spacingMs = MODEM_STEP_MS;
     c.stepped = false;
     c.inNopdp = false;
-  } else if (status != MODEM_EKEY && status != MODEM_ETOOBIG && status != MODEM_ELONG && c.xportFails < 0xFF)
+  } else if (status != MODEM_EKEY && status != MODEM_ETOOBIG && status != MODEM_ELONG && status != MODEM_ENOCLOCK &&
+             status != MODEM_EARG && c.xportFails < 0xFF)
     c.xportFails++;
   if (!modemIsDnsError(status)) return;
   if (c.dnsErrs < 0xFF) c.dnsErrs++;
@@ -250,6 +253,18 @@ inline void modemNoteHttp(ModemCtl &c, int status) {
   c.dnsDone = true;
   modemSat(c.dnsfb);
   c.ops->dnsFallback();
+}
+
+/* What the box does with a photo after postPhoto17. 201 stored / 200 already_here: done, delete it.
+   400 / 413 / 507, or a photo the driver refuses as it stands (too big, bad query): final, a resend
+   would fail the same way. Everything else (401, 403, 5xx, 7xx, no answer, no key): try again later. */
+enum PhotoOutcome { PHOTO_DONE, PHOTO_FINAL, PHOTO_RETRY };
+inline PhotoOutcome modemPhotoOutcome(int status) {
+  if (status == 200 || status == 201) return PHOTO_DONE;
+  if (status == 400 || status == 413 || status == 507 || status == MODEM_ETOOBIG || status == MODEM_ELONG ||
+      status == MODEM_EARG)
+    return PHOTO_FINAL;
+  return PHOTO_RETRY;
 }
 
 /* {"resync":N,"cfun":N,"pwrkey":N,"powercut":N,"restart":N,"denied":N,"nopdp":N,"dnsfb":N}.

@@ -53,6 +53,7 @@
 #endif
 #include "config.h"
 #include "modemctl.h"
+#include "reply.h"          // parseHttpDate
 #include "mbedtls/md.h"
 #include "mbedtls/base64.h"
 
@@ -91,6 +92,7 @@
 #define MODEM_LINE_MAX 200          // longest modem line judged; longer ones are noise
 #define MODEM_SETTLE_MAX_MS 2000u   // F8
 #define MODEM_BATCH_PATH "/api/v1/sensors/readings/batch"
+#define MODEM_PHOTO_PATH "/api/v1/photos"
 #define MODEM_NVS_NS "ps17"         // cfid / cfsec: the Cloudflare Access service token, set on the bench
 
 // The supply switch's ON level. HIGH until the bench says the P-FET stage inverts.
@@ -283,8 +285,10 @@ public:
     }
   }
 
-  /* Orderly power-down before the supply is cut. 2 s at most whatever the modem does; no settle. */
+  /* Orderly power-down before the supply is cut. 2 s at most whatever the modem does; no settle.
+     The clock goes with the power: it is learned again after (forgetClock). */
   void cpof() {
+    forgetClock();
     drain();
     traceCmd("AT+CPOF");
     _s.print("AT+CPOF"); _s.print("\r\n");
@@ -386,6 +390,37 @@ public:
   /* True once NTP has set the modem's clock this power-up. Only then is its
      time worth copying to the board (main.cpp adoptModemClock). */
   bool timeSynced() const { return _timeSynced; }
+
+  /* The clock the 1.7 link signs with: the modem's NTP-synced clock, else a server Date adopted this
+     power-up, run on by millis(); 0 when neither is known. */
+  long clockNow() {
+    if (_timeSynced) {
+      long t = epoch();
+      if (t) return t;
+    }
+    if (_dateKnown) return _dateEpoch + (long)((uint32_t)(millis() - _dateMs) / 1000u);
+    return 0;
+  }
+
+  /* Take a server's Date header ("Wed, 25 Nov 2026 06:00:00 GMT") as the time now. False, and the
+     clock unchanged, when it does not parse or is implausible. */
+  bool adoptDate(const char *httpDate) {
+    int64_t t = httpDate ? parseHttpDate(httpDate) : -1;
+    if (t < MODEM_EPOCH_FLOOR || t > 0x7FFFFFFFLL) return false;
+    _dateEpoch = (long)t;
+    _dateMs = millis();
+    _dateKnown = true;
+    return true;
+  }
+
+  /* Every cut (CPOF, PWRKEY, the supply) calls this: NTP is asked again and a Date is needed again. */
+  void forgetClock() {
+    _timeSynced = false;
+    _dateKnown = false;
+  }
+
+  /* The Date header of the last getSigned17 / postPhoto17 response; "" when it had none. */
+  const char *lastDate() const { return _lastDate; }
 
   // -------------------------------------------------------------------------
   // The 1.7 send
@@ -490,6 +525,79 @@ public:
 
     command("AT+HTTPTERM", 5000);
     return st;
+  }
+
+  // -------------------------------------------------------------------------
+  // The 1.7 link: signed GET and photo POST (PROTOCOL.md 1.7, item 9)
+  // -------------------------------------------------------------------------
+
+  /* Host (no scheme, no path) and the 64-hex-digit device key for getSigned17 / postPhoto17. */
+  bool setLink17(const char *host, const char *keyHex) {
+    uint8_t k[32];
+    if (!host || !atSafe(host) || strlen(host) >= sizeof _host17 || strchr(host, '/') || !decodeKey(keyHex, k)) {
+      memset(k, 0, sizeof k);
+      return false;
+    }
+    memcpy(_key17, k, sizeof k);
+    memset(k, 0, sizeof k);
+    strcpy(_host17, host);
+    _keySet = true;
+    return true;
+  }
+
+  /*
+   * GET pathAndQuery (e.g. "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9") from the setLink17 host,
+   * over HTTPS when configureLink(true) ran, with the CF Access headers as postBatch sends them.
+   *
+   *   header:  X-Sig: <ts>.<hex HMAC-SHA256(key, "<ts>." + pathAndQuery)>
+   *
+   * pathAndQuery is signed exactly as sent; a bare path is signed without a '?'. The Pi checks the
+   * GET's ts against +-900 s with no ts=0 exemption, so with no clock (clockNow() == 0) nothing is
+   * sent and MODEM_ENOCLOCK comes back. A 401 with a Date: that Date is adopted (lastDate() has it)
+   * and the caller retries once.
+   *
+   * out (cap) gets the body, "" on failure. Returns the HTTP status, a 7xx modem status, or
+   * MODEM_EBIG (body needs more than cap-1) / EFAIL / EDNS / EKEY / ENOCLOCK / EARG / ELONG.
+   */
+  int getSigned17(const char *pathAndQuery, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!_keySet) return MODEM_EKEY;
+    if (!pathAndQuery || pathAndQuery[0] != '/' || !atSafe(pathAndQuery)) return MODEM_EARG;
+    if (!urlFits(pathAndQuery, "")) return MODEM_ELONG;
+    long ts = clockNow();
+    if (ts <= 0) return MODEM_ENOCLOCK;
+    char pfx[16];
+    int pl = snprintf(pfx, sizeof pfx, "%ld.", ts);
+    char sig[65];
+    if (!hmacRaw(_key17, sizeof _key17, (const uint8_t *)pfx, (size_t)pl,
+                 (const uint8_t *)pathAndQuery, strlen(pathAndQuery), sig))
+      return MODEM_EFAIL;
+    return exchange17(pathAndQuery, "", nullptr, 0, pfx, sig, out, cap);
+  }
+
+  /*
+   * POST one base64 photo to MODEM_PHOTO_PATH?<query> (query: "device=<id>&name=&enc=b64&aec=&agc=
+   * &mean=&tries=&psram=", a leading '?' tolerated), Content-Type text/plain.
+   *
+   *   header:  X-Sig: <ts>.<hex HMAC-SHA256(key, "<ts>." + body)>    ts = clockNow(), 0 with no clock
+   *
+   * The body goes from the caller's buffer in paced 256-byte writes (no copy), the watchdog hook
+   * called throughout. A 401 with a Date adopts it, as getSigned17 does. modemPhotoOutcome() says
+   * what the result means: 201 / 200 done; 400 / 413 / 507 final; 401 and transport errors retry.
+   * Returns as getSigned17, or MODEM_ETOOBIG over 60000 bytes; no clock is not an error here.
+   */
+  int postPhoto17(const char *query, const uint8_t *b64, size_t len, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!_keySet) return MODEM_EKEY;
+    if (query && *query == '?') query++;
+    if (!query || !*query || !atSafe(query) || !b64 || !len) return MODEM_EARG;
+    if (len > 60000) return MODEM_ETOOBIG;
+    if (!urlFits(MODEM_PHOTO_PATH "?", query)) return MODEM_ELONG;
+    char pfx[16];
+    int pl = snprintf(pfx, sizeof pfx, "%ld.", clockNow());
+    char sig[65];
+    if (!hmacRaw(_key17, sizeof _key17, (const uint8_t *)pfx, (size_t)pl, b64, len, sig)) return MODEM_EFAIL;
+    return exchange17(MODEM_PHOTO_PATH "?", query, b64, len, pfx, sig, out, cap);
   }
 
   // -------------------------------------------------------------------------
@@ -984,6 +1092,92 @@ private:
     }
   }
 
+  /* Printable ASCII with no space, '"' or '\': safe inside an AT string and a URL. Non-empty. */
+  static bool atSafe(const char *s) {
+    if (!*s) return false;
+    for (; *s; s++)
+      if (*s < 0x21 || *s > 0x7E || *s == '"' || *s == '\\') return false;
+    return true;
+  }
+
+  static const size_t URL_CMD_MAX = 320;
+
+  bool urlFits(const char *a, const char *b) const {
+    // AT+HTTPPARA="URL","https://<host><a><b>"
+    return 19 + 8 + strlen(_host17) + strlen(a) + strlen(b) + 1 < URL_CMD_MAX;
+  }
+
+  /*
+   * One signed 1.7 exchange with the setLink17 host: GET when body is null, else POST text/plain from
+   * body in paced writes. URL = scheme://host + a + b. HTTPTERM is the last command once a session
+   * was opened. _lastDate gets the response's Date; a 401 that carries one sets the clock from it.
+   */
+  int exchange17(const char *a, const char *b, const uint8_t *body, size_t len, const char *pfx,
+                 const char *sig, char *out, size_t cap) {
+    _lastDate[0] = 0;
+    command("AT+HTTPTERM", 3000);                  // clear any half-open session
+    if (command("AT+HTTPINIT", 8000) != MODEM_AT_OK) {
+      modemDelay(1000);
+      if (command("AT+HTTPINIT", 8000) != MODEM_AT_OK) return MODEM_EFAIL;
+    }
+    int st = MODEM_EFAIL;
+    char cmd[URL_CMD_MAX];
+    do {
+      if (_https && command("AT+HTTPPARA=\"SSLCFG\",0", 5000) != MODEM_AT_OK) break;
+      int n = snprintf(cmd, sizeof cmd, "AT+HTTPPARA=\"URL\",\"%s://%s%s%s\"", _https ? "https" : "http",
+                       _host17, a, b);
+      if (n < 0 || (size_t)n >= sizeof cmd) { st = MODEM_ELONG; break; }
+      if (command(cmd, 5000) != MODEM_AT_OK) break;
+      if (body && command("AT+HTTPPARA=\"CONTENT\",\"text/plain\"", 5000) != MODEM_AT_OK) break;
+
+      if (_https && _cfId[0] && _cfSec[0])          // the Access token never goes out in clear text
+        n = snprintf(cmd, sizeof cmd,
+                     "AT+HTTPPARA=\"USERDATA\",\"X-Sig: %s%s\\r\\nCF-Access-Client-Id: %s"
+                     "\\r\\nCF-Access-Client-Secret: %s\"", pfx, sig, _cfId, _cfSec);
+      else
+        n = snprintf(cmd, sizeof cmd, "AT+HTTPPARA=\"USERDATA\",\"X-Sig: %s%s\"", pfx, sig);
+      if (n < 0 || (size_t)n >= sizeof cmd) { st = MODEM_ELONG; break; }
+      int ud = command(cmd, 5000);
+      memset(cmd, 0, sizeof cmd);                  // the Access secret does not linger on the stack
+      if (ud != MODEM_AT_OK) break;
+
+      if (body) {
+        snprintf(cmd, sizeof cmd, "AT+HTTPDATA=%u,60000", (unsigned)len);
+        drain();
+        traceCmd(cmd);
+        _s.print(cmd); _s.print("\r\n");
+        if (waitLine("DOWNLOAD", WL_PROMPT, 8000) != WL_MATCH) { trace("--", "no DOWNLOAD prompt"); break; }
+        writePaced(body, len);                     // straight from the caller's buffer, fed throughout
+        if (waitLine(nullptr, WL_OKENDS, 12000) != WL_OK) { trace("--", "body not accepted"); break; }
+        settle(20);
+      }
+
+      const char *act = body ? "AT+HTTPACTION=1" : "AT+HTTPACTION=0";
+      traceCmd(act);
+      _s.print(act); _s.print("\r\n");
+      char line[96];
+      int r = waitLine("+HTTPACTION:", 0, 90000, line, sizeof line);   // its first OK is not the answer
+      if (r == WL_ERROR) { st = mentionsDns(_lastErr) ? MODEM_EDNS : MODEM_EFAIL; break; }
+      if (r != WL_MATCH) { trace("--", "no HTTPACTION response"); break; }
+      trace("<<", line);
+      long rlen = 0;
+      st = actionResult(line, rlen);
+      if (st < 100 || st > 599) break;             // a modem status (7xx): no HTTP response to read
+
+      readDate(_lastDate, sizeof _lastDate);
+      if (st == 401 && adoptDate(_lastDate)) _timeSynced = false;   // the server's clock wins
+      if (out && cap && rlen > 0) {
+        if ((size_t)rlen >= cap) { st = MODEM_EBIG; break; }
+        size_t pos = 0;
+        bool ok = httpRead(0, rlen, [&](char c) { if (pos + 1 < cap) out[pos++] = c; });
+        out[ok && pos == (size_t)rlen ? pos : 0] = 0;
+      }
+    } while (0);
+
+    command("AT+HTTPTERM", 5000);
+    return st;
+  }
+
   /* "+HTTPACTION: <method>,<status>,<length>" -> status, and length. */
   static int actionResult(const char *resp, long &len) {
     len = 0;
@@ -1005,6 +1199,13 @@ private:
   char _lastErr[64] = {0};
   char _cfId[48] = {0};
   char _cfSec[80] = {0};
+  bool _dateKnown = false;   // _dateEpoch was a server Date at millis() == _dateMs, this power-up
+  long _dateEpoch = 0;
+  uint32_t _dateMs = 0;
+  char _lastDate[40] = {0};
+  bool _keySet = false;      // setLink17
+  uint8_t _key17[32] = {0};
+  char _host17[65] = {0};
 
   static bool hmacRaw(const uint8_t *key, size_t klen, const uint8_t *a, size_t alen,
                       const uint8_t *b, size_t blen, char hex[65]) {
@@ -1114,6 +1315,7 @@ struct ModemLinkOps : ModemOps {
      0.5 s press starts it. Timings to confirm on the bench. */
   void pwrkey() override {
     if (pwrkeyPin < 0) return;
+    m.forgetClock();
     pinMode(pwrkeyPin, OUTPUT);
     digitalWrite(pwrkeyPin, HIGH);
     modemDelay(3000);
@@ -1125,7 +1327,7 @@ struct ModemLinkOps : ModemOps {
   }
   bool answersAt() override { return m.answersAt(); }
   void cpof() override { m.cpof(); }
-  void powerCut(uint32_t offMs) override { modemPowerCut(offMs); }
+  void powerCut(uint32_t offMs) override { m.forgetClock(); modemPowerCut(offMs); }
   void restart() override { ESP.restart(); }
   void dnsFallback() override { m.command("AT+CDNSCFG=\"1.1.1.1\",\"8.8.8.8\"", 3000); }   // ERROR ignored
 };

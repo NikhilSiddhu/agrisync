@@ -10,7 +10,7 @@
  *
  * The modem: port.onLine gets every command line the box types (without CRLF), and answers with
  * port.reply(text, afterMs). port.sent keeps every line; port.data keeps the bytes sent after a
- * DOWNLOAD prompt. GPIO writes land in g_pins with their time. Preferences is a map (g_nvs,
+ * DOWNLOAD prompt, port.writes the size of each write(). GPIO writes land in g_pins with their time. Preferences is a map (g_nvs,
  * "namespace/key"), like arduino_shim.h. ESP.restart() only counts.
  */
 #include <cstdint>
@@ -70,6 +70,7 @@ struct HardwareSerial {
   std::function<void(const std::string &)> onLine;    // the fake modem
   std::vector<std::string> sent;                      // every command line, in order
   std::string data;                                   // bytes sent after DOWNLOAD
+  std::vector<size_t> writes;                         // the size of every write() call, in order
   size_t dataLeft = 0;
   std::function<void()> onDataDone;
   void begin(unsigned long, int, int, int) {}
@@ -90,9 +91,9 @@ struct HardwareSerial {
   }
   size_t print(const char *x) { feed(x, strlen(x)); return strlen(x); }
   size_t print(const String &x) { feed(x.c_str(), x.length()); return x.length(); }
-  size_t write(const uint8_t *p, size_t n) { feed((const char *)p, n); return n; }
+  size_t write(const uint8_t *p, size_t n) { writes.push_back(n); feed((const char *)p, n); return n; }
   void flush() {}
-  void reset() { line.clear(); rx.clear(); sent.clear(); data.clear(); dataLeft = 0; onDataDone = nullptr; }
+  void reset() { line.clear(); rx.clear(); sent.clear(); data.clear(); writes.clear(); dataLeft = 0; onDataDone = nullptr; }
 };
 
 struct PinEv { unsigned long t; int pin; int level; };

@@ -9,7 +9,9 @@
  *   modem_steps_json_format, error_reply_returns_fast, settle_bounded_under_babble,
  *   configure_link_sni_utc, sleep_allowed_dtr, post_signs_send_time,
  *   cf_access_headers_only_with_cfid, denied_cut_once_per_episode, link_up_transport_failures_feed_ladder,
- *   watchdog_fed_during_long_waits
+ *   watchdog_fed_during_long_waits, denied_episode_spans_searching,
+ *   stuck_link_day_climbs_and_bounds_restarts, get_signed17_header_and_clock, post_photo17,
+ *   cut_forgets_clock
  *
  * Run: firmware/synthetic_wifi/test/run_all.sh modem
  * post_signs_send_time reads $PROTOCOL_DIR (vectors + TEST-ONLY device key) and FAILS without it.
@@ -18,6 +20,8 @@
 #include "modem.h"
 #include "modemctl.h"
 #include "vectors.h"
+
+#include <openssl/hmac.h>
 
 #include <cstdio>
 #include <string>
@@ -570,8 +574,9 @@ struct HttpModem {
       port.reply("\r\nDOWNLOAD\r\n");
       port.dataLeft = (size_t)atoi(l.c_str() + 12);
       port.onDataDone = [this] { port.reply("\r\nOK\r\n"); };
-    } else if (l == "AT+HTTPACTION=1") {
-      port.reply("\r\nOK\r\n\r\n+HTTPACTION: 1," + std::to_string(status) + "," + std::to_string(body.size()) + "\r\n", 30);
+    } else if (l == "AT+HTTPACTION=1" || l == "AT+HTTPACTION=0") {
+      port.reply("\r\nOK\r\n\r\n+HTTPACTION: " + l.substr(14) + "," + std::to_string(status) + "," +
+                 std::to_string(body.size()) + "\r\n", 30);
     } else if (l == "AT+HTTPHEAD") {
       port.reply("\r\n+HTTPHEAD: " + std::to_string(head.size()) + "\r\n" + head + "\r\nOK\r\n");
     } else if (l.rfind("AT+HTTPREAD=", 0) == 0) {
@@ -958,6 +963,270 @@ static void watchdog_fed_during_long_waits() {
   CHECK(g_feeds.size() == before && g_ms - t0 >= 3000);
 }
 
+/* The X-Sig a server expects, computed here with OpenSSL (not the driver's mbedTLS). */
+static std::string xsigFor(const uint8_t key[32], uint32_t ts, const std::string &material) {
+  std::string msg = std::to_string(ts) + "." + material;
+  unsigned char mac[32]; unsigned int ml = 0;
+  HMAC(EVP_sha256(), key, 32, (const unsigned char *)msg.data(), msg.size(), mac, &ml);
+  std::string hex = std::to_string(ts) + ".";
+  char b[3];
+  for (unsigned i = 0; i < ml; i++) { snprintf(b, sizeof b, "%02x", mac[i]); hex += b; }
+  return hex;
+}
+static const uint8_t FAKE_KEY[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+static const char *FAKE_KEY_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+static const uint32_t TS_0600 = 1795586400u;          // Wed, 25 Nov 2026 06:00:00 GMT
+static bool sentLine(const HardwareSerial &port, const std::string &l) {
+  for (auto &x : port.sent) if (x == l) return true;
+  return false;
+}
+static bool sentPrefix(const HardwareSerial &port, const std::string &p) {
+  for (auto &x : port.sent) if (x.rfind(p, 0) == 0) return true;
+  return false;
+}
+
+static void get_signed17_header_and_clock() {
+  beginCase("get_signed17_header_and_clock");
+  g_tick = nullptr; g_nvs.clear(); modemSetFeedHook(nullptr);
+  const std::string chunk = "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9";
+  char out[64];
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    fake.body = "RklSTVdBUkUt";
+    m.configureLink(true);
+    // No key yet, then no clock: refused, nothing sent, and neither counts against the link.
+    port.sent.clear();
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == MODEM_EKEY);
+    CHECK(m.setLink17("ingest.example", FAKE_KEY_HEX));
+    CHECK(m.clockNow() == 0);
+    out[0] = 'z';
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == MODEM_ENOCLOCK);
+    CHECK(port.sent.empty() && out[0] == 0);
+    { FakeOps ops; ModemCtl c; modemCtlInit(c, &ops, 4);
+      for (int i = 0; i < 5; i++) { modemNoteHttp(c, MODEM_ENOCLOCK); modemNoteHttp(c, MODEM_EARG); }
+      CHECK(c.xportFails == 0); }
+    // A Date from this boot gives the clock; the header is byte-exact against an independent HMAC.
+    CHECK(m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    CHECK(m.clockNow() == (long)TS_0600);
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, TS_0600, chunk) + "\"");
+    CHECK(sentLine(port, "AT+HTTPPARA=\"URL\",\"https://ingest.example" + chunk + "\""));
+    CHECK(sentLine(port, "AT+HTTPPARA=\"SSLCFG\",0") && sentLine(port, "AT+HTTPACTION=0"));
+    CHECK(!sentPrefix(port, "AT+HTTPDATA") && !sentPrefix(port, "AT+HTTPPARA=\"CONTENT\""));   // a GET has no body
+    CHECK(std::string(out) == "RklSTVdBUkUt");
+    CHECK(std::string(m.lastDate()) == "Wed, 25 Nov 2026 06:00:00 GMT");
+    CHECK(port.sent.back() == "AT+HTTPTERM");
+    // The clock runs on from the Date; a bare path is signed with no trailing '?'.
+    g_ms += 10500;
+    port.sent.clear();
+    CHECK(m.getSigned17("/api/v1/ping", out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, TS_0600 + 10, "/api/v1/ping") + "\"");
+    CHECK(sentLine(port, "AT+HTTPPARA=\"URL\",\"https://ingest.example/api/v1/ping\""));
+    // A body bigger than the buffer: MODEM_EBIG, out "".
+    fake.body = std::string(64, 'q');
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == MODEM_EBIG && out[0] == 0);
+    fake.body = "x";
+    // Not a path, or a byte that cannot go in an AT string: refused before anything is sent.
+    port.sent.clear();
+    CHECK(m.getSigned17("api/v1/x", out, sizeof out) == MODEM_EARG);
+    CHECK(m.getSigned17("/a\"b", out, sizeof out) == MODEM_EARG);
+    CHECK(m.getSigned17("/a b", out, sizeof out) == MODEM_EARG);
+    CHECK(m.getSigned17(nullptr, out, sizeof out) == MODEM_EARG);
+    CHECK(m.getSigned17(("/" + std::string(400, 'p')).c_str(), out, sizeof out) == MODEM_ELONG);
+    CHECK(port.sent.empty());
+    // 401 with a Date: that Date is adopted and reported, so the caller's one retry signs with it.
+    fake.status = 401; fake.body = "{\"error\":\"unauthorized\"}";
+    fake.head = "HTTP/1.1 401 Unauthorized\r\nDate: Wed, 25 Nov 2026 06:20:00 GMT\r\n\r\n";
+    char big[64];
+    CHECK(m.getSigned17(chunk.c_str(), big, sizeof big) == 401);
+    CHECK(std::string(m.lastDate()) == "Wed, 25 Nov 2026 06:20:00 GMT");
+    CHECK(m.clockNow() == (long)TS_0600 + 1200 && !m.timeSynced());
+    fake.status = 200; fake.body = "ok";
+    port.sent.clear();
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, TS_0600 + 1200, chunk) + "\"");
+    // 401 with no Date: the clock is left as it was.
+    fake.status = 401; fake.head = "HTTP/1.1 401 Unauthorized\r\n\r\n";
+    CHECK(m.getSigned17(chunk.c_str(), out, sizeof out) == 401);
+    CHECK(m.clockNow() == (long)TS_0600 + 1200 && m.lastDate()[0] == 0);
+  }
+  // CF Access headers ride along over TLS only; plain HTTP carries the X-Sig alone.
+  {
+    g_nvs["ps17/cfid"] = "fake-id-0123.access";
+    g_nvs["ps17/cfsec"] = "fake-secret-0123";
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    CHECK(m.setLink17("h.example", FAKE_KEY_HEX) && m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    m.configureLink(true);
+    port.sent.clear();
+    CHECK(m.getSigned17("/p?a=1", out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, TS_0600, "/p?a=1") +
+                              "\\r\\nCF-Access-Client-Id: fake-id-0123.access\\r\\nCF-Access-Client-Secret: fake-secret-0123\"");
+    m.configureLink(false);
+    port.sent.clear();
+    CHECK(m.getSigned17("/p?a=1", out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, TS_0600, "/p?a=1") + "\"");
+    CHECK(sentLine(port, "AT+HTTPPARA=\"URL\",\"http://h.example/p?a=1\"") && !sentLine(port, "AT+HTTPPARA=\"SSLCFG\",0"));
+    g_nvs.clear();
+  }
+  // The contract's own vector (TEST-ONLY key, read at run time): the exact X-Sig the Pi accepts.
+  {
+    std::string keyHex;
+    CHECK(testKeyHex(keyHex));
+    bool dirOk = false;
+    auto v = vecLoad("ota-chunk-served", &dirOk);
+    CHECK(dirOk && v.size() == 1);
+    if (v.size() == 1) {
+      std::string path = v[0]["request"]["path"].as<std::string>();
+      std::string xsig = v[0]["request"]["headers"]["X-Sig"].as<std::string>();
+      HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+      HttpModem fake(port);
+      CHECK(m.setLink17("ingest.example", keyHex.c_str()));
+      CHECK(m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT") && xsig.rfind("1795586400.", 0) == 0);
+      port.sent.clear();
+      CHECK(m.getSigned17(path.c_str(), out, sizeof out) == 200);
+      CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsig + "\"");
+    }
+  }
+  // The watchdog hook is called all through a GET whose answer never comes (90 s).
+  {
+    g_feeds.clear(); modemSetFeedHook(feedRec);
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    port.onLine = [&](const std::string &l) { if (l != "AT+HTTPACTION=0") port.reply("\r\nOK\r\n"); };
+    CHECK(m.setLink17("h", FAKE_KEY_HEX) && m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    unsigned long t0 = g_ms;
+    CHECK(m.getSigned17("/x", out, sizeof out) == MODEM_EFAIL);
+    CHECK(g_ms - t0 >= 90000 && feedGap(t0, g_ms) <= 2000);
+    modemSetFeedHook(nullptr);
+  }
+}
+
+static void post_photo17() {
+  beginCase("post_photo17");
+  g_tick = nullptr; g_nvs.clear(); modemSetFeedHook(nullptr);
+  char out[64];
+  // The contract's vector: the query as given, X-Sig over the raw base64 body, text/plain.
+  {
+    std::string keyHex;
+    CHECK(testKeyHex(keyHex));
+    bool dirOk = false;
+    auto v = vecLoad("photo-good", &dirOk);
+    CHECK(dirOk && v.size() == 1);
+    if (v.size() == 1) {
+      std::string path = v[0]["request"]["path"].as<std::string>();
+      std::string body = v[0]["request"]["body"].as<std::string>();
+      std::string xsig = v[0]["request"]["headers"]["X-Sig"].as<std::string>();
+      std::string query = path.substr(path.find('?') + 1);
+      HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+      HttpModem fake(port);
+      fake.status = 201; fake.body = "{\"status\":\"stored\"}";
+      m.configureLink(true);
+      CHECK(m.setLink17("ingest.example", keyHex.c_str()) && m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+      port.sent.clear();
+      CHECK(m.postPhoto17(query.c_str(), (const uint8_t *)body.data(), body.size(), out, sizeof out) == 201);
+      CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsig + "\"");
+      CHECK(sentLine(port, "AT+HTTPPARA=\"URL\",\"https://ingest.example" + path + "\""));
+      CHECK(sentLine(port, "AT+HTTPPARA=\"CONTENT\",\"text/plain\"") && sentLine(port, "AT+HTTPACTION=1"));
+      CHECK(sentPrefix(port, "AT+HTTPDATA=" + std::to_string(body.size()) + ","));
+      CHECK(port.data == body);
+      CHECK(std::string(out) == "{\"status\":\"stored\"}");
+      CHECK(modemPhotoOutcome(201) == PHOTO_DONE);
+    }
+  }
+  // No clock: ts=0, which the Pi accepts for photos as for batches.
+  {
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    CHECK(m.setLink17("h", FAKE_KEY_HEX) && m.clockNow() == 0);
+    std::string body = "/9j/4AAQSkZJRgABAQ==";
+    port.sent.clear();
+    CHECK(m.postPhoto17("device=B&name=a.jpg&enc=b64", (const uint8_t *)body.data(), body.size(), out, sizeof out) == 200);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " + xsigFor(FAKE_KEY, 0, body) + "\"");
+    CHECK(sentLine(port, "AT+HTTPPARA=\"URL\",\"https://h/api/v1/photos?device=B&name=a.jpg&enc=b64\""));
+  }
+  // A large body goes from the caller's buffer in small paced writes, the hook called between them.
+  {
+    g_feeds.clear(); modemSetFeedHook(feedRec);
+    HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+    HttpModem fake(port);
+    CHECK(m.setLink17("h", FAKE_KEY_HEX) && m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT"));
+    std::vector<uint8_t> b64(40000);
+    for (size_t i = 0; i < b64.size(); i++) b64[i] = (uint8_t)("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(i * 7) % 64]);
+    port.sent.clear(); port.writes.clear();
+    unsigned long t0 = g_ms;
+    CHECK(m.postPhoto17("device=B&name=b.jpg&enc=b64", b64.data(), b64.size(), out, sizeof out) == 200);
+    CHECK(port.data == std::string(b64.begin(), b64.end()));
+    size_t big = 0, pieces = 0;
+    for (size_t w : port.writes) { if (w > big) big = w; if (w <= 256) pieces++; }
+    CHECK(big <= 256 && pieces >= b64.size() / 256);
+    CHECK(g_feeds.size() >= b64.size() / 256 && feedGap(t0, g_ms) <= 2000);
+    CHECK(userdataOf(port) == "AT+HTTPPARA=\"USERDATA\",\"X-Sig: " +
+                              xsigFor(FAKE_KEY, TS_0600, std::string(b64.begin(), b64.end())) + "\"");
+    modemSetFeedHook(nullptr);
+    // Over the AT+HTTPDATA ceiling, or no key, or a bad query: refused, nothing sent.
+    std::vector<uint8_t> huge(60001, 'A');
+    port.sent.clear();
+    CHECK(m.postPhoto17("device=B", huge.data(), huge.size(), out, sizeof out) == MODEM_ETOOBIG);
+    CHECK(m.postPhoto17("device=\"B", b64.data(), 8, out, sizeof out) == MODEM_EARG);
+    CHECK(m.postPhoto17("device=B", nullptr, 8, out, sizeof out) == MODEM_EARG);
+    CHECK(m.postPhoto17("device=B", b64.data(), 0, out, sizeof out) == MODEM_EARG);
+    CHECK(port.sent.empty());
+    // A 401 with a Date sets the clock for the retry, as for a GET.
+    fake.status = 401; fake.head = "HTTP/1.1 401 Unauthorized\r\nDate: Wed, 25 Nov 2026 07:00:00 GMT\r\n\r\n";
+    CHECK(m.postPhoto17("device=B", b64.data(), 8, out, sizeof out) == 401);
+    CHECK(m.clockNow() == (long)TS_0600 + 3600);
+    // The server's answers, as the box acts on them.
+    for (int st : {507, 413, 400}) {
+      fake.status = st;
+      CHECK(m.postPhoto17("device=B", b64.data(), 8, out, sizeof out) == st);
+    }
+  }
+  CHECK(modemPhotoOutcome(201) == PHOTO_DONE && modemPhotoOutcome(200) == PHOTO_DONE);
+  CHECK(modemPhotoOutcome(400) == PHOTO_FINAL && modemPhotoOutcome(413) == PHOTO_FINAL && modemPhotoOutcome(507) == PHOTO_FINAL);
+  CHECK(modemPhotoOutcome(MODEM_ETOOBIG) == PHOTO_FINAL && modemPhotoOutcome(MODEM_EARG) == PHOTO_FINAL);
+  for (int st : {401, 403, 500, 502, 503, 715, 713, MODEM_EFAIL, MODEM_EDNS, MODEM_EBIG, MODEM_EKEY, 0, 302})
+    CHECK(modemPhotoOutcome(st) == PHOTO_RETRY);
+}
+
+/* Any cut forgets the clock: NTP is asked again, and a GET waits for a clock rather than sign with
+   a time the modem no longer holds. */
+static void cut_forgets_clock() {
+  beginCase("cut_forgets_clock");
+  g_tick = nullptr; g_nvs.clear(); modemSetFeedHook(nullptr);
+  HardwareSerial port; Modem m(port, PIN_MODEM_RX, PIN_MODEM_TX, "apn");
+  ModemLinkOps hw(m, 4);
+  port.onLine = [&](const std::string &l) {
+    if (l == "AT+CCLK?") port.reply("\r\n+CCLK: \"26/11/25,06:00:00+00\"\r\n\r\nOK\r\n");
+    else if (l == "AT+CNTP") port.reply("\r\nOK\r\n\r\n+CNTP: 0\r\n");
+    else port.reply("\r\nOK\r\n");
+  };
+  CHECK(m.setLink17("h", FAKE_KEY_HEX));
+  char out[16];
+  auto learn = [&] { m.syncTime(); return m.adoptDate("Wed, 25 Nov 2026 06:00:00 GMT") && m.timeSynced() && m.clockNow() != 0; };
+  CHECK(learn());
+  hw.powerCut(5000);
+  CHECK(!m.timeSynced() && m.clockNow() == 0);
+  CHECK(m.getSigned17("/x", out, sizeof out) == MODEM_ENOCLOCK);
+  CHECK(learn());
+  modemCleanCut(hw);
+  CHECK(!m.timeSynced() && m.clockNow() == 0);
+  CHECK(learn());
+  hw.cpof();
+  CHECK(!m.timeSynced() && m.clockNow() == 0);
+  CHECK(learn());
+  hw.pwrkey();
+  CHECK(!m.timeSynced() && m.clockNow() == 0);
+  // The ladder's own cut rung goes through the same path.
+  CHECK(learn());
+  ModemCtl c; modemCtlInit(c, &hw, 4);
+  c.next = MS_POWERCUT;
+  port.onLine = [&](const std::string &l) { if (l != "AT+CEREG?") port.reply("\r\nOK\r\n"); };
+  modemEnsureUp(c, 0);
+  CHECK(c.steps[MS_POWERCUT] == 1 && !m.timeSynced() && m.clockNow() == 0);
+}
+
 int main() {
   ladder_order_and_counters();
   ladder_one_step_per_15min();
@@ -983,6 +1252,9 @@ int main() {
   denied_episode_spans_searching();
   stuck_link_day_climbs_and_bounds_restarts();
   watchdog_fed_during_long_waits();
+  get_signed17_header_and_clock();
+  post_photo17();
+  cut_forgets_clock();
   printf("\nmodem: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
