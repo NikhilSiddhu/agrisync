@@ -367,6 +367,11 @@ static void attemptOnce() {
 }
 
 void setup() {
+  // An EN reset (no power cut) keeps the deep-sleep pad holds: release them
+  // before anything touches the camera, or PWDN stays high and init fails.
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)PWDN_GPIO_NUM);
+  gpio_hold_dis((gpio_num_t)FLASH_LED_PIN);
   ArduinoGpio gpio;
   holdFlashLedLow(gpio);                          // first thing: GPIO4 is the white flash LED
 
