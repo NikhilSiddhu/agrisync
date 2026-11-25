@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""A fault-injecting mock of the Rootstock 1.7 box API, for the box simulator and the soak.
+
+  mock_server.py [--port 8717] [--host 127.0.0.1]
+                 [--device-keys device-keys.json] [--device ID=HEXKEY ...]
+                 [--settings-key settings-key.pem] [--release-key ota-k1.pem]
+                 [--manifest manifest-1.7.1.txt --image firmware-1.7.1.signed.bin --ota-key k1]
+                 [--now EPOCH] [--slow-seconds 30]
+
+Routes (the protocol/1.7/PROTOCOL.md contract; records are kept in memory):
+  POST /api/v1/sensors/readings/batch   X-Sig: <ts>.<hex HMAC(key, "<ts>." + raw body)>.
+        The +/-900 s window applies only when the newest reading (highest seq) is tq=synced;
+        a failure is 401 {"error":"clock_skew"}. Reply: status, stored, duplicate,
+        quarantined, ack_through, missing (8 lowest gap ranges), resend_from, and settings{} /
+        ota{} when due. Array body (1..32) or object body with a "lost" declaration.
+  GET  /api/v1/firmware/chunk?v=&off=&len=&device=<id>   X-Sig over the raw path+query as
+        received. The device is the LAST query parameter. Always held to +/-900 s, ts=0 too.
+        Reply: base64 of image[off:off+len].
+  POST /api/v1/photos?device=<id>&name=&enc=b64&aec=&agc=&mean=&tries=&psram=   X-Sig over the
+        raw body. 201 stored, 200 already_here, 400, 401, 413 (over 1 MB), 507 (photo_quota).
+  Every reply carries a Date header (the mock clock).
+
+Control routes (no auth, for tests and the simulator):
+  GET /_fault?mode=M        M in: ok, 500, slow30, trunc, badsig_settings, stale_manifest,
+                            bad_image, drop_ack, resend_from=N, clock_skew, photo_quota,
+                            and three extras for the OTA-negative scenarios: badsig_manifest,
+                            wrong_hw, replay_manifest. A mode stays until the next /_fault.
+  GET /_time?now=EPOCH|real set or release the mock clock (Date header and the window).
+  GET /_settings?k=v&...    change settings values; the seq goes up and the box is re-offered.
+  GET /_state               what the server holds, as JSON.   GET /_reset  forget everything.
+"""
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import re
+import sys
+import threading
+import time
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+WINDOW_S = 900
+MAX_BATCH = 32
+MAX_LOST_RANGES = 8
+MAX_MISSING = 8
+PHOTO_MAX_BYTES = 1024 * 1024
+BODY_HARD_CAP = 4 * 1024 * 1024
+RH_CEILING = 105.0
+HW_ID = "phytoplex-a-wroom32d"
+MANIFEST_ORDER = ("fw", "min", "size", "sha256", "seq", "exp", "hw")
+SETTINGS_DEFAULTS = (("i", "300"), ("u", "900"), ("b", "12"), ("ct", "630,735,840"), ("ce", "0"),
+                     ("cg", "4"), ("hr", "95"), ("hm", "30"), ("s1", "12000"), ("s2", "11800"),
+                     ("s3", "11500"), ("ota_enabled", "1"))
+FAULT_MODES = ("ok", "500", "slow30", "trunc", "badsig_settings", "stale_manifest", "bad_image",
+               "drop_ack", "clock_skew", "photo_quota", "badsig_manifest", "wrong_hw",
+               "replay_manifest")
+_XSIG = re.compile(r"^(\d{1,12})\.([0-9a-fA-F]{64})$")
+
+
+def _version(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return ()
+
+
+def sig_hex_for(key, body: bytes) -> str:
+    r, s = decode_dss_signature(key.sign(body, ec.ECDSA(hashes.SHA256())))
+    return f"{r:064x}{s:064x}"
+
+
+def flip_last_nibble(h: str) -> str:
+    return h[:-1] + ("0" if h[-1] != "0" else "1")
+
+
+def hmac_sig(key: bytes, ts, payload: bytes) -> str:
+    """The X-Sig header value a box would send."""
+    return f"{ts}." + hmac.new(key, f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
+
+
+def parse_kv(body):
+    return dict(p.split("=", 1) for p in body.split(";"))
+
+
+def join_kv(order, values):
+    return ";".join(f"{k}={values[k]}" for k in order if k in values)
+
+
+class Release:
+    def __init__(self, body, sig, image, key_id="k1"):
+        self.body, self.sig, self.image, self.key_id = body, sig, image, key_id
+        self.fields = parse_kv(body)
+
+    @classmethod
+    def from_files(cls, manifest_path, image_path, key_id="k1"):
+        lines = Path(manifest_path).read_text().split("\n")
+        return cls(lines[0], lines[1], Path(image_path).read_bytes(), key_id)
+
+
+class State:
+    """Everything the server remembers. One lock guards all of it."""
+
+    def __init__(self, device_keys, settings_key=None, release_key=None, release=None, now=None,
+                 slow_seconds=30.0):
+        self.lock = threading.RLock()
+        self.device_keys = dict(device_keys)           # id -> bytes
+        self.settings_key = settings_key
+        self.release_key = release_key
+        self.release = release
+        self.fixed_now = now
+        self.slow_seconds = slow_seconds
+        self.fault = "ok"
+        self.resend_n = None
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.devices = {}
+            self.photos = {}                           # sha256 -> (device, name)
+            self.photo_quarantine = []
+            self.settings = dict(SETTINGS_DEFAULTS)
+            self.settings_seq = 1
+            self.requests = 0
+
+    def now(self):
+        return int(self.fixed_now if self.fixed_now is not None else time.time())
+
+    def dev(self, device):
+        return self.devices.setdefault(device, {"readings": {}, "quarantined": set(), "lost": [],
+                                                "ack": 0, "hw": 0, "quarantine_log": []})
+
+    # ---- fault -----------------------------------------------------------------------------
+    def set_fault(self, mode):
+        if mode.startswith("resend_from="):
+            n = mode.split("=", 1)[1]
+            if not n.isdigit() or int(n) < 1:
+                return False
+            self.fault, self.resend_n = "resend_from", int(n)
+            return True
+        if mode in FAULT_MODES:
+            self.fault, self.resend_n = mode, None
+            return True
+        return False
+
+    # ---- ack and missing -------------------------------------------------------------------
+    @staticmethod
+    def received(d, seq):
+        return (seq in d["readings"] or seq in d["quarantined"]
+                or any(a <= seq <= b for a, b in d["lost"]))
+
+    def recompute(self, d):
+        d["hw"] = max([0, *d["readings"], *d["quarantined"]])
+        ack = d["ack"]
+        while self.received(d, ack + 1):
+            ack += 1
+        d["ack"] = ack
+
+    def missing(self, d):
+        out, start = [], None
+        for s in range(d["ack"] + 1, d["hw"] + 1):
+            if not self.received(d, s):
+                start = s if start is None else start
+            elif start is not None:
+                out.append([start, s - 1])
+                start = None
+            if len(out) == MAX_MISSING:
+                break
+        return out[:MAX_MISSING]
+
+    def lost_count(self, d):
+        n = 0
+        for a, b in d["lost"]:
+            n += sum(1 for s in range(a, b + 1) if s not in d["readings"])
+        return n
+
+    # ---- batch -----------------------------------------------------------------------------
+    @staticmethod
+    def _quarantine_reason(r):
+        if not isinstance(r, dict) or not isinstance(r.get("seq"), int) or isinstance(r.get("seq"), bool) \
+                or r["seq"] < 1:
+            return "no_seq"
+        for f in ("sht_rh_pct", "humidity_pct"):
+            v = r.get(f)
+            if isinstance(v, bool) or (v is not None and not isinstance(v, (int, float))):
+                return "type"
+            if v is not None and v > RH_CEILING:
+                return "impossible_value"
+        return None
+
+    def ingest(self, device, readings, lost):
+        """Returns (http status, dict). Nothing is stored on a 400."""
+        d = self.dev(device)
+        # classify without committing
+        stored, dup, quar = [], 0, []
+        seen = {}
+        for r in readings:
+            why = self._quarantine_reason(r)
+            if why:
+                quar.append((r, why))
+                continue
+            s = r["seq"]
+            prior = d["readings"].get(s, seen.get(s))
+            if prior is None:
+                seen[s] = r
+                stored.append(r)
+            elif prior == r:
+                dup += 1
+            else:
+                quar.append((r, "seq_conflict"))
+        hw_after = max([d["hw"], *(r["seq"] for r in stored),
+                        *(r["seq"] for r, w in quar if w in ("impossible_value", "type", "seq_conflict")
+                          and isinstance(r.get("seq"), int))])
+        if lost and any(b > hw_after for _, b in lost):
+            return 400, {"error": "lost_above_high_water"}
+        for r in stored:
+            d["readings"][r["seq"]] = r
+        for r, why in quar:
+            d["quarantine_log"].append(why)
+            if why != "no_seq" and why != "seq_conflict":
+                d["quarantined"].add(r["seq"])
+            elif why == "seq_conflict":
+                pass                                    # the seq is already stored: received
+        self.recompute(d)
+        if lost:
+            for a, b in lost:
+                a = max(a, d["ack"] + 1)
+                if a <= b:
+                    d["lost"].append((a, b))
+            self.recompute(d)
+        return 200, {"status": "ok", "stored": len(stored), "duplicate": dup, "quarantined": len(quar)}
+
+    # ---- the optional reply parts ----------------------------------------------------------
+    def settings_block(self, newest):
+        if self.settings_key is None:
+            return None
+        set_seq = (newest or {}).get("set_seq", 0)
+        if not isinstance(set_seq, int) or isinstance(set_seq, bool):
+            set_seq = 0
+        mode = self.fault
+        if set_seq >= self.settings_seq:
+            return None
+        body = join_kv(["seq", *(k for k, _ in SETTINGS_DEFAULTS)], {"seq": self.settings_seq, **self.settings})
+        sig = sig_hex_for(self.settings_key, body.encode())
+        if mode == "badsig_settings":
+            sig = flip_last_nibble(sig)
+        return {"body": body, "sig": sig, "seq": self.settings_seq}
+
+    def manifest_for(self):
+        """(body, sig) as the current fault wants it, or None if there is no release."""
+        rel = self.release
+        if rel is None:
+            return None
+        body, sig = rel.body, rel.sig
+        mode = self.fault
+        if mode in ("stale_manifest", "wrong_hw", "replay_manifest") and self.release_key is not None:
+            f = dict(rel.fields)
+            if mode == "stale_manifest":
+                f["exp"] = str(self.now() - 3600)
+            elif mode == "wrong_hw":
+                f["hw"] = "some-other-board"
+            else:
+                f["seq"] = "1"
+            body = join_kv(MANIFEST_ORDER, f)
+            sig = sig_hex_for(self.release_key, body.encode())
+        elif mode == "badsig_manifest":
+            sig = flip_last_nibble(sig)
+        return body, sig
+
+    def ota_block(self, newest):
+        mf = self.manifest_for()
+        if mf is None:
+            return None
+        running = _version((newest or {}).get("firmware", ""))
+        if not running or running >= _version(self.release.fields.get("fw", "")):
+            return None
+        return {"body": mf[0], "sig": mf[1], "key": self.release.key_id}
+
+    def batch_reply(self, device, newest, base):
+        d = self.dev(device)
+        reply = dict(base)
+        reply["ack_through"] = d["ack"]
+        reply["missing"] = self.missing(d)
+        resend = None
+        if self.fault == "resend_from" and d["ack"] < self.resend_n:
+            resend = self.resend_n
+        reply["resend_from"] = resend
+        s = self.settings_block(newest)
+        if s:
+            reply["settings"] = s
+        o = self.ota_block(newest)
+        if o:
+            reply["ota"] = o
+        return reply
+
+    def snapshot(self):
+        out = {}
+        for dev, d in self.devices.items():
+            out[dev] = {"ack_through": d["ack"], "high_water": d["hw"], "stored": len(d["readings"]),
+                        "stored_seqs": sorted(d["readings"]), "quarantined": len(d["quarantine_log"]),
+                        "lost": [list(r) for r in d["lost"]], "lost_count": self.lost_count(d),
+                        "missing": self.missing(d)}
+        return {"fault": self.fault if self.fault != "resend_from" else f"resend_from={self.resend_n}",
+                "now": self.now(), "settings_seq": self.settings_seq, "devices": out,
+                "photos": len(self.photos), "requests": self.requests}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AgriSyncMock/1.7"
+    protocol_version = "HTTP/1.0"                      # one request per connection
+
+    def log_message(self, *a):
+        pass
+
+    @property
+    def st(self) -> State:
+        return self.server.state
+
+    # ---- plumbing --------------------------------------------------------------------------
+    def date_time_string(self, timestamp=None):
+        """send_response() writes the Date header from this: it is the mock clock."""
+        return formatdate(self.st.now(), usegmt=True)
+
+    def reply(self, status, obj=None, text=None, headers=None):
+        raw = text.encode() if text is not None else json.dumps(obj).encode()
+        ctype = "text/plain" if text is not None else "application/json"
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.st.fault == "trunc" and status < 300 and not self.path.startswith("/_"):
+            self.wfile.write(raw[:max(1, len(raw) // 2)])
+            self.wfile.flush()
+            self.close_connection = True
+            return                                     # cut: Content-Length is not met
+        self.wfile.write(raw)
+
+    def drop(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(2)
+        except OSError:
+            pass
+
+    def read_body(self):
+        """The raw body, read once (also before a fault reply, so the client is never reset)."""
+        if not hasattr(self, "_body"):
+            n = int(self.headers.get("Content-Length") or 0)
+            self._body = None if n > BODY_HARD_CAP else self.rfile.read(n)
+        return self._body
+
+    def pre_fault(self):
+        """True when the fault answered the request already."""
+        if self.path.startswith("/_"):
+            return False
+        mode = self.st.fault
+        if mode == "slow30":
+            time.sleep(self.st.slow_seconds)
+        if mode == "500":
+            self.reply(500, {"error": "injected"})
+            return True
+        return False
+
+    # ---- auth ------------------------------------------------------------------------------
+    def check_sig(self, device, ts_payload, header):
+        """401 reply sent and False on a bad signature; else (True, ts)."""
+        m = _XSIG.match(header or "")
+        key = self.st.device_keys.get(device)
+        if not m or key is None:
+            return None
+        ts, given = int(m.group(1)), m.group(2).lower()
+        want = hmac.new(key, f"{m.group(1)}.".encode() + ts_payload, hashlib.sha256).hexdigest()
+        return ts if hmac.compare_digest(given, want) else None
+
+    def skewed(self, ts):
+        return abs(self.st.now() - ts) > WINDOW_S or self.st.fault == "clock_skew"
+
+    def unauthorized(self):
+        self.reply(401, {"error": "unauthorized"})
+
+    def clock_skew(self):
+        self.reply(401, {"error": "clock_skew"})
+
+    # ---- routes ----------------------------------------------------------------------------
+    def do_GET(self):
+        with self.st.lock:
+            self.st.requests += 1
+        url = urlsplit(self.path)
+        if url.path.startswith("/_"):
+            return self.control(url)
+        if self.pre_fault():
+            return
+        if url.path == "/api/v1/firmware/chunk":
+            return self.chunk(url)
+        self.reply(404, {"error": "not_found"})
+
+    def do_POST(self):
+        with self.st.lock:
+            self.st.requests += 1
+        url = urlsplit(self.path)
+        self.read_body()
+        if self.pre_fault():
+            return
+        if url.path == "/api/v1/sensors/readings/batch":
+            return self.batch()
+        if url.path == "/api/v1/photos":
+            return self.photo(url)
+        self.reply(404, {"error": "not_found"})
+
+    def control(self, url):
+        q = parse_qs(url.query, keep_blank_values=True)
+        st = self.st
+        with st.lock:
+            if url.path == "/_fault":
+                mode = (q.get("mode") or [""])[0]
+                if not st.set_fault(mode):
+                    return self.reply(400, {"error": "unknown_mode", "modes": list(FAULT_MODES) + ["resend_from=N"]})
+                return self.reply(200, {"mode": mode})
+            if url.path == "/_time":
+                v = (q.get("now") or [""])[0]
+                if v == "real":
+                    st.fixed_now = None
+                elif v.isdigit():
+                    st.fixed_now = int(v)
+                else:
+                    return self.reply(400, {"error": "bad_now"})
+                return self.reply(200, {"now": st.now()})
+            if url.path == "/_settings":
+                known = {k for k, _ in SETTINGS_DEFAULTS}
+                if any(k not in known for k in q):
+                    return self.reply(400, {"error": "unknown_key"})
+                for k, v in q.items():
+                    st.settings[k] = v[0]
+                st.settings_seq += 1
+                return self.reply(200, {"seq": st.settings_seq})
+            if url.path == "/_state":
+                return self.reply(200, st.snapshot())
+            if url.path == "/_reset":
+                st.reset()
+                return self.reply(200, {"reset": True})
+        self.reply(404, {"error": "not_found"})
+
+    def batch(self):
+        raw = self.read_body()
+        if raw is None:
+            return self.reply(413, {"error": "too_large"})
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return self.unauthorized()                 # no device to name, so no key to check
+        if isinstance(doc, list):
+            readings, lost = doc, None
+            device = next((r.get("device_id") for r in readings if isinstance(r, dict)), None)
+        elif isinstance(doc, dict):
+            readings, lost = doc.get("readings"), doc.get("lost")
+            device = doc.get("device_id")
+        else:
+            return self.unauthorized()
+        if not isinstance(device, str) or not readings and isinstance(doc, list):
+            return self.unauthorized()                 # empty array: 401 too
+        ts = self.check_sig(device, raw, self.headers.get("X-Sig"))
+        if ts is None:
+            return self.unauthorized()
+        st = self.st
+        with st.lock:
+            seqd = [r for r in (readings if isinstance(readings, list) else [])
+                    if isinstance(r, dict) and isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool)]
+            newest = max(seqd, key=lambda r: r["seq"]) if seqd else None
+            if newest is not None and newest.get("tq") == "synced" and self.skewed(ts):
+                return self.clock_skew()
+            if isinstance(doc, list) and len(doc) > MAX_BATCH:
+                return self.reply(413, {"error": "too_many"})
+            if isinstance(doc, dict):
+                err = self.validate_object(doc, device)
+                if err:
+                    return self.reply(400, {"error": err})
+                if len(doc["readings"]) > MAX_BATCH:
+                    return self.reply(413, {"error": "too_many"})
+                lost = [tuple(x) for x in doc["lost"]]
+            status, base = st.ingest(device, readings, lost)
+            if status != 200:
+                return self.reply(status, base)
+            if st.fault == "drop_ack":
+                return self.drop()
+            self.reply(200, st.batch_reply(device, newest, base))
+
+    @staticmethod
+    def validate_object(doc, device):
+        if not isinstance(doc.get("readings"), list):
+            return "bad_readings"
+        lost = doc.get("lost")
+        if not isinstance(lost, list) or not lost or len(lost) > MAX_LOST_RANGES:
+            return "bad_lost"
+        for x in lost:
+            if (not isinstance(x, list) or len(x) != 2
+                    or any(not isinstance(v, int) or isinstance(v, bool) for v in x)
+                    or not 1 <= x[0] <= x[1]):
+                return "bad_lost"
+        if any(isinstance(r, dict) and r.get("device_id") != device for r in doc["readings"]):
+            return "device_mismatch"
+        return None
+
+    def chunk(self, url):
+        # The device is the LAST query parameter; the signature covers the path as received.
+        parts = url.query.split("&")
+        if not parts or not parts[-1].startswith("device="):
+            return self.unauthorized()
+        device = unquote(parts[-1][len("device="):])
+        ts = self.check_sig(device, self.path.encode(), self.headers.get("X-Sig"))
+        if ts is None:
+            return self.unauthorized()
+        if self.skewed(ts):                             # a GET is always windowed, ts=0 included
+            return self.clock_skew()
+        q = parse_qs("&".join(parts[:-1]))
+        rel = self.st.release
+        try:
+            off, ln = int(q["off"][0]), int(q["len"][0])
+        except (KeyError, ValueError, IndexError):
+            return self.reply(400, {"error": "bad_range"})
+        if rel is None or q.get("v", [""])[0] != rel.fields.get("fw"):
+            return self.reply(404, {"error": "no_such_release"})
+        if off < 0 or ln < 1 or off >= len(rel.image):
+            return self.reply(400, {"error": "bad_range"})
+        piece = bytearray(rel.image[off:off + ln])
+        if self.st.fault == "bad_image":
+            piece[0] ^= 0xFF
+        self.reply(200, text=base64.b64encode(bytes(piece)).decode())
+
+    def photo(self, url):
+        q = parse_qs(url.query, keep_blank_values=True)
+        device = (q.get("device") or [""])[0]
+        if int(self.headers.get("Content-Length") or 0) > BODY_HARD_CAP:
+            return self.reply(413, {"error": "too_large"})
+        raw = self.read_body()
+        if self.check_sig(device, raw, self.headers.get("X-Sig")) is None:
+            return self.unauthorized()
+        if (q.get("enc") or [""])[0] == "b64":
+            try:
+                img = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                return self.reply(400, {"error": "bad_base64"})
+        else:
+            img = raw
+        if len(img) > PHOTO_MAX_BYTES:
+            return self.reply(413, {"error": "too_large"})
+        st = self.st
+        with st.lock:
+            if not img.startswith(b"\xff\xd8"):
+                st.photo_quarantine.append(device)
+                return self.reply(400, {"error": "not_jpeg"})
+            sha = hashlib.sha256(img).hexdigest()
+            if sha in st.photos:
+                return self.reply(200, {"status": "already_here"})
+            if st.fault == "photo_quota":
+                return self.reply(507, {"error": "quota"})
+            st.photos[sha] = (device, (q.get("name") or [""])[0])
+            if st.fault == "drop_ack":
+                return self.drop()
+            self.reply(201, {"status": "stored", "sha256": sha})
+
+
+class MockServer:
+    """Start and stop the mock on an ephemeral port (port=0) for tests and the simulator."""
+
+    def __init__(self, device_keys, host="127.0.0.1", port=0, **state_kw):
+        self.state = State(device_keys, **state_kw)
+        self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.httpd.daemon_threads = True
+        self.httpd.state = self.state
+        self.thread = None
+
+    @property
+    def port(self):
+        return self.httpd.server_address[1]
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self):
+        self.thread = threading.Thread(target=lambda: self.httpd.serve_forever(poll_interval=0.02), daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        if self.thread:
+            self.thread.join(5)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *a):
+        self.stop()
+
+
+def _load_key(path):
+    return serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8717)
+    ap.add_argument("--device-keys", type=Path, help='JSON {"ID": {"epoch": 2, "key_hex": "..."}}')
+    ap.add_argument("--device", action="append", default=[], metavar="ID=HEXKEY")
+    ap.add_argument("--settings-key", type=Path, help="settings signing key (PEM); without it no settings are offered")
+    ap.add_argument("--release-key", type=Path, help="release key (PEM); only the manifest fault modes need it")
+    ap.add_argument("--manifest", type=Path, help="manifest-<ver>.txt from sign_release.py")
+    ap.add_argument("--image", type=Path, help="firmware-<ver>.signed.bin from sign_release.py")
+    ap.add_argument("--ota-key", default="k1", choices=("k1", "k2"))
+    ap.add_argument("--now", type=int, help="freeze the mock clock at this epoch")
+    ap.add_argument("--slow-seconds", type=float, default=30.0)
+    a = ap.parse_args(argv)
+    keys = {}
+    if a.device_keys:
+        keys.update({k: bytes.fromhex(v["key_hex"]) for k, v in json.loads(a.device_keys.read_text()).items()})
+    for item in a.device:
+        k, _, v = item.partition("=")
+        keys[k] = bytes.fromhex(v)
+    if not keys:
+        ap.error("give --device-keys or --device ID=HEXKEY")
+    if bool(a.manifest) != bool(a.image):
+        ap.error("--manifest and --image go together")
+    srv = MockServer(
+        keys, host=a.host, port=a.port, now=a.now, slow_seconds=a.slow_seconds,
+        settings_key=_load_key(a.settings_key) if a.settings_key else None,
+        release_key=_load_key(a.release_key) if a.release_key else None,
+        release=Release.from_files(a.manifest, a.image, a.ota_key) if a.manifest else None)
+    print(f"mock server on http://{a.host}:{srv.port}  devices: {', '.join(keys)}", flush=True)
+    try:
+        srv.httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -201,3 +201,610 @@ def test_secrets_in_matches_publish_firmware_logic(tmp_path):
     env_map = sign_release.read_env_file(env)
     assert sign_release.secrets_in(b"..abcdefgh12..", env_map) == ["DEVICE_HMAC_SECRET"]
     assert sign_release.secrets_in(b"clean", env_map) == []
+
+
+# =====================================================================================
+# mock_server.py
+# =====================================================================================
+import base64  # noqa: E402
+import http.client  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+import mock_server  # noqa: E402
+from mock_server import hmac_sig  # noqa: E402
+
+PROTO = Path(os.environ.get("ROOTSTOCK_PROTOCOL_DIR",
+                            HERE.parents[3] / "rootstock-2" / "protocol" / "1.7"))
+NOW = 1795586400
+DEV = "TEST-BOX-1"
+KEY = bytes.fromhex("aa" * 32)
+BATCH = "/api/v1/sensors/readings/batch"
+JPEG = b"\xff\xd8\xff\xe0TEST-PHOTO\xff\xd9"
+
+
+def reading(seq, tq="synced", **kw):
+    r = {"device_id": DEV, "seq": seq, "tq": tq, "ts_src": "cntp", "boot": 7,
+         "sampled_at": NOW - 60, "firmware": "1.7.0", "set_seq": 0, "sht_rh_pct": 61.2}
+    r.update(kw)
+    return r
+
+
+def body_of(seqs, **kw):
+    return json.dumps([reading(s, **kw) for s in seqs], separators=(",", ":"))
+
+
+class Client:
+    def __init__(self, srv):
+        self.srv = srv
+
+    def raw(self, method, path, body=b"", headers=None, timeout=10):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=timeout)
+        try:
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            data = r.read()
+            return r.status, r, data
+        finally:
+            c.close()
+
+    def post(self, path, body, ts=NOW, key=KEY, sig=None):
+        b = body.encode() if isinstance(body, str) else body
+        h = {"X-Sig": sig if sig is not None else hmac_sig(key, ts, b), "Content-Type": "application/json"}
+        return self.raw("POST", path, b, h)
+
+    def batch(self, seqs=None, body=None, **kw):
+        status, r, data = self.post(BATCH, body if body is not None else body_of(seqs), **kw)
+        try:
+            return status, json.loads(data), r
+        except ValueError:
+            return status, data, r
+
+    def get(self, path, ts=NOW, key=KEY, sig=None):
+        h = {"X-Sig": sig if sig is not None else hmac_sig(key, ts, path.encode())}
+        return self.raw("GET", path, b"", h)
+
+    def fault(self, mode):
+        status, _, data = self.raw("GET", f"/_fault?mode={mode}")
+        assert status == 200, data
+        return json.loads(data)
+
+    def state(self):
+        return json.loads(self.raw("GET", "/_state")[2])
+
+
+@pytest.fixture
+def mock(tmp_path):
+    with mock_server.MockServer({DEV: KEY, "TEST-BOX-2": bytes.fromhex("bb" * 32)}, now=NOW,
+                                slow_seconds=0.3) as srv:
+        yield srv
+
+
+@pytest.fixture
+def c(mock):
+    return Client(mock)
+
+
+def lost_body(readings, lost, device=DEV):
+    return json.dumps({"device_id": device, "readings": readings, "lost": lost}, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------- ack and missing
+def test_mock_ack_through_contiguous(c):
+    st, j, _ = c.batch(range(1, 13))
+    assert st == 200 and j["ack_through"] == 12 and j["missing"] == [] and j["resend_from"] is None
+    # a later batch with a hole stops ack_through below the hole
+    c.raw("GET", "/_reset")
+    st, j, _ = c.batch(range(1, 6))
+    st, j, _ = c.batch(range(9, 13))
+    assert j["ack_through"] == 5
+    # the late batch closes the gap: ack_through jumps to the top
+    st, j, _ = c.batch([6, 7, 8])
+    assert j["ack_through"] == 12 and j["missing"] == []
+    # a pure duplicate is still acknowledged
+    st, j, _ = c.batch(range(1, 5))
+    assert j["duplicate"] == 4 and j["stored"] == 0 and j["ack_through"] == 12
+
+
+def test_mock_ack_does_not_start_above_one(c):
+    st, j, _ = c.batch([2, 3])
+    assert j["ack_through"] == 0 and j["missing"] == [[1, 1]]
+
+
+def test_mock_missing_ranges(c):
+    c.batch(range(1, 6))
+    st, j, _ = c.batch([9, 10, 14])
+    assert j["ack_through"] == 5 and j["missing"] == [[6, 8], [11, 13]]
+    # only the 8 lowest gaps are listed
+    c.raw("GET", "/_reset")
+    st, j, _ = c.batch(range(1, 22, 2))
+    assert j["ack_through"] == 1
+    assert j["missing"] == [[n, n] for n in range(2, 17, 2)] and len(j["missing"]) == 8
+
+
+def test_quarantined_seq_counts_as_received(c):
+    c.batch([1, 2, 3])
+    body = json.dumps([reading(4), reading(5, sht_rh_pct=340.0), reading(6)])
+    st, j, _ = c.batch(body=body)
+    assert j["quarantined"] == 1 and j["stored"] == 2 and j["ack_through"] == 6
+
+
+def test_seq_conflict_is_quarantined(c):
+    c.batch([1])
+    st, j, _ = c.batch(body=json.dumps([reading(1, sht_rh_pct=10.0)]))
+    assert (j["stored"], j["duplicate"], j["quarantined"]) == (0, 0, 1)
+
+
+# ---------------------------------------------------------------- lost
+def test_lost_advances_ack(c):
+    c.batch(range(1, 6))
+    st, j, _ = c.batch(body=lost_body([reading(s) for s in range(9, 13)], [[6, 8]]))
+    assert st == 200 and j["ack_through"] == 12 and j["missing"] == [] and j["stored"] == 4
+    assert c.state()["devices"][DEV]["lost_count"] == 3
+
+
+def test_lost_then_late_reading_is_stored(c):
+    c.batch(range(1, 6)); c.batch(range(9, 13))
+    c.batch(body=lost_body([], [[6, 8]]))
+    st, j, _ = c.batch([7])
+    assert j["stored"] == 1 and j["ack_through"] == 12
+    assert c.state()["devices"][DEV]["lost_count"] == 2
+
+
+def test_lost_above_high_water_is_400_and_stores_nothing(c):
+    c.batch(range(1, 6))
+    st, j, _ = c.batch(body=lost_body([reading(6), reading(7)], [[8, 9]]))
+    assert st == 400 and j["error"] == "lost_above_high_water"
+    assert c.state()["devices"][DEV]["stored"] == 5
+
+
+def test_lost_trimmed_to_above_ack(c):
+    c.batch(range(1, 10)); c.batch([12, 13])
+    st, j, _ = c.batch(body=lost_body([reading(16)], [[7, 11]]))
+    assert j["ack_through"] == 13 and j["missing"] == [[14, 15]]
+    assert c.state()["devices"][DEV]["lost"] == [[10, 11]]
+
+
+@pytest.mark.parametrize("lost", [[], [[0, 3]], [[3, 2]], [[1, "a"]], [[1]], [[1, 1]] * 9, "x"])
+def test_lost_malformed_is_400(c, lost):
+    c.batch(range(1, 4))
+    st, j, _ = c.batch(body=lost_body([], lost))
+    assert st == 400
+
+
+def test_object_without_lost_and_device_mismatch_are_400(c):
+    st, _, _ = c.batch(body=json.dumps({"device_id": DEV, "readings": [reading(1)]}))
+    assert st == 400
+    st, _, _ = c.batch(body=json.dumps({"device_id": DEV, "readings": [reading(1, device_id="TEST-BOX-2")],
+                                        "lost": [[1, 1]]}))
+    assert st == 400
+
+
+# ---------------------------------------------------------------- auth, window
+def test_post_window_boundaries_when_newest_is_synced(c):
+    assert c.batch([1], ts=NOW + 900)[0] == 200
+    assert c.batch([2], ts=NOW - 900)[0] == 200
+    st, j, r = c.batch([3], ts=NOW + 901)
+    assert st == 401 and j == {"error": "clock_skew"}
+    assert r.getheader("Date")
+    assert c.batch([3], ts=NOW - 901)[1] == {"error": "clock_skew"}
+
+
+def test_post_window_not_applied_when_newest_is_unsynced(c):
+    assert c.batch(body=body_of([1], tq="none"), ts=0)[0] == 200
+    assert c.batch(body=body_of([2], tq="holdover"), ts=NOW - 86400)[0] == 200
+    # synced with ts=0 is not exempt
+    assert c.batch(body=body_of([3], tq="synced"), ts=0)[1] == {"error": "clock_skew"}
+
+
+def test_newest_means_highest_seq_wherever_it_sits(c):
+    synced_newest = json.dumps([reading(9, tq="synced"), reading(8, tq="none")])
+    assert c.batch(body=synced_newest, ts=0)[1] == {"error": "clock_skew"}
+    unsynced_newest = json.dumps([reading(8, tq="synced"), reading(9, tq="none")])
+    assert c.batch(body=unsynced_newest, ts=0)[0] == 200
+
+
+def test_clock_skew_then_ts0_accepted(c):
+    assert c.batch(body=body_of([1]), ts=NOW - 7200)[1] == {"error": "clock_skew"}
+    assert c.batch(body=body_of([1], tq="none"), ts=0)[0] == 200
+
+
+@pytest.mark.parametrize("how", ["wrong_key", "tampered_body", "tampered_ts", "unknown_device",
+                                 "malformed", "missing", "non_hex"])
+def test_post_unauthorized(c, how):
+    body = body_of([1])
+    good = hmac_sig(KEY, NOW, body.encode())
+    if how == "wrong_key":
+        r = c.post(BATCH, body, key=b"\x01" * 32)
+    elif how == "tampered_body":
+        r = c.post(BATCH, body.replace("61.2", "61.3"), sig=good)
+    elif how == "tampered_ts":
+        r = c.post(BATCH, body, sig=f"{NOW + 1}." + good.split(".")[1])
+    elif how == "unknown_device":
+        r = c.post(BATCH, body.replace(DEV, "TEST-BOX-9"))
+    elif how == "malformed":
+        r = c.post(BATCH, body, sig="garbage")
+    elif how == "missing":
+        r = c.raw("POST", BATCH, body.encode(), {})
+    else:
+        r = c.post(BATCH, body, sig=f"{NOW}." + "z" * 64)
+    status, resp, data = r
+    assert status == 401 and json.loads(data) == {"error": "unauthorized"}
+    assert resp.getheader("Date")
+    assert c.state()["devices"] == {}
+
+
+def test_empty_array_and_non_json_are_401(c):
+    assert c.post(BATCH, "[]")[0] == 401
+    assert c.post(BATCH, "not json")[0] == 401
+
+
+def test_oversized_batch_is_413_and_32_is_fine(c):
+    assert c.batch(range(1, 34))[0] == 413
+    assert c.batch(range(1, 33))[0] == 200
+
+
+def test_every_reply_has_a_date_header(c):
+    for st, r, _ in (c.raw("GET", "/nope"), c.raw("GET", "/_state"), c.raw("GET", "/_fault?mode=ok"),
+                     c.post(BATCH, body_of([1])), c.post(BATCH, "[]")):
+        assert r.getheader("Date"), st
+    from email.utils import parsedate_to_datetime
+    assert int(parsedate_to_datetime(c.raw("GET", "/_state")[1].getheader("Date")).timestamp()) == NOW
+
+
+# ---------------------------------------------------------------- GET chunk
+def _vector(name):
+    p = PROTO / "vectors" / name
+    if not p.exists():
+        pytest.skip("Rootstock protocol vectors not found")
+    return json.loads(p.read_text())
+
+
+def _vector_device_key(device="TEST-BOX-1"):
+    return bytes.fromhex(json.loads((PROTO / "keys" / "TEST-ONLY" / "device-keys.json").read_text())[device]["key_hex"])
+
+
+def _release_from_vector(v):
+    rel = v["state"]["releases"][0]
+    return mock_server.Release(rel["manifest_body"], rel["manifest_sig"], base64.b64decode(rel["image_b64"]))
+
+
+def test_chunk_get_signature_vector_ota_chunk_served(tmp_path):
+    v = _vector("ota-chunk-served.json")
+    key = _vector_device_key()
+    req = v["request"]
+    path = req["path"]
+    if "device=" not in path:                          # the vector will gain &device=TEST-BOX-1
+        path += f"&device={v['device']}"
+        xsig = hmac_sig(key, v["now"], path.encode())
+    else:
+        xsig = req["headers"]["X-Sig"]
+        assert xsig == hmac_sig(key, v["now"], path.encode()), "vector signature is stale"
+    with mock_server.MockServer({v["device"]: key}, now=v["now"], release=_release_from_vector(v)) as srv:
+        cl = Client(srv)
+        st, r, data = cl.get(path, sig=xsig)
+        assert st == 200 and data.decode() == v["expect"]["text"] and r.getheader("Date")
+        # the signature covers the path: the same header on a different path is refused
+        assert cl.get(path.replace("off=5", "off=6"), sig=xsig)[0] == 401
+        # the pre-&device= path (no device) cannot select a key
+        old = req["path"].split("&device=")[0]
+        assert cl.get(old, sig=hmac_sig(key, v["now"], old.encode()))[0] == 401
+
+
+def test_chunk_get_device_is_the_last_query_parameter():
+    v = _vector("ota-chunk-served.json")
+    key = _vector_device_key()
+    other = bytes.fromhex("cc" * 32)
+    with mock_server.MockServer({"TEST-BOX-1": key, "TEST-BOX-2": other}, now=NOW,
+                                release=_release_from_vector(v)) as srv:
+        cl = Client(srv)
+        base = "/api/v1/firmware/chunk?v=1.7.1&off=0&len=4"
+        # device=2 early, device=1 last: key 1 selected, so a key-1 signature passes
+        p = base.replace("v=", "device=TEST-BOX-2&v=") + "&device=TEST-BOX-1"
+        assert cl.get(p, key=key)[0] == 200
+        assert cl.get(p, key=other)[0] == 401
+        # device not last: refused even with a good signature
+        p2 = base.replace("v=", "device=TEST-BOX-1&v=")
+        assert cl.get(p2, key=key)[0] == 401
+
+
+def test_chunk_get_always_windowed_including_ts0(mock):
+    mock.state.release = mock_server.Release("fw=1.7.1;min=1.7.0;size=600;sha256=" + "0" * 64 +
+                                             ";seq=7;exp=9;hw=x", "0" * 128, b"A" * 600)
+    c = Client(mock)
+    p = f"/api/v1/firmware/chunk?v=1.7.1&off=0&len=8&device={DEV}"
+    assert c.get(p)[0] == 200
+    assert c.get(p, ts=NOW + 900)[0] == 200
+    st, r, data = c.get(p, ts=0)
+    assert st == 401 and json.loads(data) == {"error": "clock_skew"} and r.getheader("Date")
+    assert c.get(p, ts=NOW - 901)[0] == 401
+
+
+def test_chunk_range_and_version(mock):
+    mock.state.release = mock_server.Release("fw=1.7.1;min=1.7.0;size=600;sha256=" + "0" * 64 +
+                                             ";seq=7;exp=9;hw=x", "0" * 128, bytes(range(256)) * 3)
+    c = Client(mock)
+    img = bytes(range(256)) * 3
+    g = lambda q: c.get(f"/api/v1/firmware/chunk?{q}&device={DEV}")
+    assert base64.b64decode(g("v=1.7.1&off=10&len=5")[2]) == img[10:15]
+    assert base64.b64decode(g("v=1.7.1&off=760&len=100")[2]) == img[760:]        # short last chunk
+    assert g("v=1.7.1&off=768&len=4")[0] == 400
+    assert g("v=1.7.1&off=x&len=4")[0] == 400
+    assert g("v=9.9.9&off=0&len=4")[0] == 404
+
+
+# ---------------------------------------------------------------- settings and OTA offers
+def _test_keys():
+    d = PROTO / "keys" / "TEST-ONLY"
+    if not d.exists():
+        pytest.skip("Rootstock TEST keys not found")
+    load = lambda n: serialization.load_pem_private_key((d / n).read_bytes(), None)
+    return load("settings-key.pem"), load("ota-k1.pem")
+
+
+def _verify(pub_key, body, sig_hex):
+    r, s = int(sig_hex[:64], 16), int(sig_hex[64:], 16)
+    try:
+        pub_key.public_key().verify(encode_dss_signature(r, s), body.encode(), ec.ECDSA(hashes.SHA256()))
+        return True
+    except InvalidSignature:
+        return False
+
+
+@pytest.fixture
+def full(tmp_path):
+    """A mock with settings, a signed release built by sign_release.py, and the TEST keys."""
+    settings_key, ota_key = _test_keys()
+    kp = tmp_path / "rel.pem"
+    kp.write_bytes(ota_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()))
+    image = fake_image(3000)
+    rc, out = run_sign(tmp_path, image=image, key_path=kp)
+    assert rc == 0
+    rel = mock_server.Release.from_files(out / "manifest-1.7.1.txt", out / "firmware-1.7.1.signed.bin")
+    with mock_server.MockServer({DEV: KEY}, now=NOW, settings_key=settings_key, release_key=ota_key,
+                                release=rel, slow_seconds=0.3) as srv:
+        srv.settings_key_obj, srv.ota_key_obj, srv.signed = settings_key, ota_key, \
+            (out / "firmware-1.7.1.signed.bin").read_bytes()
+        yield srv
+
+
+def test_settings_offered_signed_then_absent_when_applied(full):
+    c = Client(full)
+    st, j, _ = c.batch([1])
+    s = j["settings"]
+    assert s["seq"] == 1
+    assert s["body"] == "seq=1;i=300;u=900;b=12;ct=630,735,840;ce=0;cg=4;hr=95;hm=30;s1=12000;s2=11800;s3=11500;ota_enabled=1"
+    assert re.fullmatch(r"[0-9a-f]{128}", s["sig"]) and _verify(full.settings_key_obj, s["body"], s["sig"])
+    j2 = c.batch(body=body_of([2], set_seq=1))[1]
+    assert "settings" not in j2
+    # the operator changes a value: the seq rises and the box is offered it again
+    assert c.raw("GET", "/_settings?i=60")[0] == 200
+    j3 = c.batch(body=body_of([3], set_seq=1))[1]
+    assert j3["settings"]["seq"] == 2 and "i=60" in j3["settings"]["body"]
+
+
+def test_settings_body_matches_the_rootstock_defaults():
+    p = PROTO / "settings.json"
+    if not p.exists():
+        pytest.skip("no Rootstock protocol dir")
+    reg = json.loads(p.read_text())
+    assert [k for k, _ in mock_server.SETTINGS_DEFAULTS] == [k for k in reg["order"] if k != "seq"]
+    for k, v in mock_server.SETTINGS_DEFAULTS:
+        assert str(reg["keys"][k]["default"]) == v
+
+
+def test_ota_offer_when_running_older(full):
+    c = Client(full)
+    st, j, _ = c.batch([1])
+    o = j["ota"]
+    assert o["key"] == "k1" and _verify(full.ota_key_obj, o["body"], o["sig"])
+    kv = dict(p.split("=") for p in o["body"].split(";"))
+    assert int(kv["size"]) == len(full.signed)
+    # already on that version: no offer
+    assert "ota" not in c.batch(body=body_of([2], firmware="1.7.1"))[1]
+
+
+# ---------------------------------------------------------------- fault modes
+def test_fault_unknown_mode_is_400(c):
+    assert c.raw("GET", "/_fault?mode=banana")[0] == 400
+    assert c.raw("GET", "/_fault?mode=resend_from=0")[0] == 400
+    assert c.raw("GET", "/_fault")[0] == 400
+
+
+def test_fault_ok_resets(c):
+    c.fault("500"); c.fault("ok")
+    assert c.batch([1])[0] == 200 and c.state()["fault"] == "ok"
+
+
+def test_fault_500(c):
+    c.fault("500")
+    st, j, r = c.batch([1])
+    assert st == 500 and r.getheader("Date")
+    assert c.state()["devices"] == {}                  # nothing was stored
+    assert c.get(f"/api/v1/firmware/chunk?v=1&off=0&len=1&device={DEV}")[0] == 500
+
+
+def test_fault_slow30_delays_then_answers(c):
+    c.fault("slow30")                                  # the fixture shortens 30 s to 0.3 s
+    t = time.time()
+    st, j, _ = c.batch([1])
+    assert st == 200 and time.time() - t >= 0.3
+    assert c.raw("GET", "/_state")[0] == 200           # control routes are not slowed
+
+
+def test_fault_trunc_cuts_the_reply(c):
+    c.fault("trunc")
+    with pytest.raises(http.client.IncompleteRead):
+        c.post(BATCH, body_of([1]))
+    assert c.state()["devices"][DEV]["stored"] == 1    # it was processed
+
+
+def test_fault_drop_ack_stores_but_never_answers(c):
+    c.fault("drop_ack")
+    with pytest.raises((http.client.RemoteDisconnected, ConnectionError)):
+        c.post(BATCH, body_of([1, 2]))
+    assert c.state()["devices"][DEV]["ack_through"] == 2
+    c.fault("ok")
+    st, j, _ = c.batch([1, 2, 3])
+    assert j["duplicate"] == 2 and j["ack_through"] == 3
+
+
+def test_fault_resend_from_n(c):
+    c.batch(range(1, 21)); c.batch(range(21, 41))
+    c.fault("resend_from=41")
+    st, j, _ = c.batch([45])
+    assert j["ack_through"] == 40 and j["resend_from"] == 41
+    st, j, _ = c.batch(range(41, 46))                  # the gap closes: it is cleared
+    assert j["ack_through"] == 45 and j["resend_from"] is None
+    assert c.state()["fault"] == "resend_from=41"
+
+
+def test_fault_clock_skew(c):
+    c.fault("clock_skew")
+    st, j, r = c.batch([1])
+    assert st == 401 and j == {"error": "clock_skew"} and r.getheader("Date")
+    # the box's recovery: no clock, ts=0, tq=none is accepted
+    assert c.batch(body=body_of([1], tq="none"), ts=0)[0] == 200
+
+
+def test_fault_photo_quota(c):
+    body = base64.b64encode(JPEG)
+    c.fault("photo_quota")
+    st, r, data = c.post(f"/api/v1/photos?device={DEV}&name=a.jpg&enc=b64", body)
+    assert st == 507 and r.getheader("Date")
+
+
+def test_fault_badsig_settings(full):
+    c = Client(full)
+    c.fault("badsig_settings")
+    s = c.batch([1])[1]["settings"]
+    assert not _verify(full.settings_key_obj, s["body"], s["sig"])
+    assert re.fullmatch(r"[0-9a-f]{128}", s["sig"])    # well formed, just wrong
+    c.fault("ok")
+    s = c.batch([2])[1]["settings"]
+    assert _verify(full.settings_key_obj, s["body"], s["sig"])
+
+
+def test_fault_stale_manifest_is_expired_and_validly_signed(full):
+    c = Client(full)
+    c.fault("stale_manifest")
+    o = c.batch([1])[1]["ota"]
+    assert _verify(full.ota_key_obj, o["body"], o["sig"])
+    assert int(dict(p.split("=") for p in o["body"].split(";"))["exp"]) < NOW
+
+
+def test_fault_manifest_extras(full):
+    c = Client(full)
+    c.fault("wrong_hw")
+    o = c.batch([1])[1]["ota"]
+    assert dict(p.split("=") for p in o["body"].split(";"))["hw"] != "phytoplex-a-wroom32d"
+    assert _verify(full.ota_key_obj, o["body"], o["sig"])
+    c.fault("replay_manifest")
+    o = c.batch([2])[1]["ota"]
+    assert dict(p.split("=") for p in o["body"].split(";"))["seq"] == "1"
+    c.fault("badsig_manifest")
+    o = c.batch([3])[1]["ota"]
+    assert not _verify(full.ota_key_obj, o["body"], o["sig"])
+
+
+def test_fault_bad_image_corrupts_chunks_so_the_sha_fails(full):
+    c = Client(full)
+    o = c.batch([1])[1]["ota"]
+    want = dict(p.split("=") for p in o["body"].split(";"))["sha256"]
+
+    def download():
+        out, off = b"", 0
+        while off < len(full.signed):
+            st, _, data = c.get(f"/api/v1/firmware/chunk?v=1.7.1&off={off}&len=1024&device={DEV}")
+            assert st == 200
+            out += base64.b64decode(data)
+            off += 1024
+        return out
+
+    good = download()
+    assert hashlib.sha256(good).hexdigest() == want and good == full.signed
+    c.fault("bad_image")
+    assert hashlib.sha256(download()).hexdigest() != want
+
+
+# ---------------------------------------------------------------- photos
+def photo(c, body, name="img_1.jpg", device=DEV, **kw):
+    q = f"/api/v1/photos?device={device}&name={name}&enc=b64&aec=300&agc=4&mean=118&tries=1&psram=1"
+    return c.post(q, body, **kw)
+
+
+def test_photo_stored_then_already_here(c):
+    b = base64.b64encode(JPEG)
+    st, r, data = photo(c, b)
+    assert st == 201 and json.loads(data)["status"] == "stored" and r.getheader("Date")
+    st, _, data = photo(c, b)
+    assert st == 200 and json.loads(data)["status"] == "already_here"
+    assert photo(c, b, name="other.jpg")[0] == 200                    # dedupe is by bytes
+    assert photo(c, base64.b64encode(JPEG + b"x"), name="img_1.jpg")[0] == 201   # same name, new bytes
+    assert c.state()["photos"] == 2
+
+
+def test_photo_bad_requests(c):
+    assert photo(c, b"!!notbase64!!")[0] == 400
+    assert photo(c, base64.b64encode(b"hello world"))[0] == 400       # not a JPEG
+    b = base64.b64encode(JPEG)
+    assert photo(c, b, sig="1.00")[0] == 401
+    assert photo(c, b, key=b"\x02" * 32)[0] == 401
+    assert photo(c, b, device="TEST-BOX-9")[0] == 401
+    assert c.state()["photos"] == 0
+
+
+def test_photo_signature_is_over_the_raw_body_and_has_no_window(c):
+    b = base64.b64encode(JPEG)
+    assert photo(c, b, ts=0)[0] == 201                                 # no readings, no window
+    assert photo(c, b, ts=NOW - 10**6, name="b.jpg")[0] == 200
+
+
+def test_photo_413_over_one_megabyte(c):
+    big = b"\xff\xd8" + b"\x00" * (1024 * 1024 - 1)                    # 1 MB + 1 decoded
+    assert photo(c, base64.b64encode(big))[0] == 413
+    ok = b"\xff\xd8" + b"\x00" * (1024 * 1024 - 2)                     # exactly 1 MB
+    assert photo(c, base64.b64encode(ok))[0] == 201
+
+
+def test_photo_quota_only_blocks_new_photos(c):
+    b = base64.b64encode(JPEG)
+    photo(c, b)
+    c.fault("photo_quota")
+    assert photo(c, b)[0] == 200
+    assert photo(c, base64.b64encode(JPEG + b"y"))[0] == 507
+
+
+# ---------------------------------------------------------------- control + CLI
+def test_time_control_moves_the_window_and_date(c):
+    assert c.raw("GET", f"/_time?now={NOW + 86400}")[0] == 200
+    assert c.batch([1])[1] == {"error": "clock_skew"}
+    assert c.batch([1], ts=NOW + 86400)[0] == 200
+    assert c.raw("GET", "/_time?now=real")[0] == 200
+    assert c.raw("GET", "/_time?now=abc")[0] == 400
+
+
+def test_cli_starts_serves_and_stops(tmp_path):
+    dk = tmp_path / "dk.json"
+    dk.write_text(json.dumps({DEV: {"epoch": 1, "key_hex": KEY.hex()}}))
+    p = subprocess.Popen([sys.executable, "-I", str(HERE / "mock_server.py"), "--port", "0",
+                          "--device-keys", str(dk), "--now", str(NOW)], stdout=subprocess.PIPE, text=True)
+    try:
+        m = re.search(r"http://127.0.0.1:(\d+)", p.stdout.readline())
+        assert m
+        cl = Client(type("S", (), {"port": int(m.group(1))}))
+        assert cl.batch([1])[0] == 200
+        assert cl.state()["now"] == NOW
+    finally:
+        p.terminate()
+        p.wait(5)
+
+
+def test_cli_help_lists_the_fault_modes():
+    out = subprocess.run([sys.executable, "-I", str(HERE / "mock_server.py"), "--help"],
+                         capture_output=True, text=True).stdout
+    for mode in ("slow30", "trunc", "badsig_settings", "stale_manifest", "bad_image", "drop_ack",
+                 "resend_from=N", "clock_skew", "photo_quota"):
+        assert mode in out
+    assert "8717" in out
