@@ -17,6 +17,10 @@
  *   mlGetPath        the signed GET path: &device=<id> appended last, inside the signed bytes
  *   mlPhotoQuery     the photo POST query; mlGetRetry: one retry after a dated 401
  *   mlLinkVerdict    what an HTTP result says about the link (trialLinkUp feed)
+ *   mlPhotoNext      a photo POST's result: delete, keep, or set aside after 3 local failures
+ *   mlMarkCarried    the seq that carries a crash report / ota_state, set only after its append
+ *   mlOkPend*        ok:<ver> kept in NVS (ps17/okpend) until acked; templated on Preferences so
+ *                    this header still needs no Arduino
  */
 #include <cstddef>
 #include <cstdint>
@@ -182,6 +186,7 @@ inline bool resetStringValid(const char *s) {
 // Error codes match modemctl.h (main.cpp static_asserts them): nothing was sent.
 static const int ML_ELONG = -7;
 static const int ML_EARG = -10;
+static const int ML_ETOOBIG = -3;
 
 // A device id goes into URLs raw, so only [A-Za-z0-9_-], 1..64 characters.
 inline bool mlDeviceIdOk(const char *id) {
@@ -326,4 +331,69 @@ inline int mlDesyncBatch(char *buf, size_t len, size_t cap) {
   memmove(buf + w, buf + slack + r, len - r);
   buf[newLen] = 0;
   return (int)newLen;
+}
+
+// ------------------------------------------------------------------ carriers
+// The first record that carries the pending crash / the ota_state string is the one whose ack
+// clears it. Marked only once that record is in the queue (appended), and only if not already
+// marked. otaSame: g_otaPub still holds the string this record carried (a change resets the mark).
+inline void mlMarkCarried(uint32_t &crashSeq, uint32_t &otaSeq, uint32_t seq, bool appended,
+                          bool carriedCrash, bool carriedOta, bool otaSame) {
+  if (!appended) return;
+  if (carriedCrash && !crashSeq) crashSeq = seq;
+  if (carriedOta && otaSame && !otaSeq) otaSeq = seq;
+}
+
+// ------------------------------------------------------------------ ok:<ver>
+// After a trial is confirmed, ok:<ver> is reported until a batch carrying it is acked. Like the
+// trial's rolled_back and fail it waits in NVS, so a reboot before the ack still reports it.
+static const char ML_OKPEND_KEY[] = "okpend";
+
+template <class P> bool mlOkPendSave(P &p, const char *ver) {
+  if (!ver || !*ver || !p.begin("ps17", false)) return false;
+  bool ok = p.putString(ML_OKPEND_KEY, ver) == strlen(ver);
+  p.end();
+  return ok;
+}
+
+// False when nothing is stored or the write to drop it failed.
+template <class P> bool mlOkPendClear(P &p) {
+  if (!p.begin("ps17", true)) return true;               // empty namespace: nothing stored
+  bool have = p.isKey(ML_OKPEND_KEY);
+  p.end();
+  if (!have) return true;
+  if (!p.begin("ps17", false)) return false;
+  bool ok = p.remove(ML_OKPEND_KEY);
+  p.end();
+  return ok;
+}
+
+// True when ok:<running> is still owed. An entry for another version (a rollback, a newer
+// image) is stale and removed.
+template <class P> bool mlOkPendLoad(P &p, const char *running) {
+  if (!running || !p.begin("ps17", true)) return false;
+  bool have = p.isKey(ML_OKPEND_KEY);
+  bool same = have && strcmp(p.getString(ML_OKPEND_KEY).c_str(), running) == 0;
+  p.end();
+  if (have && !same) mlOkPendClear(p);
+  return same;
+}
+
+// ------------------------------------------------------------------ photos
+// What to do with a queued photo after one attempt (one slot). Only the Pi's answer is final:
+// 200/201 sent, 400/413/507 refused for good. A local failure (malloc, file read, query build:
+// ML_EARG; the modem refusing the size: ML_ETOOBIG/ML_ELONG) may be transient, so the photo is
+// kept and the try counted; after ML_PHOTO_TRIES it is set aside so it cannot block the queue.
+// Anything else (transport, 401, 5xx) keeps it without spending a try.
+static const uint8_t ML_PHOTO_TRIES = 3;
+enum PhotoNext : uint8_t { PHN_DELETE, PHN_KEEP, PHN_QUARANTINE };
+
+inline PhotoNext mlPhotoNext(int st, uint8_t triesBefore, uint8_t &triesAfter) {
+  triesAfter = triesBefore;
+  if (st == 200 || st == 201 || st == 400 || st == 413 || st == 507) return PHN_DELETE;
+  if (st == ML_EARG || st == ML_ELONG || st == ML_ETOOBIG) {
+    if (triesAfter < 255) triesAfter++;
+    return triesAfter >= ML_PHOTO_TRIES ? PHN_QUARANTINE : PHN_KEEP;
+  }
+  return PHN_KEEP;
 }

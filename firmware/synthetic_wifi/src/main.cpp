@@ -61,6 +61,7 @@ static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq 
 
 static_assert(ML_ELONG == MODEM_ELONG, "mainlogic.h and modemctl.h disagree on ELONG");
 static_assert(ML_EARG == MODEM_EARG, "mainlogic.h and modemctl.h disagree on EARG");
+static_assert(ML_ETOOBIG == MODEM_ETOOBIG, "mainlogic.h and modemctl.h disagree on ETOOBIG");
 
 #ifndef CAM_EN_ON
 #define CAM_EN_ON HIGH   // Board B supply switch ON level; the bench confirms (Task 17)
@@ -273,6 +274,8 @@ static void sampleOnce() {
     }
   }
   uint32_t qUnacked = queueStats().unacked;
+  bool carriedCrash = false, carriedOta = false;
+  char otaSnap[sizeof g_otaPub] = "";
   {
     Sh l;
     appendf(buf, sizeof buf, n, ok, ",\"modem_steps\":%s,\"crash\":", g_steps);
@@ -286,7 +289,7 @@ static void sampleOnce() {
         size_t w = serializeJson(cd, buf + n, sizeof buf - n);
         if (w == 0 || w >= sizeof buf - n) ok = false; else n += w;
       }
-      if (pend && !g_crashSeq) g_crashSeq = seq;
+      carriedCrash = pend;
     } else {
       appendf(buf, sizeof buf, n, ok, "null");
     }
@@ -294,7 +297,8 @@ static void sampleOnce() {
             (unsigned long)qUnacked);
     if (g_otaPub[0]) {
       appendf(buf, sizeof buf, n, ok, "\"%s\"", g_otaPub);   // contract strings: no quotes or backslashes
-      if (!g_otaSeq) g_otaSeq = seq;
+      carriedOta = true;
+      strlcpy(otaSnap, g_otaPub, sizeof otaSnap);
     } else {
       appendf(buf, sizeof buf, n, ok, "null");
     }
@@ -303,8 +307,11 @@ static void sampleOnce() {
   if (!ok) { Serial.printf("[sample] seq %lu does not fit: dropped\n", (unsigned long)seq); return; }
 
   crumb(STG_APPEND);
-  if (!queueAppend(buf, seq)) Serial.printf("[queue] append failed, seq %lu\n", (unsigned long)seq);
+  bool appended = queueAppend(buf, seq);
+  if (!appended) Serial.printf("[queue] append failed, seq %lu\n", (unsigned long)seq);
   else g_healthy = true;
+  Sh l;   // the crash / ota_state is carried only once this record is in the queue
+  mlMarkCarried(g_crashSeq, g_otaSeq, seq, appended, carriedCrash, carriedOta, !strcmp(otaSnap, g_otaPub));
 }
 
 static void samplerTask(void *) {
@@ -461,7 +468,11 @@ static void onAcked(uint32_t a) {
   }
   if (kind == 1) trialReportSent();
   else if (kind == 2) otaReport = String();
-  else if (kind == 3) g_okPending = false;
+  else if (kind == 3) {
+    g_okPending = false;
+    Preferences p;
+    if (!mlOkPendClear(p)) Serial.println("[ota] okpend clear failed: ok reported again next boot");
+  }
 }
 
 static void refreshOtaPub() {
@@ -567,6 +578,34 @@ static void otaService() {
 static void doCameraSlot() {}
 
 // One stored photo per cycle: /photo/<name>.b64 with its meta in /photo/<name>.m.
+// Local tries of the photo at the head of /photo, kept in /photo/<name>.n (one byte) so they
+// count across slots and reboots; a RAM copy covers a failed write. Called under fsLock.
+static uint32_t g_photoBad = 0;   // photos set aside this boot (logged; shown by '?')
+static char s_ptName[48] = "";
+static uint8_t s_ptRam = 0;
+
+static uint8_t photoTriesGet(const char *pN, const char *name) {
+  uint8_t t = 0;
+  if (LittleFS.exists(pN)) {
+    File f = LittleFS.open(pN, "r");
+    if (f) {
+      int c = f.read();
+      if (c >= 0) t = (uint8_t)c;
+      f.close();
+    }
+  }
+  if (!strcmp(s_ptName, name) && s_ptRam > t) t = s_ptRam;
+  return t;
+}
+
+static void photoTriesPut(const char *pN, const char *name, uint8_t t) {
+  strlcpy(s_ptName, name, sizeof s_ptName);
+  s_ptRam = t;
+  File f = LittleFS.open(pN, "w");
+  if (!f || f.write(&t, 1) != 1) Serial.printf("[photo] %s: try count kept in RAM only\n", name);
+  if (f) f.close();
+}
+
 static void photoService() {
   char name[48] = "";
   fsLock();
@@ -585,9 +624,11 @@ static void photoService() {
   }
   if (d) d.close();
   if (!name[0]) { fsUnlock(); return; }
-  char pB64[80], pMeta[80], meta[160] = "";
+  char pB64[80], pMeta[80], pN[80], meta[160] = "";
   snprintf(pB64, sizeof pB64, "/photo/%s.b64", name);
   snprintf(pMeta, sizeof pMeta, "/photo/%s.m", name);
+  snprintf(pN, sizeof pN, "/photo/%s.n", name);
+  uint8_t tries = photoTriesGet(pN, name);
   File m = LittleFS.open(pMeta, "r");
   if (m) {
     size_t n = m.readBytes(meta, sizeof meta - 1);
@@ -605,7 +646,7 @@ static void photoService() {
   int st;
   char q[256];
   if (!readOk || mlPhotoQuery(DEVICE_ID, name, meta, q, sizeof q) < 0) {
-    st = MODEM_EARG;   // unsendable: FINAL
+    st = ML_EARG;   // a local failure: counted, kept for a later slot (mlPhotoNext)
   } else {
     static char rep[256];
     crumb(STG_POST);
@@ -613,14 +654,33 @@ static void photoService() {
     noteLink(st);
   }
   free(body);
-  PhotoOutcome o = modemPhotoOutcome(st);
-  Serial.printf("[photo] %s: %d%s\n", name, st, o == PHOTO_RETRY ? " (kept)" : "");
-  if (o != PHOTO_RETRY) {
-    fsLock();
-    LittleFS.remove(pB64);
-    LittleFS.remove(pMeta);
-    fsUnlock();
+  uint8_t after = tries;
+  PhotoNext nx = mlPhotoNext(st, tries, after);
+  static const char *const what[] = {"done", "kept", "set aside"};
+  Serial.printf("[photo] %s: %d, %s (local tries %u/%u)\n", name, st, what[nx], (unsigned)after,
+                (unsigned)ML_PHOTO_TRIES);
+  fsLock();
+  if (nx == PHN_KEEP) {
+    if (after != tries) photoTriesPut(pN, name, after);
+  } else {
+    if (nx == PHN_QUARANTINE) {
+      // Only the latest one is kept, as /photo/bad.q (+ bad.qm), for the desk; it is not a .b64
+      // so the queue never picks it again.
+      g_photoBad++;
+      LittleFS.remove("/photo/bad.q");
+      LittleFS.remove("/photo/bad.qm");
+      if (!LittleFS.rename(pB64, "/photo/bad.q")) LittleFS.remove(pB64);
+      if (!LittleFS.rename(pMeta, "/photo/bad.qm")) LittleFS.remove(pMeta);
+      Serial.printf("[photo] %s set aside after %u local failures (%lu this boot)\n", name, (unsigned)after,
+                    (unsigned long)g_photoBad);
+    } else {
+      LittleFS.remove(pB64);
+      LittleFS.remove(pMeta);
+    }
+    if (LittleFS.exists(pN)) LittleFS.remove(pN);
+    if (!strcmp(s_ptName, name)) s_ptName[0] = 0;
   }
+  fsUnlock();
 }
 
 // One POST of the current batch. Returns the HTTP status; reply and dateHdr filled.
@@ -738,7 +798,11 @@ static uint32_t commsCycle() {
   if (g_healthy) trialNote(TRIAL_HEALTHY_SAMPLE, millis());
   trialTick(millis());
   bool ta = trialActive();
-  if (g_wasTrial && !ta) g_okPending = true;   // the trial passed this boot: report ok:<ver> until acked
+  if (g_wasTrial && !ta) {   // the trial passed this boot: report ok:<ver> until acked, across reboots
+    g_okPending = true;
+    Preferences p;
+    if (!mlOkPendSave(p, FIRMWARE_VERSION)) Serial.println("[ota] okpend save failed: ok kept in RAM only");
+  }
   g_wasTrial = ta;
   refreshOtaPub();
 
@@ -891,6 +955,7 @@ static void cmdStatus() {
                 (unsigned long)qs.unacked, (unsigned long)qs.held, (unsigned long)qs.dropped_acked,
                 (unsigned long)qs.dropped_unacked, (unsigned long)qs.oldestSeq, (unsigned long)qs.newestSeq,
                 (unsigned long)qs.skipped, (unsigned long)g_lastSeq);
+  Serial.printf("photo: set aside this boot %lu (latest in /photo/bad.q)\n", (unsigned long)g_photoBad);
   Serial.printf("health: twdt %s  crash %s  dump-erase %s  guard %s  trial %s mask %u  ota_state %s  ota %s\n",
                 supTwdtOk() ? "ok" : "OFF", crashPending() ? "pending" : "none", crashEraseFailed() ? "FAILED" : "ok",
                 guardPayloadName() ? guardPayloadName() : "none", trialActive() ? "active" : "no", trialMask(),
@@ -1144,6 +1209,11 @@ void setup() {
   g_modem.begin(115200);
   modemCtlResume(g_mctl, &g_ops, PIN_MODEM_PWRKEY);
   publishSteps();
+
+  {
+    Preferences p;
+    g_okPending = mlOkPendLoad(p, FIRMWARE_VERSION);   // ok:<ver> not yet acked before the reboot
+  }
 
   bool brown = !strcmp(crashReason(), "brownout");
   g_gate = bootGateBegin(g_brown, brown, prevUp, power_detail::thr(3, g_set));

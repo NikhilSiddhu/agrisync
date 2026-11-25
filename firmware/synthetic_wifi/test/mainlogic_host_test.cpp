@@ -429,6 +429,92 @@ int main() {
     CHECK(mlDesyncBatch(buf, 10, 10) == -1);
   }
 
+  beginCase("carrier_seq_marked_only_after_append");
+  {
+    uint32_t cs = 0, os = 0;
+    mlMarkCarried(cs, os, 10, false, true, true, true);   // append failed: nothing carries them
+    CHECK(cs == 0 && os == 0);
+    mlMarkCarried(cs, os, 11, true, true, true, true);
+    CHECK(cs == 11 && os == 11);
+    mlMarkCarried(cs, os, 12, true, true, true, true);    // the first carrier stays
+    CHECK(cs == 11 && os == 11);
+    cs = os = 0;
+    mlMarkCarried(cs, os, 13, true, false, true, false);  // ota string changed meanwhile: not carried
+    CHECK(cs == 0 && os == 0);
+    mlMarkCarried(cs, os, 14, true, true, false, true);   // carried only the crash
+    CHECK(cs == 14 && os == 0);
+    mlMarkCarried(cs, os, 15, true, false, true, true);
+    CHECK(cs == 14 && os == 15);
+  }
+
+  beginCase("ok_pending_survives_reboot_until_acked");
+  {
+    g_nvs.clear();
+    {
+      Preferences p;
+      CHECK(!mlOkPendLoad(p, "1.7.0"));                  // nothing stored
+      CHECK(mlOkPendSave(p, "1.7.0"));                   // the trial confirmed: ok:1.7.0 pending
+    }
+    {
+      Preferences p;                                     // reboot before the ack
+      CHECK(mlOkPendLoad(p, "1.7.0"));
+      CHECK(mlOkPendLoad(p, "1.7.0"));                   // still there until acked
+      CHECK(mlOkPendClear(p));                           // the carrying batch was acked
+    }
+    {
+      Preferences p;                                     // reboot after the ack
+      CHECK(!mlOkPendLoad(p, "1.7.0"));
+      CHECK(mlOkPendClear(p));                           // nothing to clear is fine
+      CHECK(mlOkPendSave(p, "1.7.0"));
+      CHECK(!mlOkPendLoad(p, "1.7.1"));                  // another image runs: stale, removed
+      CHECK(g_nvs.count("ps17/okpend") == 0);
+      CHECK(!mlOkPendLoad(p, "1.7.0"));
+      g_nvsFailWrites = true;
+      CHECK(!mlOkPendSave(p, "1.7.0"));                  // a failed write is reported
+      g_nvsFailWrites = false;
+      CHECK(mlOkPendSave(p, "1.7.0"));
+      g_nvsFailWrites = true;
+      CHECK(!mlOkPendClear(p));                          // so is a failed clear; it stays pending
+      g_nvsFailWrites = false;
+      CHECK(mlOkPendLoad(p, "1.7.0"));
+      CHECK(mlOkPendClear(p));
+    }
+    g_nvs.clear();
+  }
+
+  beginCase("photo_failure_paths");
+  {
+    uint8_t t = 9;
+    // Sent, or refused for good by the Pi: the files go.
+    for (int st : {200, 201, 400, 413, 507}) {
+      CHECK(mlPhotoNext(st, 1, t) == PHN_DELETE);
+      CHECK(t == 1);
+    }
+    // Transport, 401, 5xx, a modem with no reply: kept, and no local try is spent.
+    for (int st : {-1, -5, -6, -9, 0, 401, 404, 500, 503}) {
+      CHECK(mlPhotoNext(st, 2, t) == PHN_KEEP);
+      CHECK(t == 2);
+    }
+    // A local failure (malloc, read, query, the modem refusing the size) is never final at once:
+    // kept and retried in later slots, set aside after ML_PHOTO_TRIES.
+    for (int st : {ML_EARG, ML_ELONG, ML_ETOOBIG}) {
+      uint8_t n = 0;
+      CHECK(mlPhotoNext(st, n, n) == PHN_KEEP && n == 1);
+      CHECK(mlPhotoNext(st, n, n) == PHN_KEEP && n == 2);
+      CHECK(mlPhotoNext(st, n, n) == PHN_QUARANTINE && n == 3);
+    }
+    CHECK(ML_PHOTO_TRIES == 3);
+    CHECK(mlPhotoNext(ML_EARG, 0, t) == PHN_KEEP && t == 1);
+    // A transient failure between local ones does not reset or spend the count.
+    uint8_t n = 0;
+    mlPhotoNext(ML_EARG, n, n);
+    mlPhotoNext(-1, n, n);
+    CHECK(n == 1);
+    // Saturates; a stored count already past the limit quarantines at once.
+    CHECK(mlPhotoNext(ML_EARG, 255, t) == PHN_QUARANTINE && t == 255);
+    CHECK(mlPhotoNext(ML_EARG, 7, t) == PHN_QUARANTINE && t == 8);
+  }
+
   printf("\nmainlogic: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
