@@ -47,8 +47,8 @@ static inline uint32_t supElapsed(uint32_t now, uint32_t then) {
 }
 
 struct SupCore {
-  uint32_t lastCheckIn[T_COUNT];
-  bool     checkedIn[T_COUNT];     // armed flag: never use 0 as "never"
+  volatile uint32_t lastCheckIn[T_COUNT];   // written by tasks, read by loop()
+  volatile bool     checkedIn[T_COUNT];     // armed flag: never use 0 as "never"
   uint32_t anchorMs;               // start of the ack window (last ack, or boot)
   uint32_t seenAckMs;              // last lastAckMs value observed
   uint32_t lastCutMs;
@@ -89,6 +89,9 @@ struct SupCore {
 
 static SupCore g_sup;
 static esp_task_wdt_user_handle_t g_supUser[T_COUNT];
+static bool g_supTwdtOk = true;
+// False when the task watchdog could not be set up (Task 13: desk status).
+static inline bool supTwdtOk() { return g_supTwdtOk; }
 
 // Call once from setup(), before the tasks start. The TWDT is already running
 // under Arduino-ESP32; reconfigure it (or init it if it is not).
@@ -98,16 +101,22 @@ static inline void supBegin() {
   cfg.timeout_ms = SUP_TWDT_MS;
   cfg.idle_core_mask = 0;
   cfg.trigger_panic = true;
-  if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
-  static const char *names[T_COUNT] = {"sampler", "comms"};
-  for (int i = 0; i < T_COUNT; i++) esp_task_wdt_add_user(names[i], &g_supUser[i]);
+  esp_err_t e = esp_task_wdt_reconfigure(&cfg);
+  if (e != ESP_OK) e = esp_task_wdt_init(&cfg);
+  if (e != ESP_OK) {
+    g_supTwdtOk = false;
+    Serial.printf("SUP: TWDT init failed (%d); task watchdog off\n", (int)e);
+  } else {
+    static const char *names[T_COUNT] = {"sampler", "comms"};
+    for (int i = 0; i < T_COUNT; i++) esp_task_wdt_add_user(names[i], &g_supUser[i]);
+  }
   pinMode(PIN_TPL_DONE, OUTPUT);
   digitalWrite(PIN_TPL_DONE, LOW);
 }
 static inline void supCheckIn(TaskId id) {
   if ((int)id < 0 || id >= T_COUNT) return;
   g_sup.checkIn(id, millis());
-  esp_task_wdt_reset_user(g_supUser[id]);
+  if (g_supTwdtOk) esp_task_wdt_reset_user(g_supUser[id]);
 }
 static inline SupAction supTick(uint32_t nowMs, uint32_t lastAckMs) {
   return g_sup.tick(nowMs, lastAckMs);

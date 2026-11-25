@@ -102,6 +102,17 @@ static void ack_resets_timers() {
   checkAll(s, ack3 + 24 * HOUR - 1);
   CHECK(s.tick(ack3 + 24 * HOUR - 1, ack3) != SUP_RESTART);
 }
+static void cut_rearms_after_ack_close_to_cut() {
+  beginCase("cut_rearms_after_ack_close_to_cut");
+  SupCore s; s.begin(0);
+  checkAll(s, 6 * HOUR);
+  CHECK(s.tick(6 * HOUR, 0) == SUP_MODEM_POWERCUT);
+  uint32_t ack2 = 6 * HOUR + MIN;                         // ack right after the cut
+  checkAll(s, ack2 + 6 * HOUR - 1);
+  CHECK(s.tick(ack2 + 6 * HOUR - 1, ack2) == SUP_FEED_TPL);
+  checkAll(s, ack2 + 6 * HOUR);
+  CHECK(s.tick(ack2 + 6 * HOUR, ack2) == SUP_MODEM_POWERCUT);
+}
 static void precedence_restart_over_cut_over_feed() {
   beginCase("precedence_restart_over_cut_over_feed");
   SupCore s; s.begin(0);
@@ -198,6 +209,7 @@ int main() {
   modem_cut_repeats_each_6h();
   restart_at_24h();
   ack_resets_timers();
+  cut_rearms_after_ack_close_to_cut();
   precedence_restart_over_cut_over_feed();
   feed_follows_cut_on_next_tick();
   no_ack_ever_counts_from_boot();
