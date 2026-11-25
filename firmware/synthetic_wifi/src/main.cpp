@@ -14,6 +14,11 @@
  *
  * Secrets. The device key is read from NVS ps17/hkey (64 hex, written by provisioning). It is
  * never printed: `?` says "stored" or "MISSING".
+ *
+ * Transport. TRANSPORT=2 is the field: the A7670C (modem.h) under the modemctl.h ladder.
+ * TRANSPORT=1 is the bench (env bench_wifi): the same 1.7 calls over WiFi to mock_server.py
+ * (wifilink.h). Both links share link17.h (signing, checks, the Date rule); everything above the
+ * link is the same code, and only the power-up, cut and ladder steps differ (#if TRANSPORT below).
  */
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -55,8 +60,17 @@
 #endif
 static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq (>= 1)");
 
-#if !defined(TRANSPORT) || TRANSPORT != 2
-#error "1.7 builds the cellular transport only (TRANSPORT=2)"
+#if !defined(TRANSPORT) || (TRANSPORT != 1 && TRANSPORT != 2)
+#error "TRANSPORT must be 2 (the field, cellular) or 1 (bench WiFi, env bench_wifi)"
+#endif
+#if TRANSPORT == 1
+#if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD) || !defined(PI_HOST)
+#error "bench_wifi needs WIFI_SSID, WIFI_PASSWORD and PI_HOST (Mac IP:port) in the environment"
+#endif
+/* Included through a macro so PlatformIO's LDF (chain mode reads #includes past #if) does not
+   pull WiFi/HTTPClient into the field image; bench_wifi names them in lib_deps instead. */
+#define BENCH_LINK_H "wifilink.h"
+#include BENCH_LINK_H
 #endif
 
 static_assert(ML_ELONG == MODEM_ELONG, "mainlogic.h and modemctl.h disagree on ELONG");
@@ -102,6 +116,10 @@ static inline uint32_t upS() { return (uint32_t)((uint64_t)esp_timer_get_time() 
 static inline uint32_t sinceBootMs() { uint64_t m = upMs(); return m > UINT32_MAX ? UINT32_MAX : (uint32_t)m; }
 
 // ------------------------------------------------------------------ modem
+#if TRANSPORT == 1
+static WifiLink g_modem(WIFI_SSID, WIFI_PASSWORD);   // bench: the same 1.7 calls over WiFi
+#define LINK_HOST PI_HOST
+#else
 struct GuardedOps : ModemLinkOps {
   explicit GuardedOps(Modem &mm) : ModemLinkOps(mm) {}
   void restart() override {
@@ -111,6 +129,8 @@ struct GuardedOps : ModemLinkOps {
 };
 static Modem g_modem(Serial2, PIN_MODEM_RX, PIN_MODEM_TX, CELL_APN);
 static GuardedOps g_ops(g_modem);
+#define LINK_HOST CELL_HOST
+#endif
 RTC_NOINIT_ATTR static ModemCtl g_mctl;
 RTC_NOINIT_ATTR static BrownoutRtc g_brown;
 RTC_NOINIT_ATTR static HeartbeatRtc g_hb;
@@ -361,6 +381,7 @@ static bool g_setDirty = false;
 static Reply g_lastReply;
 static LostState g_lostSt;
 
+#if TRANSPORT == 2
 static void readIdentity() {
   char out[96];
   auto grab = [&](const char *cmd, const char *pfx, char *dst, size_t cap) {
@@ -379,26 +400,37 @@ static void readIdentity() {
   Serial.printf("[modem] IMEI %s  ICCID %s  fw %s\n", g_imei[0] ? g_imei : "?", g_iccid[0] ? g_iccid : "?",
                 g_mfw[0] ? g_mfw : "?");
 }
+#endif
 
 static bool modemUp() {
   {
     Sh l;
     if (!loadsModemOn(g_loads)) { Serial.println("[modem] held off: Board B is powered (G3)"); return false; }
   }
+#if TRANSPORT == 2
   pinMode(PIN_MODEM_EN, OUTPUT);
   digitalWrite(PIN_MODEM_EN, MODEM_EN_ON);
+#endif
   g_modemOn = true;
   g_linkReady = false;
+#if TRANSPORT == 2
   modemDelay(3000);
   if (!g_modem.sync(15)) { g_ops.pwrkey(); g_modem.sync(15); }
   readIdentity();
+#else
+  g_modem.connect(20000);   // commsCycle checks it again before any send
+#endif
   return true;
 }
 
 static void modemDown() {
+#if TRANSPORT == 2
   g_modem.sleepAllowed(false);            // DTR wake so CPOF is heard
   if (g_modem.answersAt()) g_modem.cpof();
   digitalWrite(PIN_MODEM_EN, !MODEM_EN_ON);
+#else
+  g_modem.disconnect();
+#endif
   g_modem.forgetClock();
   g_modemOn = false;
   g_linkReady = false;
@@ -417,7 +449,7 @@ static void syncClock() {
 
 static void relink() {
   if (!g_modem.configureLink(true)) Serial.println("[modem] configureLink: a setting was refused");
-  if (!g_modem.setLink17(CELL_HOST, g_key)) Serial.println("[modem] setLink17 refused");
+  if (!g_modem.setLink17(LINK_HOST, g_key)) Serial.println("[modem] setLink17 refused");
   syncClock();
   g_linkReady = true;
 }
@@ -711,7 +743,7 @@ static void batchCycle(const BoxSettings &eff, bool &sentOk) {
   }
   for (int attempt = 0; attempt < 2; attempt++) {
     crumb(STG_POST);
-    int st = g_modem.postBatch(CELL_HOST, s_body, blen, g_key, ts, s_reply, sizeof s_reply, s_date, sizeof s_date);
+    int st = g_modem.postBatch(LINK_HOST, s_body, blen, g_key, ts, s_reply, sizeof s_reply, s_date, sizeof s_date);
     noteLink(st);
     size_t rl = strlen(s_reply);
     char code[40] = "";
@@ -773,7 +805,11 @@ static uint32_t commsCycle() {
   g_modem.sleepAllowed(false);
   crumbTask(2);
   crumb(STG_MODEM);
+#if TRANSPORT == 2
   bool up = modemEnsureUp(g_mctl, millis());
+#else
+  bool up = g_modem.connect(20000);
+#endif
   publishSteps();
   if (!up) {
     g_lastUp = false;
@@ -818,8 +854,12 @@ static void doCut() {
   crumbTask(2);
   crumb(STG_MODEM);
   Serial.println("[sup] modem clean cut");
+#if TRANSPORT == 2
   g_modem.sleepAllowed(false);    // DTR wake before CPOF
   modemCleanCut(g_ops);
+#else
+  g_modem.disconnect();
+#endif
   g_linkReady = false;
   publishSteps();
 }
@@ -999,7 +1039,11 @@ static void cmdModemSwitch() {
     if (on) loadsModemOff(g_loads);
     else if (!loadsModemOn(g_loads)) { Serial.println("M: refused, Board B is on (G3)"); return; }
   }
+#if TRANSPORT == 2
   digitalWrite(PIN_MODEM_EN, on ? !MODEM_EN_ON : MODEM_EN_ON);
+#else
+  if (on) g_modem.disconnect(); else g_modem.connect(0);   // no wait: loop() feeds the TPL5010
+#endif
   g_modemOn = !on;
   g_linkReady = false;
   g_deskHoldMs = millis();
@@ -1207,7 +1251,11 @@ void setup() {
   pinMode(PIN_MODEM_DTR, OUTPUT);
   digitalWrite(PIN_MODEM_DTR, LOW);
   g_modem.begin(115200);
+#if TRANSPORT == 2
   modemCtlResume(g_mctl, &g_ops, PIN_MODEM_PWRKEY);
+#else
+  modemCtlResume(g_mctl, nullptr, -1);   // no ladder over WiFi; its counters stay readable in `?`
+#endif
   publishSteps();
 
   {

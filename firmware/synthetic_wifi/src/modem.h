@@ -56,6 +56,7 @@
 #include "reply.h"          // parseHttpDate
 #include "mbedtls/md.h"
 #include "mbedtls/base64.h"
+#include "link17.h"         // the 1.7 signing, checks and Date rule, shared with wifilink.h
 
 /*
  * Images go over the wire base64 encoded. Measured, not assumed: a JPEG sent
@@ -79,8 +80,7 @@
 #define MODEM_TRACE 0
 #endif
 
-// Anything before 2025-01-01 means the clock was never set.
-#define MODEM_EPOCH_FLOOR 1735689600L
+// MODEM_EPOCH_FLOOR, MODEM_BATCH_PATH and MODEM_PHOTO_PATH are in link17.h.
 
 // command() results
 #define MODEM_AT_OK 1
@@ -91,8 +91,6 @@
 
 #define MODEM_LINE_MAX 200          // longest modem line judged; longer ones are noise
 #define MODEM_SETTLE_MAX_MS 2000u   // F8
-#define MODEM_BATCH_PATH "/api/v1/sensors/readings/batch"
-#define MODEM_PHOTO_PATH "/api/v1/photos"
 #define MODEM_NVS_NS "ps17"         // cfid / cfsec: the Cloudflare Access service token, set on the bench
 
 // The supply switch's ON level. HIGH until the bench says the P-FET stage inverts.
@@ -120,7 +118,8 @@ inline void modemDelay(uint32_t ms) {
   }
 }
 
-class Modem {
+class Modem : public Link17<Modem> {
+  friend class Link17<Modem>;   // getSigned17 / postPhoto17 call exchange17
 public:
   Modem(HardwareSerial &port, int rxPin, int txPin, const char *apn)
       : _s(port), _rx(rxPin), _tx(txPin), _apn(apn) {}
@@ -387,10 +386,6 @@ public:
     return epoch();
   }
 
-  /* True once NTP has set the modem's clock this power-up. Only then is its
-     time worth copying to the board (main.cpp adoptModemClock). */
-  bool timeSynced() const { return _timeSynced; }
-
   /* The clock the 1.7 link signs with: the modem's NTP-synced clock, else a server Date adopted this
      power-up, run on by millis(); 0 when neither is known. */
   long clockNow() {
@@ -401,26 +396,6 @@ public:
     if (_dateKnown) return _dateEpoch + (long)((uint32_t)(millis() - _dateMs) / 1000u);
     return 0;
   }
-
-  /* Take a server's Date header ("Wed, 25 Nov 2026 06:00:00 GMT") as the time now. False, and the
-     clock unchanged, when it does not parse or is implausible. */
-  bool adoptDate(const char *httpDate) {
-    int64_t t = httpDate ? parseHttpDate(httpDate) : -1;
-    if (t < MODEM_EPOCH_FLOOR || t > 0x7FFFFFFFLL) return false;
-    _dateEpoch = (long)t;
-    _dateMs = millis();
-    _dateKnown = true;
-    return true;
-  }
-
-  /* Every cut (CPOF, PWRKEY, the supply) calls this: NTP is asked again and a Date is needed again. */
-  void forgetClock() {
-    _timeSynced = false;
-    _dateKnown = false;
-  }
-
-  /* The Date header of the last postBatch / getSigned17 / postPhoto17 response; "" when it had none. */
-  const char *lastDate() const { return _lastDate; }
 
   // -------------------------------------------------------------------------
   // The 1.7 send
@@ -452,18 +427,9 @@ public:
                 char *reply, size_t cap, char *dateHdr, size_t dcap) {
     if (reply && cap) reply[0] = 0;
     if (dateHdr && dcap) dateHdr[0] = 0;
-    uint8_t key[32];
-    if (!decodeKey(keyHex, key)) return MODEM_EKEY;
-    if (!host || !*host || !json || !len) { memset(key, 0, sizeof key); return MODEM_EFAIL; }
-    if (len > 60000) { memset(key, 0, sizeof key); return MODEM_ETOOBIG; }
-
-    char pfx[16];
-    int pl = snprintf(pfx, sizeof pfx, "%lu.", (unsigned long)sendEpoch);
-    char sig[65];
-    bool signedOk = hmacRaw(key, sizeof key, (const uint8_t *)pfx, (size_t)pl,
-                            (const uint8_t *)json, len, sig);
-    memset(key, 0, sizeof key);
-    if (!signedOk) return MODEM_EFAIL;
+    char pfx[16], sig[65];
+    int se = signBatch(keyHex, host, json, len, sendEpoch, pfx, sig);   // link17.h
+    if (se) return se;
 
     _lastDate[0] = 0;
     command("AT+HTTPTERM", 3000);                  // clear any half-open session
@@ -537,79 +503,9 @@ public:
   }
 
   // -------------------------------------------------------------------------
-  // The 1.7 link: signed GET and photo POST (PROTOCOL.md 1.7, item 9)
+  // The 1.7 link: setLink17, getSigned17 and postPhoto17 are in link17.h (shared with wifilink.h);
+  // exchange17 below is this modem's half.
   // -------------------------------------------------------------------------
-
-  /* Host (no scheme, no path) and the 64-hex-digit device key for getSigned17 / postPhoto17. */
-  bool setLink17(const char *host, const char *keyHex) {
-    uint8_t k[32];
-    if (!host || !atSafe(host) || strlen(host) >= sizeof _host17 || strchr(host, '/') || !decodeKey(keyHex, k)) {
-      memset(k, 0, sizeof k);
-      return false;
-    }
-    memcpy(_key17, k, sizeof k);
-    memset(k, 0, sizeof k);
-    strcpy(_host17, host);
-    _keySet = true;
-    return true;
-  }
-
-  /*
-   * GET pathAndQuery (e.g. "/api/v1/firmware/chunk?v=1.7.1&off=5&len=9") from the setLink17 host,
-   * over HTTPS when configureLink(true) ran, with the CF Access headers as postBatch sends them.
-   *
-   *   header:  X-Sig: <ts>.<hex HMAC-SHA256(key, "<ts>." + pathAndQuery)>
-   *
-   * pathAndQuery is signed exactly as sent; a bare path is signed without a '?'. The Pi checks the
-   * GET's ts against +-900 s with no ts=0 exemption, so with no clock (clockNow() == 0) nothing is
-   * sent and MODEM_ENOCLOCK comes back. A 401 with a Date: that Date is adopted (lastDate() has it)
-   * and the caller retries once. Other Dates follow the rule at noteDate.
-   *
-   * out (cap) gets the body, "" on failure. Returns the HTTP status, a 7xx modem status, or
-   * MODEM_EBIG (body needs more than cap-1) / EFAIL / EDNS / EKEY / ENOCLOCK / EARG / ELONG.
-   */
-  int getSigned17(const char *pathAndQuery, char *out, size_t cap) {
-    if (out && cap) out[0] = 0;
-    if (!_keySet) return MODEM_EKEY;
-    if (!pathAndQuery || pathAndQuery[0] != '/' || !atSafe(pathAndQuery)) return MODEM_EARG;
-    if (!urlFits(pathAndQuery, "")) return MODEM_ELONG;
-    long ts = clockNow();
-    if (ts <= 0) return MODEM_ENOCLOCK;
-    char pfx[16];
-    int pl = snprintf(pfx, sizeof pfx, "%ld.", ts);
-    char sig[65];
-    if (!hmacRaw(_key17, sizeof _key17, (const uint8_t *)pfx, (size_t)pl,
-                 (const uint8_t *)pathAndQuery, strlen(pathAndQuery), sig))
-      return MODEM_EFAIL;
-    return exchange17(pathAndQuery, "", nullptr, 0, pfx, sig, out, cap);
-  }
-
-  /*
-   * POST one base64 photo to MODEM_PHOTO_PATH?<query> (query: "device=<id>&name=&enc=b64&aec=&agc=
-   * &mean=&tries=&psram=", a leading '?' tolerated), Content-Type text/plain.
-   *
-   *   header:  X-Sig: <ts>.<hex HMAC-SHA256(key, "<ts>." + body)>    ts = clockNow(), 0 with no clock
-   *
-   * The body goes from the caller's buffer in paced 256-byte writes (no copy), the watchdog hook
-   * called throughout. Dates follow the rule at noteDate. modemPhotoOutcome() says what the result
-   * means: 201 / 200 done; 400 / 413 / 507 final; 401 and transport errors retry.
-   * A 2xx is returned as it is even when its reply is bigger than cap (out "", the cut traced): the
-   * photo is stored, and MODEM_EBIG would have it sent again. Otherwise returns as getSigned17, or
-   * MODEM_ETOOBIG over 60000 bytes; no clock is not an error here.
-   */
-  int postPhoto17(const char *query, const uint8_t *b64, size_t len, char *out, size_t cap) {
-    if (out && cap) out[0] = 0;
-    if (!_keySet) return MODEM_EKEY;
-    if (query && *query == '?') query++;
-    if (!query || !*query || !atSafe(query) || !b64 || !len) return MODEM_EARG;
-    if (len > 60000) return MODEM_ETOOBIG;
-    if (!urlFits(MODEM_PHOTO_PATH "?", query)) return MODEM_ELONG;
-    char pfx[16];
-    int pl = snprintf(pfx, sizeof pfx, "%ld.", clockNow());
-    char sig[65];
-    if (!hmacRaw(_key17, sizeof _key17, (const uint8_t *)pfx, (size_t)pl, b64, len, sig)) return MODEM_EFAIL;
-    return exchange17(MODEM_PHOTO_PATH "?", query, b64, len, pfx, sig, out, cap);
-  }
 
   // -------------------------------------------------------------------------
   // The 1.6 sends (main.cpp, until Task 13)
@@ -1070,26 +966,6 @@ private:
     return true;
   }
 
-  static int hexNib(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  }
-
-  /* Exactly 64 hex digits -> 32 bytes. */
-  static bool decodeKey(const char *hex, uint8_t out[32]) {
-    if (!hex) return false;
-    for (int i = 0; i < 32; i++) {
-      int hi = hexNib(hex[2 * i]);
-      if (hi < 0) return false;
-      int lo = hexNib(hex[2 * i + 1]);
-      if (lo < 0) return false;
-      out[i] = (uint8_t)(hi << 4 | lo);
-    }
-    return hex[64] == 0;
-  }
-
   /* 256 bytes at a time, flushed, with a breath every 2 KB (see postBinary). */
   void writePaced(const uint8_t *p, size_t n) {
     size_t sent = 0;
@@ -1101,32 +977,6 @@ private:
       modemDelay(4);
       if ((sent & 2047) == 0) modemDelay(20);
     }
-  }
-
-  /* The Date rule, every 1.7 reply (batch, GET, photo): a 401's Date always resets the clock, since
-     ours was wrong; any other reply's Date is taken only when the box has no clock, so NTP or an
-     earlier Date is never overwritten. After a cut, a 2xx batch reply is how the time comes back. */
-  void noteDate(int st) {
-    if (st == 401) {
-      if (adoptDate(_lastDate)) _timeSynced = false;
-    } else if (!_timeSynced && !_dateKnown) {
-      adoptDate(_lastDate);
-    }
-  }
-
-  /* Printable ASCII with no space, '"' or '\': safe inside an AT string and a URL. Non-empty. */
-  static bool atSafe(const char *s) {
-    if (!*s) return false;
-    for (; *s; s++)
-      if (*s < 0x21 || *s > 0x7E || *s == '"' || *s == '\\') return false;
-    return true;
-  }
-
-  static const size_t URL_CMD_MAX = 320;
-
-  bool urlFits(const char *a, const char *b) const {
-    // AT+HTTPPARA="URL","https://<host><a><b>"
-    return 19 + 8 + strlen(_host17) + strlen(a) + strlen(b) + 1 < URL_CMD_MAX;
   }
 
   /*
@@ -1220,37 +1070,10 @@ private:
   HardwareSerial &_s;
   int _rx, _tx;
   const char *_apn;
-  bool _timeSynced = false;
   bool _https = true;        // 1.7 sends over HTTPS; configureLink(false) is the plain fallback
   char _lastErr[64] = {0};
   char _cfId[48] = {0};
   char _cfSec[80] = {0};
-  bool _dateKnown = false;   // _dateEpoch was a server Date at millis() == _dateMs, this power-up
-  long _dateEpoch = 0;
-  uint32_t _dateMs = 0;
-  char _lastDate[40] = {0};
-  bool _keySet = false;      // setLink17
-  uint8_t _key17[32] = {0};
-  char _host17[65] = {0};
-
-  static bool hmacRaw(const uint8_t *key, size_t klen, const uint8_t *a, size_t alen,
-                      const uint8_t *b, size_t blen, char hex[65]) {
-    uint8_t out[32];
-    mbedtls_md_context_t ctx;
-    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    mbedtls_md_init(&ctx);
-    bool ok = info && mbedtls_md_setup(&ctx, info, 1) == 0 &&      // 1 = HMAC mode
-              mbedtls_md_hmac_starts(&ctx, key, klen) == 0 &&
-              mbedtls_md_hmac_update(&ctx, a, alen) == 0 &&
-              mbedtls_md_hmac_update(&ctx, b, blen) == 0 &&
-              mbedtls_md_hmac_finish(&ctx, out) == 0;
-    mbedtls_md_free(&ctx);
-    hex[0] = 0;
-    if (!ok) return false;
-    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", out[i]);
-    memset(out, 0, sizeof out);
-    return true;
-  }
 
   /* 1.6: the key is the secret string itself. */
   static String hmacHex(const char *key, const String &msg) {
