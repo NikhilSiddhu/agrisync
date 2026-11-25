@@ -97,6 +97,7 @@ inline void crumbRecordPanic(Breadcrumb &b, uint32_t pc, const uint32_t *bt, uns
   for (unsigned i = 0; i < n; i++) b.panicBt[i] = bt[i];
   b.panicBtLen = (uint8_t)n;
   b.panicStage = b.stage; b.panicSub = b.sub;
+  memset(b.panicReason, 0, sizeof b.panicReason);   // no stale reason on a new report
   const char *t = crumbTaskName(b.task);
   unsigned i = 0;
   for (; t[i] && i < sizeof b.panicTask - 1; i++) b.panicTask[i] = t[i];
@@ -167,6 +168,7 @@ struct CrashBootDecision {
   char reset[12];        // this boot's reset string: the payload's top-level `reset`
   CrashState state;      // the crash to report (info.reason is the ORIGINAL crash reason)
   Breadcrumb crumb;      // what to put in RTC for this boot (unacked record carried over)
+  uint8_t bootStage, bootSub;  // the dead boot's OWN breadcrumb stage/sub (0 = unknown), for Task 12b's guard
   bool dumpGivenUp;      // a coredump is present but its erase failed 3 times: ignored
 };
 
@@ -183,6 +185,7 @@ inline CrashBootDecision crashDecide(int resetCode, bool pendingVerify, const Br
   CrashBootDecision d; memset(&d, 0, sizeof d);
   crashCopyStr(d.reset, sizeof d.reset, crashResetString(resetCode, pendingVerify));
   bool valid = crumbValid(old);
+  if (valid) { d.bootStage = old.stage; d.bootSub = old.sub; }
   Breadcrumb &nb = d.crumb;
   crumbReset(nb);
   if (valid) { nb.lastSeq = old.lastSeq; nb.eraseFails = old.eraseFails; memcpy(nb.counters, old.counters, sizeof nb.counters); }
@@ -233,8 +236,8 @@ inline void crashAckApply(Breadcrumb &crumb, CrashState &st, bool eraseOk) {
   if (!eraseOk && st.dumpHeld) {
     if (crumb.eraseFails < 255) crumb.eraseFails++;
     if (crumb.eraseFails < 3) return;
-  } else {
-    crumb.eraseFails = 0;
+  } else if (st.dumpHeld) {
+    crumb.eraseFails = 0;   // only a real erase clears it: a later reason-only ack must not forget a stuck dump
   }
   crumbClearPanic(crumb);
   crashStateAck(st);
@@ -242,16 +245,21 @@ inline void crashAckApply(Breadcrumb &crumb, CrashState &st, bool eraseOk) {
 
 static CrashState g_crash;
 static char g_crashReason[12] = "poweron";
+static uint8_t g_bootStage = 0, g_bootSub = 0;
 
 inline void crashApply(const CrashBootDecision &d) {
   g_crash = d.state;
   crashCopyStr(g_crashReason, sizeof g_crashReason, d.reset);
   g_crumb = d.crumb;
+  g_bootStage = d.bootStage; g_bootSub = d.bootSub;
 }
 inline bool crashPending() { return g_crash.pending; }
 inline const char *crashReason() { return g_crashReason; }   // this boot's reset string: the `reset` payload field
 inline void crashToJson(JsonObject crash) { crashStateToJson(g_crash, crash); }
 inline const CrashInfo &crashInfo() { return g_crash.info; }  // stage + sub of the crash, for Task 12b's stageToGuard()
+// The dead boot's own stage/sub (not the carried unacked record's): feed these to stageToGuard().
+inline uint8_t crashBootStage() { return g_bootStage; }
+inline uint8_t crashBootSub() { return g_bootSub; }
 inline bool crashEraseFailed() { return crumbEraseFailed(g_crumb); }   // for the desk status
 
 // ---- ESP-only ----

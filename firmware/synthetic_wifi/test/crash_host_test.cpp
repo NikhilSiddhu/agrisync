@@ -225,6 +225,43 @@ int main() {
     Breadcrumb l3; crumbReset(l3); CrashState s3; memset(&s3, 0, sizeof s3); s3.pending = true; l3.panicValid = 1;
     crashAckApply(l3, s3, true); CHECK(!s3.pending && l3.eraseFails == 0);
   }
+  { beginCase("give_up_survives_later_reason_only_ack");
+    DumpSummary ds; memset(&ds, 0, sizeof ds); ds.pc = 0x42000010u;
+    Breadcrumb b; crumbReset(b); b.eraseFails = 2; crumbSet(b, 5);
+    CrashBootDecision d = crashDecide(4, false, b, true, &ds);
+    Breadcrumb live = d.crumb; CrashState st = d.state;
+    crashAckApply(live, st, false);                               // #3: give up
+    CHECK(!st.pending && live.eraseFails == 3);
+    CrashBootDecision w = crashDecide(6, false, live, true, &ds); // a new reason-only crash, stuck dump still in flash
+    CHECK(w.dumpGivenUp && w.state.pending && !w.state.dumpHeld && w.state.info.pc == 0);
+    live = w.crumb; st = w.state;
+    crashAckApply(live, st, true);                                // acking it must not forget the stuck dump
+    CHECK(!st.pending && live.eraseFails == 3);
+    CrashBootDecision r = crashDecide(3, false, live, true, &ds);
+    CHECK(!r.state.pending && r.dumpGivenUp);
+  }
+  { beginCase("record_panic_clears_stale_reason");
+    Breadcrumb b; crumbReset(b); crumbSet(b, 4);
+    strcpy(b.panicReason, "watchdog");
+    crumbRecordPanic(b, 0x400D0001u, nullptr, 0);
+    CHECK(b.panicReason[0] == 0);
+    CrashBootDecision d = crashDecide(4, false, b, false, nullptr);
+    CHECK(!strcmp(d.state.info.reason, "panic"));
+  }
+  { beginCase("boot_stage_is_the_dead_boots_own");
+    Breadcrumb a; crumbReset(a); crumbSet(a, 5); crumbTaskSet(a, 2);              // crash A, left unacked
+    CrashBootDecision da = crashDecide(4, false, a, false, nullptr);
+    CHECK(da.bootStage == 5 && da.bootSub == 0);
+    Breadcrumb live = da.crumb; crumbSet(live, 2); crumbSubSet(live, 3);          // next boot dies in the sampler, sensor 3
+    CrashBootDecision db = crashDecide(6, false, live, false, nullptr);
+    CHECK(db.state.pending && db.state.info.stage == 5);                          // report keeps A's stage
+    CHECK(db.bootStage == 2 && db.bootSub == 3);                                  // guard gets the new crash's stage
+    crashApply(db);
+    CHECK(crashBootStage() == 2 && crashBootSub() == 3 && crashInfo().stage == 5);
+    Breadcrumb g; memset(&g, 0xA5, sizeof g);
+    CrashBootDecision dg = crashDecide(4, false, g, false, nullptr);
+    CHECK(dg.bootStage == 0 && dg.bootSub == 0);                                  // garbage RTC: unknown
+  }
   { beginCase("global_ack_clears_pending_and_rtc_record");
     crumbReset(g_crumb); crumbSet(g_crumb, 5); crumbRecordPanic(g_crumb, 0x400D0555u, nullptr, 0);
     CrashBootDecision d = crashDecide(4, false, g_crumb, false, nullptr);
