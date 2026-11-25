@@ -129,6 +129,11 @@ def _newest_tq(items):
     return best.get("tq") if best else None
 
 
+def _did(value):
+    """The device id as sensors.build_reading stores it: str(), and None where it would refuse the reading."""
+    return str(value) if value else None
+
+
 def _post_identity(body: bytes):
     """(device_id, newest_tq) from a batch body, or None when it names no device."""
     import json
@@ -137,15 +142,15 @@ def _post_identity(body: bytes):
     except ValueError:
         return None
     if isinstance(data, list):
-        ids = {r.get("device_id") for r in data if isinstance(r, dict)}
+        ids = {_did(r.get("device_id")) for r in data if isinstance(r, dict)}
         if not data or len(ids) != 1 or not all(isinstance(r, dict) for r in data):
             return None
         (device_id,) = ids
-        return (device_id, _newest_tq(data)) if isinstance(device_id, str) and device_id else None
+        return (device_id, _newest_tq(data)) if device_id else None
     if isinstance(data, dict):
-        device_id = data.get("device_id")
+        device_id = _did(data.get("device_id"))
         readings = data.get("readings")
-        if not isinstance(device_id, str) or not device_id:
+        if not device_id:
             return None
         return device_id, _newest_tq(readings if isinstance(readings, list) else [])
     return None
@@ -160,7 +165,7 @@ def _named_ids():
     items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
     if isinstance(data, dict) and isinstance(data.get("readings"), list):
         items = items + data["readings"]
-    return {r["device_id"] for r in items if isinstance(r, dict) and isinstance(r.get("device_id"), str)}
+    return {i for i in (_did(r.get("device_id")) for r in items if isinstance(r, dict)) if i}
 
 
 def _box_post(identity_of, legacy_auth):

@@ -169,3 +169,36 @@ def test_verify_get_edge_cases(box17):
         assert not auth.verify_get(p, sign(key, 0, p.encode()), NOW).ok
         assert not auth.verify_get(p, sign(key, NOW, b"other"), NOW).ok
         assert not auth.verify_get(p + "&x=1", sign(key, NOW, (p + "&x=1").encode()), NOW).ok
+
+
+# ---- review 1
+
+def test_non_string_device_id_is_checked_as_the_stored_string(vector_env):
+    state = _state()
+    state["collections"]["devices"].append({"_id": "7", "protocol": "1.7", "key_id": "7",
+                                            "key_epoch": 1, "status": "active"})
+    c, db = vector_env({"now": NOW, "state": state})
+    r = post(c, [{"device_id": 7, "seq": 1, "boot": 1, "tq": "none"}], key=legacy_key())
+    assert r.status_code == 401
+    obj = json.dumps({"device_id": 7, "readings": []}, separators=(",", ":")).encode()
+    r = c.post(BATCH, data=obj, content_type="application/json",
+               headers={"X-Sig": sign(legacy_key(), NOW, obj)})
+    assert r.status_code == 401
+    assert db.readings.count_documents({}) == 0
+
+
+def test_unnamed_body_naming_a_17_device_is_401_with_legacy_secret(client, box17):
+    r = post(box17, ["junk", reading(1, tq="none")], key=legacy_key())
+    assert r.status_code == 401
+    assert box17.db.readings.count_documents({}) == 0
+
+
+def test_short_key_in_secrets_file_is_refused(box17, monkeypatch, tmp_path):
+    raw = json.loads((harness.TEST_ONLY_DIR / "device-keys.json").read_text())
+    raw["TEST-BOX-1"]["key_hex"] = "ab" * 16
+    (tmp_path / "device-keys.json").write_text(json.dumps(raw))
+    monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(tmp_path))
+    from src.box import devices
+    with box17.application.app_context():
+        assert devices.key_for("TEST-BOX-1") is None
+    assert post(box17, [reading()], key=bytes.fromhex("ab" * 16)).status_code == 401
