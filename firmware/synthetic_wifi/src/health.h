@@ -149,6 +149,22 @@ inline void healthUnconsume(Health &h) {
   if (h.step == R_BUSCLEAR || h.step == R_POWERCYCLE) h.step = (RStep)(h.step - 1);
 }
 
+/* Boot-time init of one channel. The block hook is asked first: a blocked driver gets no init
+ * (no bus traffic), is flagged guarded and leaves its Health untouched. Otherwise the crumb is
+ * dropped before every init attempt (so a crash-looping init is attributable), one retry after
+ * pause(), and the result is fed to the health layer. */
+template <typename Block, typename Crumb, typename Init, typename Pause>
+inline bool bootChannel(Health &h, bool &guarded, uint8_t sub, uint32_t nowMs,
+                        Block block, Crumb crumb, Init init, Pause pause) {
+  guarded = block(sub);
+  if (guarded) return false;
+  crumb(sub);
+  bool ok = init();
+  if (!ok) { pause(); crumb(sub); ok = init(); }
+  healthOnResult(h, ok, nowMs);
+  return ok;
+}
+
 // ---------------------------------------------------------------- DS18B20 ROM pinning
 /* Canopy = first probe ever discovered, soil = second; pinned by ROM so a dead probe never
  * promotes the other one into its role. Persisted in NVS ps17/ds_rom as a 17-byte blob. */
@@ -159,6 +175,8 @@ struct DsPins {
 };
 struct DsMatch { int canopy = -1, soil = -1; bool changed = false; };   // indices into the scanned list
 
+/* Accepted limitation: with a canopy-only pin, a replacement canopy probe that appears while the
+ * old one is dead is adopted as soil. dsRomReset() (desk serial command) is the fix. */
 inline DsMatch dsAssign(DsPins &p, const uint8_t (*roms)[8], int n) {
   DsMatch m;
   for (int i = 0; i < n; i++) {

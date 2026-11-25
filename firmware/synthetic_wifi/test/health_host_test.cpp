@@ -419,6 +419,54 @@ static void sht_failed_read_restarts_clock() {
   CHECK(s.update(98.0f, 95, 30, t + 65 * MIN));
 }
 
+static void ds_mutant_killers() {
+  beginCase("ds_mutant_killers");
+  uint8_t R[2][8];
+  // canopy pinned at index 0, a second probe appears at index 1: it becomes soil, canopy stays 0
+  DsPins p; rom(R[0], 3);
+  dsAssign(p, R, 1);
+  rom(R[1], 4);
+  DsMatch m = dsAssign(p, R, 2);
+  CHECK(m.canopy == 0 && m.soil == 1 && m.changed && p.hasSoil && eq8(p.soil, R[1]));
+  // canopy-only pin: the zeroed soil bytes must not match an all-zero ROM as an existing pin
+  DsPins q; rom(R[0], 3); dsAssign(q, R, 1);
+  memset(R[1], 0, 8);
+  m = dsAssign(q, R, 2);
+  CHECK(m.soil == 1 && m.changed && q.hasSoil);
+}
+
+struct BootLog { int inits = 0; int crumbs[8]; int nc = 0; int order[16]; int no = 0; };
+static BootLog g_bl;
+static void boot_blocked_channel_never_inited() {
+  beginCase("boot_blocked_channel_never_inited");
+  g_bl = BootLog();
+  Health h; bool guarded = false;
+  bool ok = bootChannel(h, guarded, GD_MLX, 100,
+      [](uint8_t) { return true; }, [](uint8_t) { g_bl.nc++; },
+      []() { g_bl.inits++; return true; }, []() {});
+  CHECK(!ok && guarded && g_bl.inits == 0 && g_bl.nc == 0);
+  CHECK(!h.probed && h.st == S_ABSENT);
+  // not blocked: crumbed with its sub code before init, state recorded
+  Health h2; bool g2 = true;
+  ok = bootChannel(h2, g2, GD_ADS, 100,
+      [](uint8_t) { return false; },
+      [](uint8_t sub) { g_bl.order[g_bl.no++] = 100 + sub; },
+      []() { g_bl.order[g_bl.no++] = 1; return true; }, []() {});
+  CHECK(ok && !g2 && h2.st == S_OK && g_bl.no == 2 && g_bl.order[0] == 100 + GD_ADS && g_bl.order[1] == 1);
+  // a failing init is retried, and crumbed again before the retry (crash-looping init is attributable)
+  g_bl = BootLog(); Health h3; bool g3 = false; int tries = 0;
+  static int *tp; tp = &tries;
+  ok = bootChannel(h3, g3, GD_DS, 100,
+      [](uint8_t) { return false; },
+      [](uint8_t sub) { g_bl.order[g_bl.no++] = sub; },
+      []() { return ++*tp > 1; }, []() { g_bl.order[g_bl.no++] = 99; });
+  CHECK(ok && g_bl.no == 3 && g_bl.order[0] == GD_DS && g_bl.order[1] == 99 && g_bl.order[2] == GD_DS);
+  Health h4; bool g4 = false;
+  ok = bootChannel(h4, g4, GD_BME, 100, [](uint8_t) { return false; }, [](uint8_t) {},
+                   []() { return false; }, []() {});
+  CHECK(!ok && h4.probed && h4.st == S_ABSENT);
+}
+
 int main() {
   bme_garbage_rejected();
   two_fails_to_suspect();
@@ -445,6 +493,8 @@ int main() {
   skipped_powercycle_keeps_step();
   ds_rom_pinning();
   sht_failed_read_restarts_clock();
+  ds_mutant_killers();
+  boot_blocked_channel_never_inited();
   if (getenv("HEALTH_CANARY")) { beginCase("canary"); CHECK(false); }
   printf("\nhealth_host_test: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

@@ -298,6 +298,16 @@ static void sensResult(SensChan c, bool ok, uint32_t now) {
 /* Block hook first (a blocked driver is skipped and reported "guarded"). */
 static bool sensBlocked(SensChan c, uint8_t sub) { return s_guarded[c] = (s_block && s_block(sub)); }
 static void sensCrumb(uint8_t sub) { if (s_crumb) s_crumb(sub); }
+static uint8_t sensGuardId(SensChan c) {
+  switch (c) {
+    case CH_BME: return GD_BME;
+    case CH_SHT: return GD_SHT;
+    case CH_ADS: return GD_ADS;
+    case CH_MLX: return GD_MLX;
+    case CH_CANOPY: case CH_SOIL: return GD_DS;
+    default: return GD_RAIN;
+  }
+}
 static float sensLast(SensChan c) { return s_health[c].st == S_OK ? s_health[c].last : NAN; }
 static uint32_t sensDt(SensChan c, uint32_t now) { return (uint32_t)(now - s_health[c].lastGoodMs); }
 
@@ -314,9 +324,14 @@ inline void sensorsBegin() {
   sensWireBegin();
   uint32_t now = (uint32_t)millis();
   for (int c = 0; c < CH_N; c++) {
-    bool ok = sensEnsure((SensChan)c);
-    if (!ok) { delay(50); ok = sensEnsure((SensChan)c); }         // one retry before calling it absent
-    healthOnResult(s_health[c], ok, now);
+    SensChan ch = (SensChan)c;
+    uint8_t sub = sensGuardId(ch);
+    // blocked: no init, no bus traffic, reported "guarded"; else crumbed, one retry before "absent"
+    bootChannel(s_health[c], s_guarded[c], sub, now,
+                [](uint8_t b) { return s_block && s_block(b); },
+                [](uint8_t b) { sensCrumb(b); },
+                [ch]() { return sensEnsure(ch); },
+                []() { delay(50); });
   }
 }
 
