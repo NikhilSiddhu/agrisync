@@ -350,6 +350,63 @@ int main() {
     CHECK(mlPhotoQuery("b", "a.jpg", "", out, 10) == ML_ELONG && out[0] == 0);
   }
 
+  beginCase("desync_batch_matches_clock_skew_vector");
+  {
+    // protocol/1.7/vectors/clock-skew-401-then-ts0-accepted.json: setup body -> request body.
+    static const char kSetup[] = "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"synced\",\"ts_src\":\"cntp\",\"sync_age_s\":120,\"boot\":7,\"up_s\":300,\"sampled_at\":1795584060,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]";
+    static const char kRetry[] = "[{\"device_id\":\"TEST-BOX-1\",\"seq\":1,\"tq\":\"none\",\"ts_src\":\"none\",\"sync_age_s\":null,\"boot\":7,\"up_s\":300,\"sampled_at\":null,\"sht_temp_c\":28.4,\"sht_rh_pct\":61.2,\"sht_heater_s_ago\":3600,\"air_temp_c\":28.3,\"humidity_pct\":61.0,\"pressure_hpa\":1008.3,\"canopy_temp_c\":27.1,\"soil_temp_c\":24.6,\"soil_kpa\":31.5,\"leaf_wet_mv\":412,\"rain_tips\":0,\"rain_wet\":0.0,\"sky_temp_c\":12.5,\"ir_amb_c\":27.0,\"panel_v\":null,\"battery_v\":12.9,\"power_state\":0,\"sens\":{\"sht\":\"ok\",\"bme\":\"ok\",\"mlx\":\"ok\",\"soil\":\"ok\",\"leaf\":\"ok\",\"rain\":\"ok\"},\"modem_steps\":{\"attach\":1,\"pdp\":1,\"http\":1},\"crash\":null,\"reset\":null,\"core\":\"3.3.13\",\"idf\":\"5.5.6\",\"firmware\":\"1.7.0\",\"rssi\":-75,\"free_heap\":182340,\"min_heap\":150120,\"flash_free_kb\":1920,\"interval_s\":300,\"set_seq\":0,\"q_unacked\":0,\"ota_state\":null}]";
+    static char buf[2048];
+    strcpy(buf, kSetup);
+    int n = mlDesyncBatch(buf, strlen(buf), sizeof buf);
+    CHECK(n == (int)strlen(kRetry));
+    CHECK(strcmp(buf, kRetry) == 0);
+    CHECK(mlDesyncBatch(buf, strlen(buf), sizeof buf) == (int)strlen(kRetry));   // idempotent
+    CHECK(strcmp(buf, kRetry) == 0);
+  }
+
+  beginCase("desync_batch_edges");
+  {
+    char buf[256];
+    // Keys only: the same words inside string values are left alone; escapes respected.
+    strcpy(buf, "[{\"note\":\"\\\"tq\\\":\\\"synced\\\"\",\"tq\":\"synced\",\"x\":\"sampled_at\"}]");
+    char want[256];
+    strcpy(want, "[{\"note\":\"\\\"tq\\\":\\\"synced\\\"\",\"tq\":\"none\",\"x\":\"sampled_at\"}]");
+    CHECK(mlDesyncBatch(buf, strlen(buf), sizeof buf) == (int)strlen(want));
+    CHECK(strcmp(buf, want) == 0);
+    // Growth: short values get longer; two records, all four keys, whitespace after ':'.
+    strcpy(buf, "[{\"tq\": \"x\",\"sync_age_s\":0,\"sampled_at\":5},{\"ts_src\":\"nitz\",\"sampled_at\":null}]");
+    strcpy(want, "[{\"tq\": \"none\",\"sync_age_s\":null,\"sampled_at\":null},{\"ts_src\":\"none\",\"sampled_at\":null}]");
+    size_t L = strlen(buf);
+    CHECK(mlDesyncBatch(buf, L, strlen(want) + 1) == (int)strlen(want));
+    CHECK(strcmp(buf, want) == 0);
+    // One byte short: refused, buffer unchanged.
+    strcpy(buf, "[{\"tq\":\"x\",\"sync_age_s\":0}]");
+    char keep[256];
+    strcpy(keep, buf);
+    size_t need = strlen("[{\"tq\":\"none\",\"sync_age_s\":null}]") + 1;
+    CHECK(mlDesyncBatch(buf, strlen(buf), need - 1) == -1);
+    CHECK(strcmp(buf, keep) == 0);
+    CHECK(mlDesyncBatch(buf, strlen(buf), need) == (int)need - 1);
+    // Peak growth before a later shrink must also fit: grow 3 then shrink 6.
+    strcpy(buf, "[{\"tq\":\"x\",\"sampled_at\":1795584060}]");
+    strcpy(keep, buf);
+    size_t L2 = strlen(buf);
+    CHECK(mlDesyncBatch(buf, L2, L2 + 3) == -1);        // final fits, the peak does not
+    CHECK(strcmp(buf, keep) == 0);
+    CHECK(mlDesyncBatch(buf, L2, L2 + 4) == (int)L2 - 3);
+    CHECK(strcmp(buf, "[{\"tq\":\"none\",\"sampled_at\":null}]") == 0);
+    // Malformed: unterminated string, missing value; nothing to do; null and len >= cap.
+    strcpy(buf, "[{\"tq\":\"synced}]");
+    CHECK(mlDesyncBatch(buf, strlen(buf), sizeof buf) == -1);
+    strcpy(buf, "[{\"tq\":}]");
+    CHECK(mlDesyncBatch(buf, strlen(buf), sizeof buf) == -1);
+    strcpy(buf, "[{\"a\":1}]");
+    CHECK(mlDesyncBatch(buf, strlen(buf), sizeof buf) == (int)strlen("[{\"a\":1}]"));
+    CHECK(strcmp(buf, "[{\"a\":1}]") == 0);
+    CHECK(mlDesyncBatch(nullptr, 0, 10) == -1);
+    CHECK(mlDesyncBatch(buf, 10, 10) == -1);
+  }
+
   printf("\nmainlogic: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

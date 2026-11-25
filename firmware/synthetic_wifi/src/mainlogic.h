@@ -251,3 +251,79 @@ inline int mlLinkVerdict(int status) {
   if ((status >= 100 && status <= 599) || status == -8) return 1;
   return 0;
 }
+
+// After a 401 clock_skew the box drops to tq none and resends the same records signed with ts 0
+// (vector clock-skew-401-then-ts0-accepted): every "tq" and "ts_src" becomes "none", every
+// "sync_age_s" and "sampled_at" becomes null, all else byte-identical. Keys only: text inside
+// strings is never touched. In place; returns the new length, or -1 (malformed, or the result
+// would not fit cap including the NUL) with buf unchanged.
+inline int mlDesyncBatch(char *buf, size_t len, size_t cap) {
+  if (!buf || len >= cap) return -1;
+  // Pass 1 finds the values; pass 2 slides the text to the end of buf and copies it forward,
+  // so the write point never passes the read point (checked: the peak growth fits the slack).
+  struct Edit { uint32_t at; uint16_t oldLen; uint16_t none; };   // none: "\"none\"", else null
+  static const size_t MAXE = 4 * 32 + 8;               // 4 keys x the 32-record batch cap
+  Edit ed[MAXE];
+  size_t ne = 0;
+  long grow = 0, peak = 0;
+  bool inStr = false;
+  size_t strStart = 0;
+  for (size_t i = 0; i < len; i++) {
+    char c = buf[i];
+    if (inStr) {
+      if (c == '\\') { i++; continue; }
+      if (c != '"') continue;
+      inStr = false;
+      size_t keyLen = i - strStart - 1;
+      const char *key = buf + strStart + 1;
+      size_t j = i + 1;
+      while (j < len && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n' || buf[j] == '\r')) j++;
+      if (j >= len || buf[j] != ':') continue;          // a value string, not a key
+      const char *rep = nullptr;
+      if ((keyLen == 2 && !memcmp(key, "tq", 2)) || (keyLen == 6 && !memcmp(key, "ts_src", 6))) rep = "\"none\"";
+      else if ((keyLen == 10 && !memcmp(key, "sync_age_s", 10)) || (keyLen == 10 && !memcmp(key, "sampled_at", 10))) rep = "null";
+      if (!rep) continue;
+      j++;
+      while (j < len && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n' || buf[j] == '\r')) j++;
+      if (j >= len) return -1;
+      size_t v = j;
+      if (buf[v] == '"') {
+        size_t k = v + 1;
+        while (k < len && buf[k] != '"') k += buf[k] == '\\' ? 2 : 1;
+        if (k >= len) return -1;
+        j = k + 1;
+      } else {
+        while (j < len && buf[j] != ',' && buf[j] != '}' && buf[j] != ']' && buf[j] != ' ' && buf[j] != '\n') j++;
+        if (j == v) return -1;
+      }
+      if (ne >= MAXE || j - v > 0xFFFF) return -1;
+      ed[ne++] = {(uint32_t)v, (uint16_t)(j - v), (uint16_t)(rep[0] == '"')};
+      grow += (long)strlen(rep) - (long)(j - v);
+      if (grow > peak) peak = grow;
+      i = j - 1;
+    } else if (c == '"') {
+      inStr = true;
+      strStart = i;
+    }
+  }
+  if (inStr) return -1;
+  long newLen = (long)len + grow;
+  size_t slack = cap - 1 - len;
+  if ((size_t)newLen + 1 > cap || (size_t)peak > slack) return -1;
+  if (ne == 0) return (int)len;
+  memmove(buf + slack, buf, len);
+  size_t w = 0, r = 0;
+  for (size_t e = 0; e < ne; e++) {
+    size_t n = ed[e].at - r;
+    memmove(buf + w, buf + slack + r, n);
+    w += n;
+    const char *rep = ed[e].none ? "\"none\"" : "null";
+    size_t repLen = strlen(rep);
+    memcpy(buf + w, rep, repLen);
+    w += repLen;
+    r = ed[e].at + ed[e].oldLen;
+  }
+  memmove(buf + w, buf + slack + r, len - r);
+  buf[newLen] = 0;
+  return (int)newLen;
+}
