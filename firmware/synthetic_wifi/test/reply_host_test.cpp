@@ -197,20 +197,20 @@ int main() {
     CHECK(!parseErrorCode("{\"error\":\"clock_skew\"}", 22, c, 0) && !parseErrorCode(nullptr, 3, c, sizeof c) && !parseErrorCode("{}", 2, nullptr, 4)); }
 
   beginCase("clock_skew_classified");
-  CHECK(classifyReply(401, "clock_skew") == ReplyClass::ClockSkew);
-  CHECK(classifyReply(401, "unauthorized") == ReplyClass::AuthFail);
-  CHECK(classifyReply(401, "") == ReplyClass::AuthFail && classifyReply(401, nullptr) == ReplyClass::AuthFail);
-  CHECK(classifyReply(200, nullptr) == ReplyClass::Ok && classifyReply(204, "") == ReplyClass::Ok && classifyReply(299, "x") == ReplyClass::Ok);
-  CHECK(classifyReply(200, "clock_skew") == ReplyClass::Ok);                       // the status decides first
-  CHECK(classifyReply(500, nullptr) == ReplyClass::Retry && classifyReply(503, "x") == ReplyClass::Retry && classifyReply(0, nullptr) == ReplyClass::Retry && classifyReply(-1, nullptr) == ReplyClass::Retry);
-  CHECK(classifyReply(413, nullptr) == ReplyClass::Retry && classifyReply(404, nullptr) == ReplyClass::Retry && classifyReply(301, nullptr) == ReplyClass::Retry);
-  CHECK(classifyReply(400, "clock_skew") == ReplyClass::Retry);                    // only a 401 is clock skew
+  CHECK(classifyReply(401, "clock_skew", false) == ReplyClass::ClockSkew);
+  CHECK(classifyReply(401, "unauthorized", false) == ReplyClass::AuthFail);
+  CHECK(classifyReply(401, "", false) == ReplyClass::AuthFail && classifyReply(401, nullptr, false) == ReplyClass::AuthFail);
+  CHECK(classifyReply(200, nullptr, false) == ReplyClass::Ok && classifyReply(204, "", false) == ReplyClass::Ok && classifyReply(299, "x", false) == ReplyClass::Ok);
+  CHECK(classifyReply(200, "clock_skew", false) == ReplyClass::Ok);                       // the status decides first
+  CHECK(classifyReply(500, nullptr, false) == ReplyClass::Retry && classifyReply(503, "x", false) == ReplyClass::Retry && classifyReply(0, nullptr, false) == ReplyClass::Retry && classifyReply(-1, nullptr, false) == ReplyClass::Retry);
+  CHECK(classifyReply(413, nullptr, false) == ReplyClass::Retry && classifyReply(404, nullptr, false) == ReplyClass::Retry && classifyReply(301, nullptr, false) == ReplyClass::Retry);
+  CHECK(classifyReply(400, "clock_skew", false) == ReplyClass::Retry);                    // only a 401 is clock skew
   { // the vector: a 401 clock_skew body names itself
     char c[40];
-    CHECK(parseErrorCode("{\"error\":\"clock_skew\"}", 22, c, sizeof c) && classifyReply(401, c) == ReplyClass::ClockSkew); }
+    CHECK(parseErrorCode("{\"error\":\"clock_skew\"}", 22, c, sizeof c) && classifyReply(401, c, false) == ReplyClass::ClockSkew); }
 
   beginCase("lost_400_classified");
-  CHECK(classifyReply(400, "lost_above_high_water") == ReplyClass::LostRejected);
+  CHECK(classifyReply(400, "lost_above_high_water", false) == ReplyClass::LostRejected);
   CHECK(classifyReply(400, "lost_above_high_water", true) == ReplyClass::LostRejected);
   CHECK(classifyReply(400, nullptr, true) == ReplyClass::LostRejected);            // a malformed range: any 400 to a body that carried lost
   CHECK(classifyReply(400, "", true) == ReplyClass::LostRejected);

@@ -154,7 +154,7 @@ enum class ReplyClass { Ok, ClockSkew, AuthFail, LostRejected, Retry };
 /* What a reply means. The status decides first. carriedLost: the request body held a
    lost declaration, so any 400 is taken to be about it (a malformed range, or
    lost_above_high_water) and the next batch goes without. */
-inline ReplyClass classifyReply(int status, const char *errorCode, bool carriedLost = false) {
+inline ReplyClass classifyReply(int status, const char *errorCode, bool carriedLost) {
   if (status >= 200 && status < 300) return ReplyClass::Ok;
   if (status == 401) return (errorCode && !strcmp(errorCode, "clock_skew")) ? ReplyClass::ClockSkew : ReplyClass::AuthFail;
   if (status == 400 && (carriedLost || (errorCode && !strcmp(errorCode, "lost_above_high_water")))) return ReplyClass::LostRejected;

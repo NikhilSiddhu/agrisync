@@ -15,8 +15,15 @@
  * "missing". Every query is narrowed to [1, highestIssued]: a seq the box never issued
  * cannot be lost, and the Pi answers 400 lost_above_high_water for one.
  *
- * A 400 means the next batch goes without "lost", the error is counted, and the same
- * declaration is never sent again (LostState.rejectedHash).
+ * A 400 means the next batch goes without "lost" and the error is counted. The same
+ * declaration is held back (LostState.rejectedHash) until an Ok batch whose last seq
+ * is >= the refused declaration's largest b: the server's high water has then passed
+ * it, so it is tried once more. A second refusal records it again: at most one try per
+ * change of server state, never a loop.
+ *
+ * Callers build the readings array with queueBuildBatch(buf, BATCH_ARRAY_CAP, ...) and
+ * the POST body with buildBatchBody into BATCH_BODY_CAP bytes. Passing a larger cap to
+ * queueBuildBatch lets the array outgrow the wrapper, and the batch would not be sent.
  *
  * Needs queue.h (queueUnheld). Host test: test/lost_host_test.cpp.
  */
@@ -30,13 +37,19 @@
 
 static const int LOST_MAX_RANGES = 8;
 static const size_t BATCH_ID_MAX = 32;
-/* The largest batch body: the largest array the queue builds (Q_BATCH_MAX_BYTES), a
-   32-character id, 8 ranges of uint32 extremes ("[4294967295,4294967295]," x 8), the
-   framing, and the NUL. */
-static const size_t BATCH_BODY_CAP = Q_BATCH_MAX_BYTES + 14 + BATCH_ID_MAX + 13 + 9 + 8 * 24 + 2 + 1;
+/* The cap to give queueBuildBatch: the array it builds then never exceeds
+   Q_BATCH_MAX_BYTES characters plus the NUL. */
+static const size_t BATCH_ARRAY_CAP = Q_BATCH_MAX_BYTES + 1;
+/* Wrapper around the array, at most: {"device_id":" (14), a 32-character id, ","readings": (13),
+   ,"lost":[ (9), 8 ranges of uint32 extremes "[4294967295,4294967295]," (8 x 24), ]} (2). */
+static const size_t BATCH_WRAPPER_MAX = 14 + BATCH_ID_MAX + 13 + 9 + 8 * 24 + 2;
+static const size_t BATCH_BODY_CAP = BATCH_ARRAY_CAP + BATCH_WRAPPER_MAX;
+static_assert(BATCH_BODY_CAP >= BATCH_ARRAY_CAP + BATCH_WRAPPER_MAX, "a full array plus the worst wrapper must fit the body buffer");
+static_assert(BATCH_ARRAY_CAP == Q_BATCH_MAX_BYTES + 1, "the array cap follows the queue's batch limit");
 
 struct LostState {
   uint32_t rejectedHash;       // hash of the declaration the Pi refused; 0 = none
+  uint32_t rejectedMaxB;       // the largest b in that declaration
   uint32_t errors;             // declarations the Pi answered with a 400
   bool skipNext;               // the next batch is a plain array
   uint32_t suppressed;         // times a refused declaration was held back
@@ -90,13 +103,20 @@ inline int lostCompose(const Reply &last, uint32_t firstSeq, bool batchEmpty, ui
   return n;
 }
 
-/* What happened to the batch that carried `sent` (n ranges, 0 if none). */
-inline void lostOnReply(LostState &st, ReplyClass c, const uint32_t sent[][2], int n) {
+/* What happened to the batch that carried `sent` (n ranges, 0 if none). batchLastSeq:
+   the highest seq in that batch's readings (0 if it had none). */
+inline void lostOnReply(LostState &st, ReplyClass c, const uint32_t sent[][2], int n, uint32_t batchLastSeq) {
   if (c == ReplyClass::LostRejected) {
     st.errors++;
-    if (n > 0 && sent) { st.rejectedHash = lostHash(sent, n); st.skipNext = true; }
+    if (n > 0 && sent) {
+      st.rejectedHash = lostHash(sent, n);
+      st.rejectedMaxB = 0;
+      for (int i = 0; i < n; i++) if (sent[i][1] > st.rejectedMaxB) st.rejectedMaxB = sent[i][1];
+      st.skipNext = true;
+    }
   } else if (c == ReplyClass::Ok) {
     st.skipNext = false;                                // the plain batch (or the declaration) was stored
+    if (st.rejectedHash && batchLastSeq >= st.rejectedMaxB) st.rejectedHash = 0;   // the server has moved past it: one more try
   }
 }
 

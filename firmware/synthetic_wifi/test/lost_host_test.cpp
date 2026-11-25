@@ -99,7 +99,7 @@ int main() {
     CHECK_RANGES(compose(reply({}, 10), 15, false, 17, st), {{10, 11}, {13, 14}});   // the batch starts at 15
     // as the real queue behaves: resend_from reopens 12, so the batch starts at 12
     queueResendFrom(10);
-    char buf[BATCH_BODY_CAP]; uint32_t first = 0, last = 0;
+    char buf[BATCH_ARRAY_CAP]; uint32_t first = 0, last = 0;
     CHECK(queueBuildBatch(buf, sizeof buf, 12, &first, &last) == 4 && first == 12);
     CHECK_RANGES(compose(reply({}, 10), first, false, 17, st), {{10, 11}});
     // resend_from at or above the batch start: nothing below it to declare
@@ -114,7 +114,7 @@ int main() {
     addAll({1, 2, 3, 4, 5});
     queueOnAck(5);                                    // nothing unacked left to send
     LostState st = {};
-    char buf[BATCH_BODY_CAP]; uint32_t first = 9, last = 9;
+    char buf[BATCH_ARRAY_CAP]; uint32_t first = 9, last = 9;
     CHECK(queueBuildBatch(buf, sizeof buf, 12, &first, &last) == 0 && first == 0);
     CHECK_STR(buf, "[]");
     Ranges d = compose(reply({{6, 8}}), first, true, 12, st);                  // 6..8 never held, 9..12 never issued to flash either
@@ -143,13 +143,13 @@ int main() {
     char tiny[8];
     CHECK(buildBatchBody("TEST-BOX-1", "[]", 2, out, n, tiny, 0) == 0 && buildBatchBody("TEST-BOX-1", "[]", 2, out, n, tiny, sizeof tiny) == 0);   // no room: nothing
     // the Pi answers 400 lost_above_high_water
-    lostOnReply(st, classifyReply(400, "lost_above_high_water", true), out, n);
+    lostOnReply(st, classifyReply(400, "lost_above_high_water", true), out, n, 5);
     CHECK(st.errors == 1 && st.skipNext);
     CHECK(lostCompose(r, 4, false, 5, out, st) == 0);                          // the next batch is a plain array
     CHECK(lostCompose(r, 4, false, 5, out, st) == 0);                          // and stays one until a reply
-    lostOnReply(st, ReplyClass::Retry, nullptr, 0);                            // no answer: still plain
+    lostOnReply(st, ReplyClass::Retry, nullptr, 0, 0);                            // no answer: still plain
     CHECK(st.skipNext && lostCompose(r, 4, false, 5, out, st) == 0);
-    lostOnReply(st, ReplyClass::Ok, nullptr, 0);                               // the plain batch was stored
+    lostOnReply(st, ReplyClass::Ok, nullptr, 0, 2);                            // the plain batch was stored (its last seq is below b = 3)
     CHECK(!st.skipNext && st.errors == 1);
     uint32_t sup = st.suppressed;
     CHECK(lostCompose(r, 4, false, 5, out, st) == 0);                          // the same declaration is dropped, not sent
@@ -158,11 +158,11 @@ int main() {
     // a malformed-range 400 (any 400 to a body that carried lost) is handled the same way
     LostState s2 = {};
     n = lostCompose(r, 4, false, 5, out, s2);
-    lostOnReply(s2, classifyReply(400, "", true), out, n);
+    lostOnReply(s2, classifyReply(400, "", true), out, n, 5);
     CHECK(s2.errors == 1 && s2.skipNext && lostCompose(r, 4, false, 5, out, s2) == 0);
     // a LostRejected for a body that carried nothing is counted but sets nothing to skip
     LostState s3 = {};
-    lostOnReply(s3, ReplyClass::LostRejected, nullptr, 0);
+    lostOnReply(s3, ReplyClass::LostRejected, nullptr, 0, 0);
     CHECK(s3.errors == 1 && !s3.skipNext); }
 
   beginCase("lost_never_above_batch_unless_missing");
@@ -254,7 +254,6 @@ int main() {
     std::vector<char> out(BATCH_BODY_CAP);
     size_t n = buildBatchBody(id.c_str(), big.c_str(), big.size(), l, 8, out.data(), out.size());
     CHECK(n > big.size() && n + 1 <= BATCH_BODY_CAP && strlen(out.data()) == n);
-    CHECK(n + 1 + 8 <= BATCH_BODY_CAP || true);
     printf("  worst case body %zu of BATCH_BODY_CAP %zu\n", n, (size_t)BATCH_BODY_CAP); }
 
   beginCase("body_rejects_bad_input");
@@ -280,25 +279,25 @@ int main() {
   beginCase("lost_state_transitions");
   { LostState st = {};
     uint32_t d[2][2] = {{1, 3}, {7, 7}}, d2[1][2] = {{9, 9}};
-    lostOnReply(st, ReplyClass::Ok, d, 2);
+    lostOnReply(st, ReplyClass::Ok, d, 2, 0);
     CHECK(!st.skipNext && st.errors == 0);
     for (ReplyClass c : {ReplyClass::ClockSkew, ReplyClass::AuthFail, ReplyClass::Retry}) {
-      lostOnReply(st, c, d, 2);
+      lostOnReply(st, c, d, 2, 0);
       CHECK(!st.skipNext && st.errors == 0);                                  // only a LostRejected counts
     }
-    lostOnReply(st, ReplyClass::LostRejected, d, 2);
+    lostOnReply(st, ReplyClass::LostRejected, d, 2, 0);
     CHECK(st.skipNext && st.errors == 1);
     uint32_t h1 = st.rejectedHash;
-    lostOnReply(st, ReplyClass::Ok, d, 0);
+    lostOnReply(st, ReplyClass::Ok, d, 0, 0);
     CHECK(!st.skipNext);
-    lostOnReply(st, ReplyClass::LostRejected, d2, 1);                         // a different declaration rejected later
+    lostOnReply(st, ReplyClass::LostRejected, d2, 1, 0);                         // a different declaration rejected later
     CHECK(st.errors == 2 && st.skipNext && st.rejectedHash != h1);
     // the same pairs in the same order hash the same; a different one does not
     LostState a = {}, b = {};
     uint32_t x[2][2] = {{1, 3}, {7, 7}}, y[2][2] = {{1, 3}, {7, 8}};
-    lostOnReply(a, ReplyClass::LostRejected, d, 2); lostOnReply(b, ReplyClass::LostRejected, x, 2);
+    lostOnReply(a, ReplyClass::LostRejected, d, 2, 0); lostOnReply(b, ReplyClass::LostRejected, x, 2, 0);
     CHECK(a.rejectedHash == b.rejectedHash);
-    lostOnReply(b, ReplyClass::LostRejected, y, 2);
+    lostOnReply(b, ReplyClass::LostRejected, y, 2, 0);
     CHECK(a.rejectedHash != b.rejectedHash); }
 
   beginCase("lost_with_real_batch");
@@ -307,7 +306,7 @@ int main() {
     // 1..3 acked, 4..5 dropped on the box, 6..14 held and unacked; the Pi lists 4..5 missing
     for (uint32_t s = 6; s <= 14; s++) add(s);
     uint32_t first = 0, last = 0;
-    std::vector<char> buf(BATCH_BODY_CAP), body(BATCH_BODY_CAP);
+    std::vector<char> buf(BATCH_ARRAY_CAP), body(BATCH_BODY_CAP);
     int cnt = queueBuildBatch(buf.data(), buf.size(), 12, &first, &last);
     CHECK(cnt == 9 && first == 6 && last == 14);
     uint32_t out[8][2];
@@ -320,6 +319,55 @@ int main() {
     CHECK(bs.size() > 4 && bs.compare(bs.size() - 18, 18, "}],\"lost\":[[4,5]]}") == 0);
     // without a declaration the body is the queue's array, byte for byte
     CHECK(buildBatchBody("TEST-BOX-1", buf.data(), strlen(buf.data()), nullptr, 0, body.data(), body.size()) == strlen(buf.data()) && strcmp(body.data(), buf.data()) == 0); }
+
+  beginCase("lost_rejected_retried_once_after_high_water_passes");
+  { fresh();
+    addAll({20, 21});
+    LostState st = {};
+    Reply r = reply({{10, 12}});
+    uint32_t out[8][2];
+    int n = lostCompose(r, 20, false, 21, out, st);
+    CHECK(n == 1 && out[0][0] == 10 && out[0][1] == 12);
+    lostOnReply(st, ReplyClass::LostRejected, out, n, 21);
+    CHECK(st.rejectedMaxB == 12 && st.skipNext && st.errors == 1);
+    lostOnReply(st, ReplyClass::Ok, nullptr, 0, 11);                            // Ok below b: the server has not passed it
+    CHECK(!st.skipNext && st.rejectedHash != 0);
+    CHECK(lostCompose(r, 20, false, 21, out, st) == 0 && st.suppressed == 1);   // still held back
+    lostOnReply(st, ReplyClass::Ok, nullptr, 0, 12);                            // last >= b: tried once more
+    CHECK(st.rejectedHash == 0);
+    n = lostCompose(r, 20, false, 21, out, st);
+    CHECK(n == 1 && out[0][0] == 10 && out[0][1] == 12);
+    lostOnReply(st, ReplyClass::LostRejected, out, n, 21);                      // refused again: suppressed again
+    CHECK(st.errors == 2 && st.skipNext && st.rejectedHash != 0);
+    lostOnReply(st, ReplyClass::Ok, nullptr, 0, 11);
+    CHECK(lostCompose(r, 20, false, 21, out, st) == 0);
+    lostOnReply(st, ReplyClass::Ok, nullptr, 0, 40);
+    CHECK(lostCompose(r, 20, false, 21, out, st) == 1);                         // once per change of server state
+    // after the retry is allowed, further Ok replies change nothing: only a new 400 re-arms the hold
+    lostOnReply(st, ReplyClass::Ok, out, 1, 21);
+    CHECK(lostCompose(r, 20, false, 21, out, st) == 1); }
+
+  beginCase("batch_array_cap_worst_case");
+  { fresh();
+    // fill a batch to the byte limit with large records, then wrap it with the worst declaration
+    std::string pad(Q_MAX_JSON - 40, 'p');
+    for (uint32_t s = 100; s < 104; s++) {
+      std::string j = "{\"seq\":" + std::to_string(s) + ",\"x\":\"" + pad + "\"}";
+      CHECK(queueAppend(j.c_str(), s));
+    }
+    std::vector<char> arr(BATCH_ARRAY_CAP), body(BATCH_BODY_CAP);
+    uint32_t first = 0, last = 0;
+    int cnt = queueBuildBatch(arr.data(), arr.size(), 12, &first, &last);
+    CHECK(cnt >= 1 && strlen(arr.data()) <= Q_BATCH_MAX_BYTES);
+    uint32_t l[8][2];
+    for (int i = 0; i < 8; i++) { l[i][0] = 4294967286u + i; l[i][1] = 4294967295u; }
+    l[0][0] = 1;
+    std::string id(32, 'D');
+    CHECK(buildBatchBody(id.c_str(), arr.data(), strlen(arr.data()), l, 8, body.data(), body.size()) > 0);
+    // an exactly full array (Q_BATCH_MAX_BYTES characters) still fits
+    std::string full = "[" + std::string(Q_BATCH_MAX_BYTES - 2, 'x') + "]";
+    CHECK(buildBatchBody(id.c_str(), full.c_str(), full.size(), l, 8, body.data(), body.size()) > 0);
+    printf("  array cap %zu, wrapper max %zu, body cap %zu\n", (size_t)BATCH_ARRAY_CAP, (size_t)BATCH_WRAPPER_MAX, (size_t)BATCH_BODY_CAP); }
 
   if (getenv("LOSTTEST_CANARY")) { beginCase("canary: must fail"); CHECK(1 == 2); }
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
