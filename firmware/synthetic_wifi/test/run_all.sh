@@ -62,6 +62,13 @@ if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release" == *"$filter
   echo "=== glue (python -I -B)"
   if python3 -I -B "$here/glue_check.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: glue"; fail=$((fail+1)); failed+=("glue"); fi
+  # sign_release.py refuses bench images and a wrong --version (needs cryptography: python3 if it has it,
+  # else Rootstock's venv, read only). FAILS, never skips, when neither has it.
+  echo "=== sign_release (python -I -B)"
+  spy=python3
+  python3 -I -c 'import cryptography' 2>/dev/null || spy="${SIGN_PY:-${PROTOCOL_DIR%/protocol/1.7}/.venv/bin/python}"
+  if "$spy" -I -B "$root/tools/test_sign_release.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: sign_release ($spy)"; fail=$((fail+1)); failed+=("sign_release"); fi
 fi
 
 echo

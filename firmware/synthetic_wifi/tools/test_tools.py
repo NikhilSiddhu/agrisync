@@ -35,8 +35,10 @@ def make_key(tmp: Path, name="k1.pem"):
     return key, path
 
 
-def fake_image(n=4096, tail=b""):
-    return b"\xe9" + bytes((i * 7 + 3) & 0xFF for i in range(n - 1 - len(tail))) + tail
+def fake_image(n=4096, tail=b"", version="1.7.1"):
+    # sign_release refuses an image without its --version as a C string (FIRMWARE_VERSION).
+    head = b"\xe9\x00" + version.encode() + b"\x00"
+    return head + bytes((i * 7 + 3) & 0xFF for i in range(n - len(head) - len(tail))) + tail
 
 
 def run_sign(tmp, image=None, key_path=None, extra=(), env_file=None, version="1.7.1"):
@@ -1163,7 +1165,7 @@ def bench(tmp_path):
     rel_key, rel_path = make_key(tmp_path, "rel.pem")
     set_key, _ = make_key(tmp_path, "set.pem")
     for ver, seq, n in (("1.7.1", "7", 3000), ("1.7.2", "8", 3500)):
-        rc, out = run_sign(tmp_path, image=fake_image(n), key_path=rel_path, version=ver,
+        rc, out = run_sign(tmp_path, image=fake_image(n, version=ver), key_path=rel_path, version=ver,
                            extra=("--seq", seq))
         assert rc == 0
     with mock_server.MockServer({DEV: KEY}, now=NOW, settings_key=set_key, release_key=rel_key,

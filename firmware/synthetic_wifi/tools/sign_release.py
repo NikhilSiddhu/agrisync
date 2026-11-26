@@ -16,6 +16,12 @@ size and sha256 describe every byte served, the 512-byte trailer included.
 
 The image is refused if it contains any secret from the AgriSync .env (the rule of
 scripts/publish_firmware.py), is not an ESP32 app image, or does not fit the update slot.
+The image is also refused if it is a bench image: it holds a BENCH FAULT / BENCH IMAGE / BENCH HOST
+banner, "bench test image" or a bench fault name (main.cpp, tools/build_env.py). --allow-bench-fault-image
+signs it anyway with a loud WARNING naming what was found (T19 R6: the 1.7.2 ctor_abort and 1.7.3
+bad_host cell_bench images); it waives no other check. And it is refused unless --version is the
+image's own FIRMWARE_VERSION, a C string in it ("\0" or another non-version byte, then the version,
+then "\0").
 The key is read only from --key; the default path is never touched unless you leave it out.
 """
 import argparse
@@ -42,6 +48,9 @@ DEFAULT_KEY = "~/agrisync-keys/release_k1.pem"
 MANIFEST_ORDER = ("fw", "min", "size", "sha256", "seq", "exp", "hw")
 SECRET_NAMES = ("DEVICE_HMAC_SECRET", "WIFI_PASSWORD", "DEVICE_API_KEY")
 _VERSION = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
+BENCH_MARKS = (b"BENCH FAULT", b"BENCH IMAGE", b"BENCH HOST", b"bench test image",
+               b"ctor_abort", b"setup_hang", b"bad_host", b"bad_chunk")
+ALLOW_BENCH = "--allow-bench-fault-image"
 REPO_ENV = Path(__file__).resolve().parents[3] / ".env"
 
 
@@ -98,8 +107,25 @@ def secrets_in(data: bytes, env):
     return found
 
 
-def check_image(data: bytes, env):
+def bench_marks(data: bytes):
+    """The bench banners and fault names in the image, in BENCH_MARKS order."""
+    return [m.decode() for m in BENCH_MARKS if m in data]
+
+
+def version_in(data: bytes, version: str) -> bool:
+    """True when the image holds version as a C string of its own (FIRMWARE_VERSION)."""
+    return re.search(rb"(?<![0-9A-Za-z._-])" + re.escape(version.encode()) + rb"\0", data) is not None
+
+
+def check_image(data: bytes, env, version=None, allow_bench=False):
     problems = []
+    marks = bench_marks(data)
+    if marks and not allow_bench:
+        problems.append("a bench image (" + ", ".join(marks) + "): never for the field. Build the field "
+                        f"image with -e esp32dev, or give {ALLOW_BENCH} for a deliberate bench fault image")
+    if version is not None and not version_in(data, version):
+        problems.append(f"FIRMWARE_VERSION {version} is not in the image: --version must be the version it "
+                        "was built with (FW_VERSION)")
     if not data or data[0] != ESP_IMAGE_MAGIC:
         problems.append("not an ESP32 app image (first byte is not 0xE9)")
     if len(data) + SIG_BYTES > SLOT_BYTES:
@@ -174,6 +200,8 @@ def build_parser():
                     help="the .env whose secrets must not be in the image (default: the repo .env)")
     ap.add_argument("--no-env-check", action="store_true",
                     help="skip the secret check entirely (loud WARNING; for a box with no .env)")
+    ap.add_argument(ALLOW_BENCH, dest="allow_bench", action="store_true",
+                    help="sign a bench fault image anyway (loud WARNING naming the fault; T19 R6 only)")
     ap.add_argument("--vectors", type=Path, help="also write test vectors (JSON) here")
     ap.add_argument("--now", type=int, help=argparse.SUPPRESS)
     return ap
@@ -209,10 +237,16 @@ def main(argv=None):
             print(f"sign_release: refused: {env_path} defines none of {', '.join(SECRET_NAMES)}, "
                   "so the check would find nothing", file=sys.stderr)
             return 1
-    problems = check_image(data, env)
+    problems = check_image(data, env, args.version, args.allow_bench)
     if problems:
         print("sign_release: refused:\n  - " + "\n  - ".join(problems), file=sys.stderr)
         return 1
+    marks = bench_marks(data)
+    if marks:
+        print("sign_release: " + "*" * 72 + "\nsign_release: WARNING: signing a BENCH FAULT image ("
+              + ", ".join(marks) + f") as {args.version} because {ALLOW_BENCH} was given. It must "
+              "never reach a field box except as a deliberate T19 R6 force-offer.\nsign_release: "
+              + "*" * 72, file=sys.stderr)
     key = load_private_key(args.key)
     signed = data + image_trailer(key, data)
     now = args.now if args.now is not None else int(time.time())
