@@ -519,7 +519,6 @@ python tools/keys.py gen --out ~/agrisync-keys --settings
 python tools/keys.py header --k1 ~/agrisync-keys/release_k1.pem --k2 ~/agrisync-keys/release_k2.pem --settings-pub ~/agrisync-keys/settings_pub.pem --field --out src/keys_pub.h --banner "// RELEASE KEYS: field season 2026-27"
 ```
 
-<!-- verify flag after tripwire commit -->
 
 - Success: `src/keys_pub.h` starts with the RELEASE banner, not the TEST KEYS banner, and contains the line `#define AGRISYNC_KEYS_FIELD 1`.
 - Rollback: `git checkout -- src/keys_pub.h` restores the committed header. Then re-run.
