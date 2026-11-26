@@ -91,11 +91,15 @@ def ini_transports():
 
 
 class FakeEnv:
-    def __init__(self, pioenv="esp32dev", project_dir=ROOT):
+    def __init__(self, pioenv="esp32dev", project_dir=ROOT, src_dir=None):
         self.cppdefines = []
         self.exit_code = None
         self.pioenv = pioenv
         self.project_dir = project_dir
+        self.src_dir = src_dir or os.path.join(project_dir, "src")
+
+    def subst(self, s):
+        return {"$PROJECT_SRC_DIR": self.src_dir}[s]
 
     def __getitem__(self, k):
         return {"PIOENV": self.pioenv, "PROJECT_DIR": self.project_dir}[k]
@@ -428,6 +432,41 @@ class FieldKeys(unittest.TestCase):
         for e, t in tr.items():
             if e not in be.TEST_KEY_ENVS:
                 self.assertEqual(t, "2", e)
+
+    def test_checks_the_src_dir_the_build_compiles(self):
+        # round 4 fix 4: PLATFORMIO_SRC_DIR / src_dir moves the sources; the check must read that keys_pub.h.
+        p = self.proj()
+        other = os.path.join(p.dir, "other_src")
+        os.makedirs(other)
+        with open(os.path.join(other, "keys_pub.h"), "w") as f:
+            f.write(header(p.points, "AGRISYNC_KEYS_TEST"))
+        self.assertIsNone(be.field_keys("esp32dev", p.environ, p.dir))
+        with self.assertRaisesRegex(be.BuildEnvError, "holds TEST keys"):
+            be.field_keys("esp32dev", p.environ, p.dir, other)
+        env = FakeEnv("esp32dev", p.dir, other)
+        self.assertIsNone(be.apply(env, p.environ))
+        self.assertEqual((env.exit_code, env.cppdefines), (1, []))
+        env = FakeEnv("esp32dev", p.dir)
+        self.assertIsNotNone(be.apply(env, p.environ))
+        self.assertIsNone(env.exit_code)
+
+    def test_commented_out_keys_and_markers_do_not_count(self):
+        good = header(self.proj().points)
+        k1 = good[good.index("inline constexpr uint8_t RELEASE_PUB_K1"):good.index("inline constexpr uint8_t RELEASE_PUB_K2")]
+        fake = header({n: point("fake " + n) for n, _ in KEY_FILES})
+        fk1 = fake[fake.index("inline constexpr uint8_t RELEASE_PUB_K1"):fake.index("inline constexpr uint8_t RELEASE_PUB_K2")]
+        for why, text in (
+                ("// K1", good.replace(k1, "// " + k1.rstrip("\n").replace("\n", "\n// ") + "\n")),
+                ("/* K1 */", good.replace(k1, "/* " + k1 + " */")),
+                ("/* K1 */ before a TEST K1", good.replace(k1, "/* " + k1 + " */\n" + fk1))):
+            with self.subTest(why):
+                p = self.proj(header_text=text)
+                self.refused(p, "RELEASE_PUB_K1")
+        hidden = good.replace("#define AGRISYNC_KEYS_FIELD 1", "/*\n#define AGRISYNC_KEYS_FIELD 1\n*/")
+        self.refused(self.proj(header_text=hidden), "AGRISYNC_KEYS_FIELD")
+        self.assertEqual(be.header_points("/* RELEASE_PUB_K1[65] = { 0x04 }; */\n" + good), be.header_points(good))
+        self.assertEqual(be.header_points("// x */\n" + good), be.header_points(good))
+        self.assertEqual(be.header_points("/* x // y */\n" + good), be.header_points(good))
 
     def test_bench_envs_unaffected(self):
         p = self.proj(marker="AGRISYNC_KEYS_TEST")

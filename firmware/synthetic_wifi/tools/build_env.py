@@ -30,7 +30,8 @@ Any bad value stops the build with a message naming the variable. An unset or em
 takes its default. The fault images are for the T18/T19 bench only (main.cpp, #if BENCH_FAULT_*):
 a field build carries no fault code, and test/fault_guard_check.py proves it.
 
-Field keys (every env but bench_wifi, cell_bench and bench_fs_selftest): src/keys_pub.h must be a
+Field keys (every env but bench_wifi, cell_bench and bench_fs_selftest): keys_pub.h in the source dir
+the build compiles ($PROJECT_SRC_DIR, normally src/; comments ignored) must be a
 FIELD header (keys.py header --field: #define AGRISYNC_KEYS_FIELD 1, no AGRISYNC_KEYS_TEST), with
 three distinct points none of which is in tools/test_key_fps.txt (the TEST and bench keys), and
 AGRISYNC_KEYS_DIR must name the dir whose release_k1.pub.pem, release_k2.pub.pem and settings_pub.pem
@@ -172,8 +173,15 @@ def parse_denylist(text):
     return out
 
 
+def strip_c_comments(text):
+    """text with // (and its backslash-continued lines) and /* */ comments blanked, newlines kept."""
+    return re.sub(r"/\*.*?(?:\*/|\Z)|//(?:[^\n\\]|\\.)*", lambda m: "\n" * m.group(0).count("\n"),
+                  text, flags=re.S)
+
+
 def header_points(text):
-    """{name: 65-byte point} for each `NAME[65] = { 0x.., ... };` in keys_pub.h."""
+    """{name: 65-byte point} for each `NAME[65] = { 0x.., ... };` in keys_pub.h, comments ignored."""
+    text = strip_c_comments(text)
     out = {}
     for name, _ in KEY_FILES:
         m = re.search(r"\b%s\s*\[\s*65\s*\]\s*=\s*\{([^}]*)\}" % name, text)
@@ -215,21 +223,22 @@ def field_apn(pioenv, environ):
     return None
 
 
-def field_keys(pioenv, environ, project_dir):
-    """Stop a field build that does not carry the field keys. None when the env may go on."""
+def field_keys(pioenv, environ, project_dir, src_dir=None):
+    """Stop a field build that does not carry the field keys. None when the env may go on. src_dir is the
+    dir the build compiles ($PROJECT_SRC_DIR: src_dir / PLATFORMIO_SRC_DIR move it); default project/src."""
     if pioenv in TEST_KEY_ENVS:
         return None
     try:
-        _field_keys(environ, project_dir)
+        _field_keys(environ, project_dir, src_dir or os.path.join(project_dir, "src"))
     except BuildEnvError as e:
         raise BuildEnvError("%s: %s. Make and use %s; bench envs (%s) build with the TEST header"
                             % (pioenv, e, KEYS_HELP, ", ".join(TEST_KEY_ENVS)))
     return None
 
 
-def _field_keys(environ, project_dir):
-    with open(os.path.join(project_dir, "src", "keys_pub.h")) as f:
-        text = f.read()
+def _field_keys(environ, project_dir, src_dir):
+    with open(os.path.join(project_dir, src_dir, "keys_pub.h")) as f:
+        text = strip_c_comments(f.read())
     if re.search(r"^\s*#\s*define\s+AGRISYNC_KEYS_TEST\b", text, re.M):
         raise BuildEnvError("src/keys_pub.h holds TEST keys (AGRISYNC_KEYS_TEST)")
     if not re.search(r"^\s*#\s*define\s+AGRISYNC_KEYS_FIELD\s+1\s*$", text, re.M):
@@ -266,7 +275,7 @@ def apply(env, environ):
     try:
         cfg = resolve(environ, pioenv)
         field_apn(pioenv, environ)
-        field_keys(pioenv, environ, env["PROJECT_DIR"])
+        field_keys(pioenv, environ, env["PROJECT_DIR"], env.subst("$PROJECT_SRC_DIR"))
     except BuildEnvError as e:
         sys.stderr.write("build_env.py: %s\n" % e)
         env.Exit(1)
