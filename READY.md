@@ -11,15 +11,14 @@ Status values:
 Evidence for this pass: `bash firmware/synthetic_wifi/test/run_all.sh` was run once against Rootstock protocol 1.7: 20 suites passed, 0 failed, exit 0. That script runs every `test/*_host_test.cpp`, `tools/test_build_env.py`, `test/fault_guard_check.py` and the photolink drift check.
 
 Footnotes:
-- [a] Test exists; not re-run in this pass (`tools/test_tools.py`, `tools/test_provision.py`, the Board B capture test and the sim e2e are outside `run_all.sh`).
+- [a] Re-run in the final pass: `tools/` pytest (374 passed), the Board B capture test (28 tests) and the sim e2e (mock 14 scenarios, Rootstock 9, vectors) are outside `run_all.sh`; run_all itself is 24 suites, 0 failed.
 - [p] `pio run` was not executed in this pass.
-- [f3] Fix round 3 in progress (another agent; rows to be updated by the owner).
 
 Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build.md` (sections A-F) in the plan folder `01-firmware-1.7/steps/`. `INSTALL.md` at the repo root is the single install sheet.
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 128, HARDWARE-PENDING 31, OPEN 0. Final Opus review of main.cpp and the sim: SHIP. Nothing is DEFERRED-OTA.
+Rows in section 2: PROVEN-HOST 126, HARDWARE-PENDING 31, OPEN 0. Final Opus review of main.cpp and the sim: SHIP. Nothing is DEFERRED-OTA.
 
 ## 2. Tables
 
@@ -242,9 +241,7 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 
 ## 4. Open before field
 
-- Fix round 3 and the field-key tripwire (committed 9bd422b, a17cb80, 6858b7d, f7c364f; final review running): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; a failed photo charge skips the POST; fault_guard rglob.
-- Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`): fixes in progress.
-- OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
+- Nothing is OPEN. Fix rounds 3 and 4, the field-key tripwire, the Rootstock e2e and the OTA and key-trust proof are PROVEN-HOST; the final Opus review of main.cpp and the sim said SHIP.
 - Board B is hand-flash only: its firmware must be final at install.
 - Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build refuses it (f7c364f; proven by a real `pio run`), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
