@@ -5,6 +5,7 @@ reads is exactly what the tool wrote), the refusals (a bad value fails at the de
 secret, nor any piece of one, ever reaches stdout or stderr.
 """
 import os
+import shlex
 import stat
 import struct
 import subprocess
@@ -80,6 +81,13 @@ def build(desk_, extra_env=None, drop=()):
     for k in drop:
         env.pop(k, None)
     return run(["build", "--partitions", str(ptab)], env)
+
+
+def cf_file(d, content, mode=0o600, name="cf.txt"):
+    f = d / name
+    f.write_text(content)
+    f.chmod(mode)
+    return str(f)
 
 
 def image_path_from(stdout):
@@ -213,26 +221,57 @@ def test_default_partitions_path_uses_env():
 # ------------------------------------------------------------------ build via the CLI
 
 def test_build_outputs_only_the_allowed_things(desk):
-    r = build(desk, {"AGRISYNC_CF_ID": FAKE_CF_ID, "AGRISYNC_CF_SECRET": FAKE_CF_SEC})
+    cf = cf_file(desk[0], FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n")
+    r = build(desk, {"AGRISYNC_CF_FILE": cf})
     assert r.returncode == 0, r.stderr
     try:
         img = image_path_from(r.stdout)
         lines = r.stdout.splitlines()
-        assert f"offset: 0x9000" in lines
-        assert f"size: 0x5000" in lines
+        assert "offset: 0x9000" in lines
+        assert "size: 0x5000" in lines
+        assert "contents: hkey + cf token" in lines
         assert (f"python -m esptool --chip esp32 --port <PORT> write_flash 0x9000 {img}") in lines
         assert any("delete" in ln.lower() and "provision.py clean" in ln for ln in lines)
-        assert len(lines) == 5
+        warn = [ln for ln in lines if ln.startswith("WARNING")]
+        assert len(warn) == 1
+        for word in ("WHOLE nvs", "seq_hi", "settings", "pcal", "OTA", "boots", "Wi-Fi", "PROV_SEQ0", "drained"):
+            assert word in warn[0], word
+        assert len(lines) == 7
         assert secrets_in(r.stdout + r.stderr, FAKE_KEY, FAKE_CF_ID, FAKE_CF_SEC) == []
-        # file and directory permissions
         assert stat.S_IMODE(os.stat(img).st_mode) == 0o600
         assert stat.S_IMODE(os.stat(os.path.dirname(img)).st_mode) == 0o700
         assert os.stat(img).st_size == 0x5000
-        # and the written file is what the firmware reads
         ns = provision.read_nvs_image(open(img, "rb").read())
         assert ns["ps17"]["hkey"] == ("string", FAKE_KEY)
         assert ns["ps17"]["cfid"] == ("string", FAKE_CF_ID)
         assert ns["ps17"]["cfsec"] == ("string", FAKE_CF_SEC)
+    finally:
+        run(["clean", img], {})
+
+
+def test_build_hkey_only_contents_line_warns_about_401(desk):
+    r = build(desk)
+    assert r.returncode == 0, r.stderr
+    try:
+        assert ("contents: hkey only (NO CF token: uploads through Cloudflare Access will get 401)"
+                in r.stdout.splitlines())
+        assert len(r.stdout.splitlines()) == 7
+        ns = provision.read_nvs_image(open(image_path_from(r.stdout), "rb").read())
+        assert set(ns["ps17"]) == {"hkey"}
+    finally:
+        run(["clean", image_path_from(r.stdout)], {})
+
+
+def test_build_quotes_the_image_path_in_the_command(desk, tmp_path):
+    spaced = tmp_path / "a b"
+    spaced.mkdir()
+    r = build(desk, {"TMPDIR": str(spaced)})
+    assert r.returncode == 0, r.stderr
+    img = image_path_from(r.stdout)
+    try:
+        assert " " in img
+        assert f"write_flash 0x9000 {shlex.quote(img)}" in r.stdout
+        assert f"write_flash 0x9000 {img}\n" not in r.stdout
     finally:
         run(["clean", img], {})
 
@@ -330,22 +369,81 @@ def test_build_key_file_missing_refused(desk):
     assert r.returncode != 0 and "AGRISYNC_HKEY_FILE" in r.stderr
 
 
-@pytest.mark.parametrize("extra,var", [
-    ({"AGRISYNC_CF_ID": FAKE_CF_ID}, "AGRISYNC_CF_SECRET"),
-    ({"AGRISYNC_CF_SECRET": FAKE_CF_SEC}, "AGRISYNC_CF_ID"),
-    ({"AGRISYNC_CF_ID": 'x"y', "AGRISYNC_CF_SECRET": FAKE_CF_SEC}, "AGRISYNC_CF_ID"),
-    ({"AGRISYNC_CF_ID": FAKE_CF_ID, "AGRISYNC_CF_SECRET": "x\\y" + FAKE_CF_SEC}, "AGRISYNC_CF_SECRET"),
-    ({"AGRISYNC_CF_ID": FAKE_CF_ID, "AGRISYNC_CF_SECRET": FAKE_CF_SEC + "\n"}, "AGRISYNC_CF_SECRET"),
-    ({"AGRISYNC_CF_ID": "a" * 48, "AGRISYNC_CF_SECRET": FAKE_CF_SEC}, "AGRISYNC_CF_ID"),
+@pytest.mark.parametrize("content", [
+    FAKE_CF_ID + "\n",                                   # one line
+    FAKE_CF_ID,                                            # one line, no newline
+    FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\nextra\n",        # three lines
+    FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n\n",            # trailing blank line
+    "\n" + FAKE_CF_SEC + "\n",                            # empty id
+    FAKE_CF_ID + "\n\n",                                  # empty secret
+    "",
+    'x"y\n' + FAKE_CF_SEC + "\n",
+    FAKE_CF_ID + "\nx\\y" + FAKE_CF_SEC + "\n",
+    FAKE_CF_ID + "\n" + FAKE_CF_SEC + " \n",              # trailing space
+    "a" * 48 + "\n" + FAKE_CF_SEC + "\n",
+    FAKE_CF_ID + "\n" + "s" * 80 + "\n",
 ])
-def test_build_bad_cf_refused_names_variable_not_value(desk, extra, var):
-    r = build(desk, extra)
+def test_build_bad_cf_file_refused_names_variable_not_value(desk, content):
+    cf = cf_file(desk[0], content)
+    r = build(desk, {"AGRISYNC_CF_FILE": cf})
     assert r.returncode != 0
-    assert var in r.stderr
+    assert "AGRISYNC_CF_FILE" in r.stderr
     assert "image:" not in r.stdout
-    leaked = secrets_in(r.stdout + r.stderr, FAKE_KEY, FAKE_CF_ID, FAKE_CF_SEC,
-                        *[v for v in extra.values() if len(v) > 3])
+    leaked = secrets_in(r.stdout + r.stderr, FAKE_KEY, FAKE_CF_ID, FAKE_CF_SEC, "s" * 80, "a" * 48)
     assert leaked == []
+
+
+def test_cf_file_without_trailing_newline_and_with_crlf_ok(desk):
+    for content in (FAKE_CF_ID + "\n" + FAKE_CF_SEC, FAKE_CF_ID + "\r\n" + FAKE_CF_SEC + "\r\n"):
+        cf = cf_file(desk[0], content)
+        r = build(desk, {"AGRISYNC_CF_FILE": cf})
+        assert r.returncode == 0, r.stderr
+        img = image_path_from(r.stdout)
+        try:
+            ns = provision.read_nvs_image(open(img, "rb").read())
+            assert ns["ps17"]["cfid"] == ("string", FAKE_CF_ID)
+            assert ns["ps17"]["cfsec"] == ("string", FAKE_CF_SEC)
+        finally:
+            run(["clean", img], {})
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o660])
+def test_cf_file_too_open_refused(desk, mode):
+    cf = cf_file(desk[0], FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n", mode=mode)
+    r = build(desk, {"AGRISYNC_CF_FILE": cf})
+    assert r.returncode != 0 and "AGRISYNC_CF_FILE" in r.stderr and "mode" in r.stderr
+    assert secrets_in(r.stdout + r.stderr, FAKE_CF_ID, FAKE_CF_SEC) == []
+
+
+def test_cf_file_symlink_and_missing_refused(desk):
+    d = desk[0]
+    real = cf_file(d, FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n")
+    link = d / "cflink.txt"
+    link.symlink_to(real)
+    for target in (str(link), str(d / "nope.txt")):
+        r = build(desk, {"AGRISYNC_CF_FILE": target})
+        assert r.returncode != 0 and "AGRISYNC_CF_FILE" in r.stderr
+
+
+def test_cf_file_empty_env_value_means_unset(desk):
+    r = build(desk, {"AGRISYNC_CF_FILE": ""})
+    assert r.returncode == 0, r.stderr
+    run(["clean", image_path_from(r.stdout)], {})
+
+
+@pytest.mark.parametrize("old", ["AGRISYNC_CF_ID", "AGRISYNC_CF_SECRET"])
+def test_old_cf_variables_refused_loudly(desk, old):
+    r = build(desk, {old: FAKE_CF_ID})
+    assert r.returncode != 0
+    assert old in r.stderr and "AGRISYNC_CF_FILE" in r.stderr
+    assert "image:" not in r.stdout
+    assert secrets_in(r.stdout + r.stderr, FAKE_CF_ID) == []
+
+
+def test_old_cf_variable_refused_even_with_cf_file(desk):
+    cf = cf_file(desk[0], FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n")
+    r = build(desk, {"AGRISYNC_CF_FILE": cf, "AGRISYNC_CF_ID": "x"})
+    assert r.returncode != 0 and "AGRISYNC_CF_ID" in r.stderr
 
 
 def test_build_takes_no_secret_arguments(desk):
@@ -486,7 +584,7 @@ def test_check_reports_keys_without_values(desk):
 
 
 def test_check_with_cf_pair(desk):
-    r = build(desk, {"AGRISYNC_CF_ID": FAKE_CF_ID, "AGRISYNC_CF_SECRET": FAKE_CF_SEC})
+    r = build(desk, {"AGRISYNC_CF_FILE": cf_file(desk[0], FAKE_CF_ID + "\n" + FAKE_CF_SEC + "\n")})
     img = image_path_from(r.stdout)
     try:
         c = run(["check", img], {})
@@ -539,3 +637,116 @@ def test_check_rejects_non_image(tmp_path):
     p = tmp_path / "junk.bin"
     p.write_bytes(b"\x00" * 100)
     assert run(["check", str(p)], {}).returncode != 0
+
+
+# ------------------------------------------------------------------ review fixes: CRC, table, CRLF, nits
+
+def _flip(img, needle, delta_at, new_byte=None):
+    i = img.index(needle)
+    b = bytearray(img)
+    b[i + delta_at] = new_byte if new_byte is not None else b[i + delta_at] ^ 0x01
+    return bytes(b)
+
+
+def test_check_catches_corrupt_entry_header_crc(tmp_path):
+    img = provision.build_nvs_image(FAKE_KEY, None, None, 0x5000)
+    # byte 3 of the entry (chunk index) is not read by anything else, so only the header CRC notices it
+    i = img.index(b"hkey\0") - 8
+    bad = bytearray(img)
+    bad[i + 3] ^= 0x01
+    p = tmp_path / "hdr.bin"
+    p.write_bytes(bytes(bad))
+    r = run(["check", str(p)], {})
+    assert r.returncode == 1
+    assert secrets_in(r.stdout + r.stderr, FAKE_KEY) == []
+
+
+def test_check_catches_corrupt_string_data_crc(tmp_path):
+    img = provision.build_nvs_image(FAKE_KEY, None, None, 0x5000)
+    bad = _flip(img, FAKE_KEY.encode(), 0, ord("1"))  # still a hex digit: only the data CRC can notice
+    assert bad != img
+    p = tmp_path / "dat.bin"
+    p.write_bytes(bad)
+    r = run(["check", str(p)], {})
+    assert r.returncode == 1
+    assert secrets_in(r.stdout + r.stderr, FAKE_KEY) == []
+
+
+def test_partition_nvs2_before_the_real_one_is_not_nvs():
+    tbl = make_table(nvs=(0x9000, 0x5000), extra=[])
+    decoy = part_entry("nvs2", 1, 2, 0x100000, 0x8000)
+    tbl = decoy + tbl
+    assert provision.find_nvs(tbl) == (0x9000, 0x5000)
+
+
+def test_partition_nvs_wrong_subtype_before_the_real_one_is_skipped():
+    for ptype, sub in ((1, 4), (1, 0x81), (0, 2)):
+        decoy = part_entry("nvs", ptype, sub, 0x100000, 0x8000)
+        assert provision.find_nvs(decoy + make_table()) == (0x9000, 0x5000)
+
+
+def test_key_file_with_crlf_works_and_stores_64_chars(desk):
+    d, ptab, kf, env = desk
+    kf.write_bytes((FAKE_KEY + "\r\n").encode())
+    kf.chmod(0o600)
+    assert provision.read_key_file(str(kf)) == FAKE_KEY
+    r = build(desk)
+    assert r.returncode == 0, r.stderr
+    img = image_path_from(r.stdout)
+    try:
+        ns = provision.read_nvs_image(open(img, "rb").read())
+        assert ns["ps17"]["hkey"] == ("string", FAKE_KEY) and len(ns["ps17"]["hkey"][1]) == 64
+        assert provision.raw_string_size(open(img, "rb").read(), "ps17", "hkey") == 65
+    finally:
+        run(["clean", img], {})
+
+
+def test_newkey_refuses_inside_dot_git_directory(tmp_path):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for target in (repo / ".git" / "k.txt", repo / ".git" / "refs" / "k.txt"):
+        r = run(["newkey", str(target)], {})
+        assert r.returncode != 0 and "git" in r.stderr.lower()
+        assert not target.exists()
+
+
+def test_newkey_refuses_inside_bare_repo(tmp_path):
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    for target in (bare / "k.txt", bare / "refs" / "k.txt"):
+        r = run(["newkey", str(target)], {})
+        assert r.returncode != 0 and "git" in r.stderr.lower()
+        assert not target.exists()
+
+
+def test_newkey_failed_write_leaves_no_file(tmp_path, monkeypatch, capsys):
+    def boom(fd):
+        raise OSError("disk full")
+    monkeypatch.setattr(provision.os, "fsync", boom)
+    out = tmp_path / "k.txt"
+    rc = provision.main(["newkey", str(out)], {})
+    capsys.readouterr()
+    assert rc != 0
+    assert os.listdir(tmp_path) == []
+
+
+def test_newkey_final_file_complete_and_no_temp_left(tmp_path):
+    out = tmp_path / "k.txt"
+    assert run(["newkey", str(out)], {}).returncode == 0
+    assert os.listdir(tmp_path) == ["k.txt"]
+    assert len(out.read_text().strip()) == 64
+
+
+def test_clean_refuses_file_not_owned_by_us(desk, monkeypatch, capsys):
+    img = _built(desk)
+    try:
+        real = os.geteuid()
+        monkeypatch.setattr(provision.os, "geteuid", lambda: real + 1)
+        rc = provision.main(["clean", img], {})
+        capsys.readouterr()
+        assert rc != 0
+        assert os.path.exists(img) and os.stat(img).st_size == 0x5000
+        assert open(img, "rb").read() != b"\x00" * 0x5000
+    finally:
+        monkeypatch.undo()
+        run(["clean", img], {})

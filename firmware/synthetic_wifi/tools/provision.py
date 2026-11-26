@@ -9,7 +9,11 @@
       Build an NVS image for namespace "ps17" and print how to flash it. Secrets come ONLY from the
       environment, never argv (argv leaks to shell history and ps):
         AGRISYNC_HKEY_FILE   path to a 0600 file holding the 64-hex device key   (required)
-        AGRISYNC_CF_ID, AGRISYNC_CF_SECRET   Cloudflare Access service token     (both or neither)
+        AGRISYNC_CF_FILE     path to a 0600 file of exactly two lines: the Cloudflare Access
+                             service token id, then its secret                    (optional)
+      Without AGRISYNC_CF_FILE the image holds the hkey only and `contents:` says so. The old
+      AGRISYNC_CF_ID / AGRISYNC_CF_SECRET variables are gone; if either is set, build refuses.
+      The image replaces the WHOLE nvs partition: first provisioning only (see the WARNING line).
       The nvs offset and size are read from .pio/build/<env>/partitions.bin.
 
   provision.py check IMAGE
@@ -24,12 +28,16 @@ Firmware rules this mirrors (src/main.cpp hex64, src/modem.h tokenOk and loadAcc
 
 No secret, nor any piece of one, is ever printed. Errors name the variable, never the value.
 The image holds the key in clear text: delete it as soon as it is flashed.
+`clean` zeroing is best-effort only (APFS and SSD wear levelling can keep old blocks). The real
+protection is that the image only ever lives in a 0700 temp directory and is deleted right after
+flashing.
 """
 import argparse
 import io
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import struct
@@ -49,8 +57,9 @@ PAGE = 4096
 MIN_NVS = 3 * PAGE  # the nvs library needs at least three pages
 
 ENV_KEYFILE = "AGRISYNC_HKEY_FILE"
-ENV_CF_ID = "AGRISYNC_CF_ID"
-ENV_CF_SEC = "AGRISYNC_CF_SECRET"
+ENV_CF_FILE = "AGRISYNC_CF_FILE"
+OLD_ENV_CF = ("AGRISYNC_CF_ID", "AGRISYNC_CF_SECRET")  # removed: refused loudly
+ENV_CF_ID, ENV_CF_SEC = OLD_ENV_CF  # names used in validate_cf messages
 
 
 class ProvisionError(Exception):
@@ -81,13 +90,13 @@ def validate_cf(cf_id, cf_sec):
     if not cf_id and not cf_sec:
         return None
     if not cf_id:
-        raise ProvisionError(f"{ENV_CF_SEC} is set but {ENV_CF_ID} is not: both or neither")
+        raise ProvisionError(f"{ENV_CF_FILE}: the id line is empty")
     if not cf_sec:
-        raise ProvisionError(f"{ENV_CF_ID} is set but {ENV_CF_SEC} is not: both or neither")
+        raise ProvisionError(f"{ENV_CF_FILE}: the secret line is empty")
     if not _token_ok(cf_id, CF_ID_CAP):
-        raise ProvisionError(f"{ENV_CF_ID} must be 1-{CF_ID_CAP - 1} printable ASCII chars, no space, quote or backslash")
+        raise ProvisionError(f"{ENV_CF_FILE}: the id (line 1) must be 1-{CF_ID_CAP - 1} printable ASCII chars, no space, quote or backslash")
     if not _token_ok(cf_sec, CF_SEC_CAP):
-        raise ProvisionError(f"{ENV_CF_SEC} must be 1-{CF_SEC_CAP - 1} printable ASCII chars, no space, quote or backslash")
+        raise ProvisionError(f"{ENV_CF_FILE}: the secret (line 2) must be 1-{CF_SEC_CAP - 1} printable ASCII chars, no space, quote or backslash")
     return cf_id, cf_sec
 
 
@@ -226,22 +235,27 @@ def raw_string_size(img, ns, key):
 
 # ------------------------------------------------------------------ secret inputs
 
-def read_key_file(path):
-    """The hex key from AGRISYNC_HKEY_FILE: regular file (no symlink), owner-only, one line."""
+def _read_secret_file(path, var, limit=513):
+    """Bytes of a secret file: regular file (no symlink), owner-only mode, small. Errors name var."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as e:
-        raise ProvisionError(f"{ENV_KEYFILE}: cannot open the key file ({e.strerror})")
+        raise ProvisionError(f"{var}: cannot open the file ({e.strerror})")
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ProvisionError(f"{ENV_KEYFILE}: not a regular file")
+            raise ProvisionError(f"{var}: not a regular file")
         if st.st_mode & 0o077:
             raise ProvisionError(
-                f"{ENV_KEYFILE}: file mode is {stat.S_IMODE(st.st_mode):04o}; make it owner-only (chmod 600)")
-        raw = os.read(fd, 257)
+                f"{var}: file mode is {stat.S_IMODE(st.st_mode):04o}; make it owner-only (chmod 600)")
+        return os.read(fd, limit)
     finally:
         os.close(fd)
+
+
+def read_key_file(path):
+    """The hex key from AGRISYNC_HKEY_FILE: one line, LF or CRLF ending allowed."""
+    raw = _read_secret_file(path, ENV_KEYFILE, 257)
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
@@ -256,12 +270,33 @@ def read_key_file(path):
         raise ProvisionError(f"{ENV_KEYFILE}: the file must hold exactly 64 hex digits (one line)")
 
 
+def read_cf_file(path):
+    """(id, secret) from AGRISYNC_CF_FILE: exactly two non-empty lines, one trailing newline allowed."""
+    raw = _read_secret_file(path, ENV_CF_FILE)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise ProvisionError(f"{ENV_CF_FILE}: the file must be two printable ASCII lines")
+    text = text.replace("\r\n", "\n")
+    if text.endswith("\n"):
+        text = text[:-1]
+    lines = text.split("\n")
+    if len(lines) != 2 or not lines[0] or not lines[1]:
+        raise ProvisionError(f"{ENV_CF_FILE}: the file must be exactly two non-empty lines (id, then secret)")
+    cf = validate_cf(lines[0], lines[1])
+    return cf
+
+
 def _inputs(environ):
     path = environ.get(ENV_KEYFILE)
     if not path:
         raise ProvisionError(f"{ENV_KEYFILE} is not set (path to the file holding the 64-hex device key)")
+    for old in OLD_ENV_CF:
+        if environ.get(old) is not None:
+            raise ProvisionError(f"{old} is no longer used: put the token in a 0600 file and set {ENV_CF_FILE}")
     key = read_key_file(path)
-    cf = validate_cf(environ.get(ENV_CF_ID), environ.get(ENV_CF_SEC))
+    cf_path = environ.get(ENV_CF_FILE)
+    cf = read_cf_file(cf_path) if cf_path else None
     return key, cf
 
 
@@ -290,19 +325,31 @@ def cmd_build(args, environ, out):
     print(f"image: {path}", file=out)
     print(f"offset: 0x{offset:x}", file=out)
     print(f"size: 0x{size:x}", file=out)
-    print(f"python -m esptool --chip esp32 --port <PORT> write_flash 0x{offset:x} {path}", file=out)
-    print(f"The image holds the key in clear text: delete it after flashing: provision.py clean {path}", file=out)
+    if cf:
+        print("contents: hkey + cf token", file=out)
+    else:
+        print("contents: hkey only (NO CF token: uploads through Cloudflare Access will get 401)", file=out)
+    print("WARNING: flashing this image erases the WHOLE nvs partition: seq_hi, settings, pcal, the OTA flags, "
+          "boots and Wi-Fi data. First provisioning only (after a full erase); never flash it onto a unit in "
+          "service before its queue is drained and PROV_SEQ0 is taken.", file=out)
+    print(f"python -m esptool --chip esp32 --port <PORT> write_flash 0x{offset:x} {shlex.quote(path)}", file=out)
+    print(f"The image holds the key in clear text: delete it after flashing: "
+          f"provision.py clean {shlex.quote(path)}", file=out)
     return 0
 
 
-def _in_git_work_tree(directory):
+def _inside_git(directory):
+    """True inside a work tree, inside a .git directory, or inside a bare repo."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    try:
-        r = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=directory, env=env,
-                           capture_output=True, text=True)
-    except OSError:
-        raise ProvisionError("cannot run git to check that the key file is outside a repository")
-    return r.returncode == 0 and r.stdout.strip() == "true"
+    for flag in ("--is-inside-work-tree", "--is-inside-git-dir"):
+        try:
+            r = subprocess.run(["git", "rev-parse", flag], cwd=directory, env=env,
+                               capture_output=True, text=True)
+        except OSError:
+            raise ProvisionError("cannot run git to check that the key file is outside a repository")
+        if r.returncode == 0 and r.stdout.strip() == "true":
+            return True
+    return False
 
 
 def cmd_newkey(args, environ, out):
@@ -312,12 +359,26 @@ def cmd_newkey(args, environ, out):
         raise ProvisionError("the directory for the key file does not exist")
     if os.path.lexists(path):
         raise ProvisionError("the key file already exists; refusing to overwrite it")
-    if _in_git_work_tree(parent):
-        raise ProvisionError("the key file would be inside a git work tree; put it outside any repository")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(secrets.token_bytes(32).hex() + "\n")
-    os.chmod(path, 0o600)
+    if _inside_git(parent):
+        raise ProvisionError("the key file would be inside a git repository (work tree, .git or bare); "
+                             "put it outside any repository")
+    # write a temp file beside it, then link it into place: a failed write never leaves a partial key
+    fd, tmp = tempfile.mkstemp(prefix=".newkey-", dir=parent)  # 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_bytes(32).hex() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        try:
+            os.link(tmp, path)  # fails if path appeared meanwhile; never clobbers
+        except FileExistsError:
+            raise ProvisionError("the key file already exists; refusing to overwrite it")
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
     print(f"wrote a new device key to {path} (mode 600)", file=out)
     return 0
 
@@ -328,7 +389,11 @@ def cmd_check(args, environ, out):
             img = f.read()
     except OSError as e:
         raise ProvisionError(f"cannot read the image ({e.strerror})")
-    ns = read_nvs_image(img).get(NS)
+    try:
+        ns = read_nvs_image(img).get(NS)
+    except ProvisionError as e:
+        print(f"image: corrupt or not an NVS image ({e})", file=out)
+        return 1
     if ns is None:
         raise ProvisionError(f"the image has no {NS} namespace")
     ok = True
@@ -375,6 +440,8 @@ def cmd_clean(args, environ, out):
         raise ProvisionError(f"cannot clean ({e.strerror})")
     if not stat.S_ISREG(st.st_mode):
         raise ProvisionError("refusing: not a regular file")
+    if st.st_uid != os.geteuid():
+        raise ProvisionError("refusing: the file is not owned by you")
     with open(path, "r+b") as f:
         f.write(b"\x00" * st.st_size)
         f.flush()
@@ -405,7 +472,7 @@ def _parser():
     k.add_argument("out_file")
     c = sub.add_parser("check", help="report the ps17 keys in an image")
     c.add_argument("image")
-    z = sub.add_parser("clean", help="zero and delete an image")
+    z = sub.add_parser("clean", help="zero (best effort) and delete an image")
     z.add_argument("image")
     return p
 
