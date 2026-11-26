@@ -49,8 +49,7 @@ def world(tmp_path):
     assert keys_mod.main(["gen", "--out", str(kd), "--settings"]) == 0
     hdr = proj / "src" / "keys_pub.h"
     assert keys_mod.main(["header", "--k1", str(kd / "release_k1.pem"), "--k2", str(kd / "release_k2.pem"),
-                          "--settings-pub", str(kd / "settings_pub.pem"), "--out", str(hdr)]) == 0
-    hdr.write_text(hdr.read_text() + "\n#define AGRISYNC_KEYS_FIELD 1\n")
+                          "--settings-pub", str(kd / "settings_pub.pem"), "--field", "--out", str(hdr)]) == 0
     for n, f in (("release_k1.pem", "release_k1.pub.pem"), ("release_k2.pem", "release_k2.pub.pem")):
         pk = ser.load_pem_private_key((kd / n).read_bytes(), password=None).public_key()
         (kd / f).write_bytes(pk.public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo))
@@ -75,8 +74,8 @@ def make_release(w, fw="1.7.1", exp=None, key="release_k1.pem", tamper=False):
     return d
 
 
-def run(w, mode="pre", *extra, env=None, key=True, dev=DEV, seq0="7", base=True):
-    cmd = ["bash", SCRIPT, mode]
+def run(w, mode="pre", *extra, env=None, key=True, dev=DEV, seq0="7", base=True, script=SCRIPT):
+    cmd = ["bash", script, mode]
     if key:
         cmd += ["--key-file", str(w["kf"])]
     if dev:
@@ -514,14 +513,12 @@ def test_keys_field_test_marker(world):
 
 
 def test_keys_field_known_test_fingerprint(world):
-    fpfile = os.path.join(HERE, "test_key_fps.txt")
-    existed = os.path.exists(fpfile)
-    assert not existed, "test_key_fps.txt now exists: make this test use a copy of the tools dir"
-    try:
-        open(fpfile, "w").write("# test keys\n%s\n" % fp(world["pts"]["k2"]))
-        p, L = run(world)
-    finally:
-        os.unlink(fpfile)
+    import shutil
+    tools = world["tmp"] / "tools_copy"
+    shutil.copytree(HERE, tools, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    real = open(os.path.join(HERE, "test_key_fps.txt")).read()
+    (tools / "test_key_fps.txt").write_text(real + "%s\n" % fp(world["pts"]["k2"]))
+    p, L = run(world, script=str(tools / "mac_check.sh"))
     assert status(L, "KEYS-FIELD") == "FAIL" and "RELEASE_PUB_K2" in L["KEYS-FIELD"]
 
 
