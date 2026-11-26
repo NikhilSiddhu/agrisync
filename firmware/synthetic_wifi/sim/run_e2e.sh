@@ -68,9 +68,7 @@ runbox() {
   return $rc
 }
 
-case "${1:-}" in
-mock)
-  build
+prep_keys() {
   K=$SCRATCH/keys; mkdir -p "$K" "$SCRATCH/dist"
   if [ ! -f "$K/settings_priv.pem" ]; then
     "$PY" -I "$TOOLS/keys.py" gen --out "$K" --settings >/dev/null
@@ -90,6 +88,28 @@ mock)
     "$PY" -I "$TOOLS/keys.py" check --pem "$F/settings_priv.pem" --header "$F/keys_pub.h" --name SETTINGS_PUB >/dev/null
     "$PY" -I "$HERE/mkdist.py" --tools "$TOOLS" --keys "$F" --other "$K" --out "$SCRATCH/dist-field" >/dev/null
   fi
+}
+
+# Whose keys the server signs with, and whose the box trusts, and the dist it serves, per scenario.
+# Default: both the scratch TEST set. Sets SSK RK BSP BRP DISTDIR.
+pick_keys() {
+  local scn=$1
+  SSK=$K/settings_priv.pem; RK=$K/release_k1.pem; BSP=$K/settings_pub.pem; BRP=$K/release_k1.pub.pem; DISTDIR=$SCRATCH/dist
+  case "$scn" in
+    ota_trust_field)    SSK=$F/settings_priv.pem; RK=$F/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
+                        DISTDIR=$SCRATCH/dist-field ;;
+    # settings field-signed, releases from the TEST key (the dist holds TEST-signed 1.7.4 and a TEST image trailer in 1.7.2)
+    ota_trust_release)  SSK=$F/settings_priv.pem; RK=$K/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
+                        DISTDIR=$SCRATCH/dist-field ;;
+    # settings signed with the TEST settings key
+    ota_trust_settings) BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem; DISTDIR=$SCRATCH/dist-field ;;
+  esac
+}
+
+case "${1:-}" in
+mock)
+  build
+  prep_keys
   DEV=esp32-smoke-01
   SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image ota_trust_field ota_trust_release ota_trust_settings resend crash soak"}
   fails=0
@@ -102,18 +122,8 @@ mock)
       # these load their releases themselves, through /_release?v=, from --dist
       ota_enable|ota_rollback|ota_bad_image) otaargs=(--dist "$SCRATCH/dist" --ota-key k1) ;;
     esac
-    # Whose keys the server signs with, and whose the box trusts. Default: both the scratch TEST set.
-    SSK=$K/settings_priv.pem; RK=$K/release_k1.pem; BSP=$K/settings_pub.pem; BRP=$K/release_k1.pub.pem
-    case "$scn" in
-      ota_trust_field)    SSK=$F/settings_priv.pem; RK=$F/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
-                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
-      # settings field-signed, releases from the TEST key (the dist holds TEST-signed 1.7.4 and a TEST image trailer in 1.7.2)
-      ota_trust_release)  SSK=$F/settings_priv.pem; RK=$K/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
-                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
-      # settings signed with the TEST settings key
-      ota_trust_settings) BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
-                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
-    esac
+    pick_keys "$scn"
+    case "$scn" in ota_trust_*) otaargs=(--dist "$DISTDIR" --ota-key k1) ;; esac
     "$PY" -I "$TOOLS/mock_server.py" --port "$PORT" --device "$DEV=$(cat "$K/hmac.txt")" \
       --settings-key "$SSK" --release-key "$RK" \
       ${otaargs[@]+"${otaargs[@]}"} --now 1794974400 >"$SCRATCH/mock-$scn.log" 2>&1 &
@@ -138,34 +148,81 @@ mock)
   ;;
 rootstock)
   base=${2:-}
-  [ -n "$base" ] || die "usage: run_e2e.sh rootstock <base-url>   (PENDING, see LOCAL.md)"
-  if ! curl -s -o /dev/null --max-time 5 "$base/"; then
-    echo "run_e2e rootstock: $base is unreachable. Rootstock's stack is not up; this mode is PENDING." >&2
-    exit 3
-  fi
   build
-  K=${ROOTSTOCK_KEY_DIR:-}
-  [ -n "$K" ] && [ -f "$K/hmac.txt" ] && [ -f "$K/settings_pub.pem" ] && [ -f "$K/release_pub.pem" ] \
-    || die "set ROOTSTOCK_KEY_DIR to a dir with hmac.txt, settings_pub.pem, release_pub.pem (a registered test device)"
-  # A real server keeps state, so the box must carry its seq forward across runs (a real box does, in NVS).
-  # The next seq is kept in a file per device; a first run needs ROOTSTOCK_SEQ0 (the server's next_seq).
-  DEV=${ROOTSTOCK_DEVICE:-esp32-smoke-01}
-  SEQF=${E2E_SEQ_FILE:-${TMPDIR:-/tmp}/agrisync-e2e-seq-$DEV}
-  [ -f "$SEQF" ] || echo "${ROOTSTOCK_SEQ0:-1}" >"$SEQF"
-  fails=0
-  # The ones that make sense without the mock's control endpoints; the clock is real, so CNTP is really tested.
-  for scn in ${E2E_SCENARIOS:-steady outage crash}; do
+  RSROOT=${ROOTSTOCK_TREE:-/Users/nikhilsiddhu/Project/worktrees/rootstock-2}
+  if [ -n "$base" ]; then
+    # A stack that is already up (the real clock, no /_ control routes): only what runs without them.
+    if ! curl -s -o /dev/null --max-time 5 "$base/"; then
+      echo "run_e2e rootstock: $base is unreachable. Rootstock's stack is not up; this mode is PENDING." >&2
+      exit 3
+    fi
+    K=${ROOTSTOCK_KEY_DIR:-}
+    [ -n "$K" ] && [ -f "$K/hmac.txt" ] && [ -f "$K/settings_pub.pem" ] && [ -f "$K/release_pub.pem" ] \
+      || die "set ROOTSTOCK_KEY_DIR to a dir with hmac.txt, settings_pub.pem, release_pub.pem (a registered test device)"
+    # A real server keeps state, so the box must carry its seq forward across runs (a real box does, in NVS).
+    # The next seq is kept in a file per device; a first run needs ROOTSTOCK_SEQ0 (the server's next_seq).
+    DEV=${ROOTSTOCK_DEVICE:-esp32-smoke-01}
+    SEQF=${E2E_SEQ_FILE:-${TMPDIR:-/tmp}/agrisync-e2e-seq-$DEV}
+    [ -f "$SEQF" ] || echo "${ROOTSTOCK_SEQ0:-1}" >"$SEQF"
+    fails=0
+    for scn in ${E2E_SCENARIOS:-steady outage crash}; do
+      rm -rf "$SCRATCH/state-rs-$scn"; mkdir -p "$SCRATCH/state-rs-$scn"
+      set +e
+      E2E_LEAKS_SKIP=1 runbox "$SCRATCH/scn-rs-$scn.log" --base "$base" --key-file "$K/hmac.txt" --settings-pub "$K/settings_pub.pem" \
+        --release-pub "$K/release_pub.pem" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn" --no-ctl \
+        --device "$DEV" --wall-epoch --seq-file "$SEQF"
+      rc=$?
+      set -e
+      if [ $rc -eq 0 ]; then echo "PASS $scn (live stack, real clock)"; else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
+      tail -n 4 "$SCRATCH/scn-rs-$scn.log" | sed 's/^/    /'
+    done
+    [ $fails -eq 0 ] || exit 1
+    exit 0
+  fi
+  # No URL: a private instance of Rootstock's real code on a fake clock, with the mock's /_ routes (sim/rs_stack.py),
+  # per scenario, on a scratch database. Nothing is edited in the Rootstock tree and the shared stack is not touched.
+  GUNI=$RSROOT/.venv/bin/gunicorn
+  [ -x "$GUNI" ] || die "no $GUNI (ROOTSTOCK_TREE=<a Rootstock checkout with a .venv>)"
+  MONGO=${E2E_MONGO:-mongodb://127.0.0.1:27018}
+  prep_keys
+  DEV=esp32-smoke-01
+  SCN=${E2E_SCENARIOS:-"steady outage crash ota_enable ota_rollback ota_bad_image ota_trust_field ota_trust_release ota_trust_settings"}
+  fails=0; unsup=0
+  for scn in $SCN; do
+    PORT=$(freeport)
+    pick_keys "$scn"
+    RSR=$SCRATCH/rs-$scn; mkdir -p "$RSR"
+    PYTHONDONTWRITEBYTECODE=1 RS_ROOTSTOCK=$RSROOT RS_ROOT=$RSR RS_MONGO="$MONGO/agrisync_e2e_$$" RS_DEVICE=$DEV \
+      RS_HMAC_FILE=$K/hmac.txt RS_SETTINGS_KEY=$SSK RS_DIST=$DISTDIR RS_QUIET_HOURS=${RS_QUIET_HOURS:-0} \
+      "$GUNI" -w 1 -b "127.0.0.1:$PORT" --chdir "$HERE" --no-control-socket --timeout 120 \
+        --access-logfile "$RSR/access.log" --error-logfile "$RSR/error.log" rs_stack:app >"$RSR/gunicorn.out" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 100); do curl -fs "http://127.0.0.1:$PORT/_state" >/dev/null 2>&1 && break; sleep 0.1; done
+    curl -fs "http://127.0.0.1:$PORT/_state" >/dev/null 2>&1 || { echo "FAIL $scn: rs_stack did not start, see $RSR/error.log"; fails=$((fails + 1)); kill "$SERVER_PID" 2>/dev/null || true; continue; }
     rm -rf "$SCRATCH/state-rs-$scn"; mkdir -p "$SCRATCH/state-rs-$scn"
+    t0=$(date +%s)
     set +e
-    E2E_LEAKS_SKIP=1 runbox "$SCRATCH/scn-rs-$scn.log" --base "$base" --key-file "$K/hmac.txt" --settings-pub "$K/settings_pub.pem" \
-      --release-pub "$K/release_pub.pem" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn" --no-ctl \
-      --device "$DEV" --wall-epoch --seq-file "$SEQF"
+    E2E_LEAKS_SKIP=1 runbox "$SCRATCH/scn-rs-$scn.log" --base "http://127.0.0.1:$PORT" --key-file "$K/hmac.txt" \
+      --settings-pub "$BSP" --release-pub "$BRP" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn"
     rc=$?
     set -e
-    if [ $rc -eq 0 ]; then echo "PASS $scn"; else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
-    tail -n 4 "$SCRATCH/scn-rs-$scn.log" | sed 's/^/    /'
+    curl -fs "http://127.0.0.1:$PORT/_state" >"$RSR/final-state.json" 2>/dev/null || true
+    kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
+    "$PY" -I -c 'import pymongo,sys;pymongo.MongoClient(sys.argv[1],serverSelectionTimeoutMS=2000).drop_database(sys.argv[2])' "$MONGO" "agrisync_e2e_$$" 2>/dev/null || true
+    t1=$(date +%s)
+    if [ $rc -eq 0 ]; then echo "PASS $scn (rootstock code, fake clock) ($((t1 - t0)) s)"
+    elif [ $rc -eq 78 ]; then echo "UNSUPPORTED $scn: $(grep -h 'UNSUPPORTED' "$SCRATCH/scn-rs-$scn.log" | head -1)"; unsup=$((unsup + 1))
+    else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
+    tail -n 6 "$SCRATCH/scn-rs-$scn.log" | sed 's/^/    /'
+    "$PY" -I -c 'import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: sys.exit(0)
+print("    server: releases=%s halts=%s open_alerts=%s" % (d.get("releases"), [h["why"][:40] for h in d.get("halts",[])], d.get("open_alerts")))' "$RSR/final-state.json" || true
   done
-  [ $fails -eq 0 ] || exit 1
+  echo "scratch: $SCRATCH"
+  [ $fails -eq 0 ] || { echo "$fails scenario(s) failed"; exit 1; }
+  [ $unsup -eq 0 ] || { echo "$unsup scenario(s) UNSUPPORTED by the Rootstock stack (not skipped, not passed)"; exit 4; }
+  echo "ALL PASS"
   ;;
 vectors)
   pd=${2:-}

@@ -38,7 +38,8 @@ export ROOTSTOCK_PROTOCOL_DIR=/tmp/rs/protocol/1.7
 
 `sim/box_sim.cpp` compiles the REAL `src/` headers (link17, queue and record (the store), reply, settings, ota, mainlogic) on this
 Mac, with a simulated clock and filesystem, and drives them through libcurl against `tools/mock_server.py`.
-Scenarios: `steady outage settings ota ota_bad resend crash soak`. The soak is gap G11: 120 simulated days
+Scenarios: `steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image ota_trust_field ota_trust_release ota_trust_settings resend crash soak`.
+The `ota_*` ones prove the whole OTA path (offer, engine verdict, download, install, reboot, trial, markValid or rollback, ok:/rolled_back:/fail: reports). The `ota_trust_*` ones run with a throwaway "field" key pair as the box's trust anchor: a field-signed release installs, a TEST-signed release is refused (MAN_BADSIG, nothing installed, 1.7.0 kept), TEST-signed settings are refused and field-signed ones apply. The soak is gap G11: 120 simulated days
 with outages, the store cap (0x160000, about 1.375 MiB), resends, skew 401s and settings changes, in a few seconds of wall time.
 
 ```sh
@@ -72,8 +73,30 @@ Vectors that are only a server's job (auth storage, quarantine, halting a releas
 
 ## 5. Rootstock mode
 
-Runs `steady outage crash` against a real Rootstock stack (the mock's control endpoints do not exist
-there, so `settings ota ota_bad resend soak` stay mock only). Use its TEST keys and a registered device:
+Two modes.
+
+**Self-contained (no URL, the default)**: `run_e2e.sh rootstock` starts, per scenario, a private instance of
+Rootstock's REAL `create_app()` (from the rootstock-2 tree, `ROOTSTOCK_TREE` to override) under its own gunicorn,
+on a free port and a scratch database `agrisync_e2e_<pid>` on the shared mongod (`E2E_MONGO`), dropped afterwards.
+`sim/rs_stack.py` gives that code a settable clock (`time.time` and the `datetime` name in its modules) and the
+control routes the sim needs (`/_time /_reset /_state /_fault /_settings /_release`), so simulated days run in
+seconds. Its server code, auth, store, ack, settings signing, OTA offers, halts and P1 alerts are the real ones.
+Test keys are generated in scratch. The two Rootstock gates that matter are real: the 09:00-16:00 IST offer window
+(the clock decides) and "device ota_enabled=0 means no offer". Two stand-ins: `/_release` does what the operator's
+`release.py stage` and `resolve` do, and a halted release is put back to canary after the real halt (so the box's own
+refusal can be exercised again; the halts are listed in /_state `halts`; `RS_REOPEN=0` turns that off). The 24 h
+post-install quiet period is set to 0 (`RS_QUIET_HOURS`) so releases can be chained.
+Default scenarios: `steady outage crash ota_enable ota_rollback ota_bad_image ota_trust_field ota_trust_release ota_trust_settings`.
+
+A control the real server cannot honour answers 501 and the scenario reports `UNSUPPORTED <scn>` (exit code 4 if
+nothing failed); it is never a silent skip. Not covered on Rootstock, by scenario and control:
+- `settings`: `force=1`, `replay_settings` (the server never serves an old settings seq)
+- `ota_bad`: crafted manifests (`badsig_manifest`, `wrong_hw`, `replay_manifest`, `stale_manifest`); Rootstock only serves what it signed
+- `resend`: `resend_from`; `soak`: `drop_ack`, `trunc`, `resend_from`; `photo_quota`
+These stay mock only (and vectors mode covers the same refusals against Rootstock's vectors).
+
+**Live stack (a URL)**: `steady outage crash` against a stack that is already up, real clock, no control
+endpoints (`--no-ctl`). Use its TEST keys and a registered device:
 
 ```sh
 export ROOTSTOCK_KEY_DIR=<dir with hmac.txt, settings_pub.pem, release_pub.pem for a registered test device>
@@ -90,6 +113,13 @@ It exits 3 when the URL is unreachable. Two things differ from the mock, on purp
   next seq is kept in `$E2E_SEQ_FILE` (default `$TMPDIR/agrisync-e2e-seq-<device>`) and every run starts there.
   A first run needs `ROOTSTOCK_SEQ0`, the server's next_seq for the device (the `PROV_SEQ0` of a real box).
   Delete the file to start again. No dup or ack assertion is weakened.
+The live stack has no clock seam, so OTA there is offer-window bound (09:00-16:00 IST, battery, signal, fresh reading);
+that is why OTA is proven in the self-contained mode.
+
+Findings worth knowing: on a serial-flashed first OTA (other slot never validated) the rollback call is refused, so a
+failed trial leaves the box on the new image (trial.h caveat, bench item for Task 19). A rolled-back release needs a
+re-issued higher-seq manifest (replay floor). On Rootstock fail:sig, fail:sha and rolled_back halt the release and open a
+P1 that blocks offers until `resolve`.
 
 ## 6. Firmware builds (compile only, no upload)
 

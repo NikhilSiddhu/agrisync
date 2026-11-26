@@ -643,11 +643,24 @@ static Srv srvState() {
   for (JsonVariant e : dv["ota_log"].as<JsonArray>()) { s.otaLog += e[1] | "?"; s.otaLog += ' '; }
   return s;
 }
-static void fault(const std::string &m) { ctlCall("/_fault?mode=" + m); }
-static void ctlRelease(const char *v) { ctlCall(std::string("/_release?v=") + v); }
+/* A control the server under test cannot do (the Rootstock stand-in answers 501): say exactly which, and stop with a
+   distinct exit code. Never a skip, never a pass. */
+static void ctlChecked(const std::string &pathq, std::string *body = nullptr) {
+  int st = 0;
+  std::string t = ctlCall(pathq, &st);
+  if (st == 501) {
+    printf("SCENARIO %s UNSUPPORTED control %s\n", g_scn.c_str(), pathq.c_str());
+    fflush(stdout);
+    exit(78);
+  }
+  if (body) *body = t;
+}
+static void fault(const std::string &m) { ctlChecked("/_fault?mode=" + m); }
+static void ctlRelease(const char *v) { ctlChecked(std::string("/_release?v=") + v); }
 static bool otaLogHas(const char *w) { return srvState().otaLog.find(w) != std::string::npos; }
 static long ctlSettings(const std::string &q) {
-  std::string t = ctlCall("/_settings?" + q);
+  std::string t;
+  ctlChecked("/_settings?" + q, &t);
   JsonDocument d;
   if (deserializeJson(d, t)) return -1;
   return d["seq"] | -1;
@@ -891,8 +904,10 @@ static int scnOtaEnable() {
   long s0 = ctlSettings("ota_enabled=0");
   runUntil(g_wallMs + 2 * H);
   CHECK(g_net.useCtl ? (s0 > 0 && g_set.seq == (uint32_t)s0) : true, "the signed settings (ota_enabled=0) were applied", "seq=%lu srv=%ld", (unsigned long)g_set.seq, s0);
-  CHECK(g_st.otaOffers > 0, "the manifest was offered to the box", "offers=%ld", g_st.otaOffers);
-  {
+  /* The mock offers regardless; Rootstock withholds the offer from a device whose ota_enabled is 0. Either way
+     nothing may start: with an offer the engine itself must refuse it, without one the server did. */
+  if (g_st.otaOffers == 0) printf("      [note] the server withheld the offer while ota_enabled=0\n");
+  if (g_st.otaOffers > 0) {
     ManVerdict mv = MAN_OK;
     OtaStart st = otaStartWith(g_set, g_otaBody, g_otaSig, FW, (uint32_t)simEpoch(), millis(), OTA_SLOT_BYTES, g_pubRel, g_pubRel, &mv);
     CHECK(st == OTA_START_DISABLED, "the engine itself refuses the offered manifest while ota_enabled=0", "start=%d", (int)st);
