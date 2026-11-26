@@ -428,3 +428,47 @@ def test_post_bad_key_skips_signed_get(world, stub):
 def test_all_mode_runs_both(world, stub):
     p, L = run(world, "all", "--pi", stub.url)
     assert "BINA" in L and "SIGGET" in L
+
+
+# ---------------------------------------------------------------- Rootstock contract (scripts/pi_check.py)
+def real_pi_state(w, **over):
+    """Exactly the key order scripts/pi_check.py _finish() prints, with '-' for unknowns."""
+    keys = ("fw", "next_seq", "ack_through", "max_seq", "settings_seq", "settings_applied_seq", "ota_state",
+            "last_contact_utc", "keyfp", "setfp", "k1fp", "k2fp", "ota_enabled")
+    v = dict(fw="-", next_seq="7", ack_through="-", max_seq="-", settings_seq="-", settings_applied_seq="-",
+             ota_state="-", last_contact_utc="-", keyfp=fp(KEY.encode()), setfp=fp(w["pts"]["set"]),
+             k1fp=fp(w["pts"]["k1"]), k2fp=fp(w["pts"]["k2"]), ota_enabled="0")
+    v.update(over)
+    return "PI_STATE device=%s " % DEV + " ".join("%s=%s" % (k, v[k]) for k in keys)
+
+
+def test_pi_check_format_before_first_contact(world):
+    p, L = run(world, "pre", "--pi-state", real_pi_state(world))
+    for i in ("PIDEV", "PIKEYFP", "PISETFP", "PIK1FP", "PIK2FP", "PISEQ0", "OTA"):
+        assert status(L, i) == "PASS", (i, p.stdout)
+    assert status(L, "OTASTATE") in ("INFO", "PASS", "SKIP")
+    assert p.returncode == 0
+
+
+def test_pi_check_format_after_contact(world):
+    ps = real_pi_state(world, fw="1.7.1", next_seq="12", ack_through="11", max_seq="11", settings_seq="2",
+                       settings_applied_seq="2", ota_state="ok:1.7.1", last_contact_utc=iso(3))
+    p, L = run(world, "post", "--fw", "1.7.1", "--pi-state", ps, "--pi", "http://127.0.0.1:9")
+    assert status(L, "LAST") == "PASS" and status(L, "PIFW") == "PASS" and status(L, "OTA") == "PASS"
+
+
+def test_release_must_match_header_key(world):
+    """A release signed by a key that is not the one baked into keys_pub.h must fail."""
+    other = world["tmp"] / "other2"
+    keys_mod.main(["gen", "--out", str(other)])
+    rel = make_release(world)
+    d = dict(world)
+    d["kd"] = other
+    rel = make_release(d)                       # signed by other/release_k1.pem, header has the original K1
+    p, L = run(world, "pre", "--release", str(rel))
+    assert status(L, "REL") == "FAIL" and p.returncode == 1
+
+
+def test_fingerprint_method_matches_rootstock():
+    """pi_check.fp is sha256(data)[:16]; the key fingerprint hashes the ASCII hex string (no newline)."""
+    assert fp(KEY.encode("ascii")) == hashlib.sha256(KEY.encode("ascii")).hexdigest()[:16]
