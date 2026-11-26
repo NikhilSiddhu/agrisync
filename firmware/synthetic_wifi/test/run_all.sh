@@ -73,6 +73,13 @@ if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release keys" == *"$f
   echo "=== keys (python -I -B)"
   if "$spy" -I -B "$root/tools/test_keys.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: keys ($spy)"; fail=$((fail+1)); failed+=("keys"); fi
+  # mac_check.sh pre/post gate (pytest, cryptography and esp_idf_nvs_partition_gen; set MAC_CHECK_TEST_PY
+  # to a python that has them). A python without them fails here: it is never a silent skip.
+  echo "=== mac_check (pytest)"
+  mpy="${MAC_CHECK_TEST_PY:-$spy}"
+  if "$mpy" -I -B -m pytest -q -p no:cacheprovider "$root/tools/test_mac_check.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: mac_check ($mpy; set MAC_CHECK_TEST_PY to a python with pytest, cryptography, esp_idf_nvs_partition_gen)"
+    fail=$((fail+1)); failed+=("mac_check"); fi
 fi
 
 echo
