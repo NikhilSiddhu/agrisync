@@ -58,6 +58,7 @@ LINK_CASES = (   # (defines, expected LINK_HOST)
     (("TRANSPORT=2", CELL, "BENCH_IMAGE"), '"cell.example.org"'),
     (("TRANSPORT=2", CELL, "BENCH_IMAGE", "BENCH_FAULT_BAD_CHUNK"), '"cell.example.org"'),
     (("TRANSPORT=2", CELL, "BENCH_IMAGE", "BENCH_FAULT_CTOR_ABORT"), '"cell.example.org"'),
+    (("TRANSPORT=2", CELL, "BENCH_IMAGE", 'BENCH_CELL_HOST="cell.example.org"'), '"cell.example.org"'),
     (("TRANSPORT=1", CELL, PI), '"10.0.0.2:8717"'),
     (("TRANSPORT=1", CELL, PI, "BENCH_FAULT_SETUP_HANG"), '"10.0.0.2:8717"'),
     (("TRANSPORT=2", CELL, "BENCH_IMAGE", "BENCH_FAULT_BAD_HOST"), '"invalid.invalid"'),
@@ -188,6 +189,8 @@ LINK_MUTANTS = (   # M20 and its kin
     ("#else\n#define LINK_HOST TRANSPORT_HOST\n#endif", '#else\n#define LINK_HOST "invalid.invalid"\n#endif'),
     ("#else\n#define LINK_HOST TRANSPORT_HOST\n#endif", "#else\n#define LINK_HOST CELL_HOST\n#endif"),
     ("#define TRANSPORT_HOST PI_HOST\n", "#define TRANSPORT_HOST CELL_HOST\n"),
+    ("#if defined(BENCH_FAULT_BAD_HOST)\n#define LINK_HOST",   # the bench host image takes the fault host
+     "#if defined(BENCH_FAULT_BAD_HOST) || defined(BENCH_CELL_HOST)\n#define LINK_HOST"),
 )
 
 
