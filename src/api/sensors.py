@@ -115,7 +115,7 @@ MAX_BATCH_READINGS = 32
 @bp.post("/readings/batch")
 @require_box_post
 def post_batch():
-    from src.box import acks, auth as box_auth, devices, ingest
+    from src.box import acks, auth as box_auth, devices, ingest, settings as box_settings
     device = box_auth.device_of_post(request.get_data())
     if device and devices.protocol_of(device) == "1.7":
         db, acks_log = get_db(), current_app.config.get("ACKS_LOG")
@@ -123,8 +123,16 @@ def post_batch():
             res = ingest.handle(db, request.get_data(), datetime.now(timezone.utc), acks_log=acks_log)
         except ingest.BodyError as exc:
             return jsonify({"error": exc.error}), exc.status
-        return jsonify({"status": "ok", "stored": res.stored, "duplicate": res.duplicate,
-                        "quarantined": res.quarantined, **acks.reply_fields(db, device, acks_log)}), 200
+        out = {"status": "ok", "stored": res.stored, "duplicate": res.duplicate,
+               "quarantined": res.quarantined, **acks.reply_fields(db, device, acks_log)}
+        try:                                   # settings are a courtesy: never fail a batch over them
+            offer = box_settings.reply(db, device, res.newest, datetime.now(timezone.utc))
+        except Exception:
+            current_app.logger.exception("settings: could not build the reply")
+            offer = None
+        if offer:
+            out["settings"] = offer
+        return jsonify(out), 200
     items = request.get_json(silent=True)
     if not isinstance(items, list) or not items:
         return jsonify({"error": "body must be a JSON array of readings"}), 400

@@ -2,7 +2,7 @@
   "id": "settings-refuse-s1-above-14000",
   "kind": "settings_sign",
   "description": "s1 = 14001 mV is above the ceiling: refused, nothing signed",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4; plan 6 signer guards",
   "values": {
     "i": 300,

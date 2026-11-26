@@ -70,9 +70,10 @@ def test_kv_vector(vec):
 
 
 @pytest.mark.parametrize("vec", SETTINGS_SIGN)
-def test_settings_sign_vector(vec):
+def test_settings_sign_vector(vec, monkeypatch):
     """The signer contract (Task 6 builds `src.box.settings.sign_settings`): full values, the new seq and
     the last signed seq in; `{"body", "sig"}` out, or ValueError when the box would clamp or the seq jumps."""
+    monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(TEST_ONLY_DIR))
     signer = importlib.import_module("src.box.settings").sign_settings
     if vec["expect"] == "refused":
         with pytest.raises(ValueError):

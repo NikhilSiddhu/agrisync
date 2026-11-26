@@ -2,7 +2,7 @@
   "id": "settings-sign-accepts-14000-and-200mv-steps",
   "kind": "settings_sign",
   "description": "s1 at the 14000 mV ceiling with steps exactly 200 mV apart is signed, full key set, seq = last + 1",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4; plan 6 signer guards",
   "values": {
     "i": 300,

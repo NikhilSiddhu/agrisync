@@ -2,7 +2,7 @@
   "id": "reply-settings-kill-switch",
   "kind": "http",
   "description": "OTA_ENABLED=0 on the server sends ota_enabled=0",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4, 7.5",
   "now": 1795586400,
   "device": "TEST-BOX-1",

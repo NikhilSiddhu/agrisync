@@ -2,7 +2,7 @@
   "id": "settings-refuse-not-descending",
   "kind": "settings_sign",
   "description": "s1 - s2 = 100 mV (steps must descend by at least 200): refused, nothing signed",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4; plan 6 signer guards",
   "values": {
     "i": 300,

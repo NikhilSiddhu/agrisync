@@ -2,7 +2,7 @@
   "id": "reply-settings-daily-refresh",
   "kind": "http",
   "description": "Applied but signed 25 h ago: refreshed with seq 6",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4, 7.5",
   "now": 1795586400,
   "device": "TEST-BOX-1",

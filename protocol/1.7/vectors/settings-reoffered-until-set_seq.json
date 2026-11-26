@@ -2,7 +2,7 @@
   "id": "settings-reoffered-until-set_seq",
   "kind": "http",
   "description": "Settings seq 6 is current but the box still reports set_seq 5: offered again, however recently they were signed",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4, 7.5",
   "now": 1795586400,
   "device": "TEST-BOX-1",

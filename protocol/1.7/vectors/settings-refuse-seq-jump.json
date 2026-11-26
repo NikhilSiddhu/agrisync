@@ -2,7 +2,7 @@
   "id": "settings-refuse-seq-jump",
   "kind": "settings_sign",
   "description": "A new seq is exactly last + 1: seq 8 after 5 is refused",
-  "task": 6,
+  "task": null,
   "spec": "design 7.4; plan 6 signer guards",
   "values": {
     "i": 300,
