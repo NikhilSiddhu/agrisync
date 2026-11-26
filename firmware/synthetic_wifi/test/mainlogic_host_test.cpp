@@ -22,6 +22,39 @@ static void beginCase(const char *n) { g_case = n; printf("== %s\n", n); }
 
 static const uint32_t MIN_MS = 60000, HOUR_MS = 3600000;
 
+// main.cpp's photoService hooks around mlPhotoAttempt, faked: a persisted .n file that survives a
+// reboot (RAM does not), an FS lock whose discipline is checked, and a POST that can crash the box.
+struct Crash {};
+struct PhotoDisk { bool present = true; PhotoTries file; bool failPut = false; int failPutAfter = -1; int puts = 0;
+                   int finished = -1; int posts = 0; };
+struct AttemptSim {
+  PhotoDisk &d; int status = 201; bool crash = false, loadOk = true, locked = true, lockBad = false;
+  PhotoTries ram; bool haveRam = false; PhotoNext settledNx = PHN_KEEP; int settledSt = 0;
+  explicit AttemptSim(PhotoDisk &disk) : d(disk) {}
+  void lock() { lockBad |= locked; locked = true; }
+  void unlock() { lockBad |= !locked; locked = false; }
+  PhotoTries tries() { lockBad |= !locked; return haveRam ? ram : d.file; }
+  bool putTries(const PhotoTries &t) {
+    lockBad |= !locked; ram = t; haveRam = true; d.puts++;
+    if (d.failPut || d.failPutAfter == 0) return false;
+    if (d.failPutAfter > 0) d.failPutAfter--;
+    d.file = t; return true;
+  }
+  bool load() { lockBad |= !locked; return loadOk; }
+  int post() { lockBad |= locked; d.posts++; if (crash) throw Crash(); return status; }
+  void settled(int st, PhotoNext nx, const PhotoTries &, bool) { lockBad |= locked; settledSt = st; settledNx = nx; }
+  void finish(PhotoNext nx, const PhotoTries &) { lockBad |= !locked; d.finished = nx; d.present = false; }
+};
+// One slot from boot: the head photo, the FS lock held (main.cpp picks the head under it).
+static int attempt(PhotoDisk &d, int status, bool acked = true, bool crash = false, AttemptSim *out = nullptr) {
+  AttemptSim h(d); h.status = status; h.crash = crash;
+  int r;
+  try { r = mlPhotoAttempt(h, acked); } catch (Crash &) { r = -100; }   // a reboot: RAM is gone
+  if (r != -100) CHECK(!h.locked && !h.lockBad);
+  if (out) { out->ram = h.ram; out->haveRam = h.haveRam; out->settledSt = h.settledSt; out->settledNx = h.settledNx; }
+  return r;
+}
+
 int main() {
   beginCase("camera_and_modem_never_overlap");
   {
@@ -692,6 +725,41 @@ int main() {
     n = PhotoTries();
     t.status = 401;
     CHECK(mlPhotoSettle(t, n) == PHN_KEEP && n.local == 0);
+  }
+
+  beginCase("photo_attempt_glue");
+  {
+    // M11: the charge is persisted before the POST, so three POSTs that each take the box down
+    // set the photo aside before a fourth.
+    PhotoDisk d;
+    for (int i = 1; i <= 3; i++) { CHECK(attempt(d, 201, true, true) == -100 && d.file.local == i && d.posts == i); }
+    CHECK(attempt(d, 201) == PHN_QUARANTINE && d.posts == 3 && d.finished == PHN_QUARANTINE && !d.present);
+    // Fix 5: the charge (.n) write fails: no POST, the photo is set aside.
+    PhotoDisk w; w.failPut = true;
+    CHECK(attempt(w, 201) == PHN_QUARANTINE && w.posts == 0 && w.finished == PHN_QUARANTINE && w.puts == 1);
+    // A failed refund is ignored: kept, the charge stands on disk, the RAM copy has the refund.
+    PhotoDisk r; r.failPutAfter = 1; AttemptSim h(r);
+    CHECK(attempt(r, 401, true, false, &h) == PHN_KEEP && r.posts == 1 && r.puts == 2 && r.finished == -1);
+    CHECK(r.file.local == 1 && h.ram.local == 0 && r.present);
+    // Sent: DELETE through finish, after the POST, the counts not rewritten.
+    PhotoDisk ok;
+    CHECK(attempt(ok, 201, true, false, &h) == PHN_DELETE && ok.posts == 1 && ok.puts == 1 && ok.finished == PHN_DELETE);
+    CHECK(h.settledSt == 201 && h.settledNx == PHN_DELETE);
+    // readingsAcked reaches mlPhotoSettle: a Pi 5xx counts only with the readings acked (M12's input).
+    PhotoDisk p5;
+    CHECK(attempt(p5, 503, false) == PHN_KEEP && p5.file.pi == 0 && p5.file.local == 0 && p5.puts == 2);
+    CHECK(attempt(p5, 503, true) == PHN_KEEP && p5.file.pi == 1 && p5.file.local == 0);
+    // A local failure (load: malloc, read, query) never POSTs and keeps its charge.
+    PhotoDisk lf;
+    for (int i = 1; i <= 3; i++) {
+      AttemptSim a(lf); a.loadOk = false;
+      CHECK(mlPhotoAttempt(a, true) == (i < 3 ? PHN_KEEP : PHN_QUARANTINE) && !a.locked && !a.lockBad);
+      CHECK(a.settledSt == ML_EARG);
+    }
+    CHECK(lf.posts == 0 && lf.finished == PHN_QUARANTINE);
+    // No refund write when nothing changed (a local failure keeps the same count).
+    PhotoDisk nc; { AttemptSim a(nc); a.loadOk = false; mlPhotoAttempt(a, true); }
+    CHECK(nc.puts == 1 && nc.file.local == 1);
   }
 
   beginCase("photo_tries_file_bytes");

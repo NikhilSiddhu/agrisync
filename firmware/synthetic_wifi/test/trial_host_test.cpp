@@ -12,7 +12,9 @@
  * old image and from the trial image; no marker = no report; a later failed install into the aborted
  * slot is not a rollback), rollback_report_sent_once, detection_survives_power_cut, no_false_rollback,
  * trial_across_millis_wrap, ota_path_compare, link_aware_deadline, unproven_rollback_counter,
- * rollback_power_cuts, expect_clear, long_version_refused, shim_faithful.
+ * rollback_power_cuts, expect_clear, long_version_refused, shim_faithful, comms_gate_ticks_first
+ * (mainlogic.h mlCommsGate: the trial ticks before the want/modem gates, so a modem that never comes up
+ * or comms that are never wanted still end in an unproven rollback at the 4 h cap).
  * TRIALTEST_CANARY=1 adds one check that must fail.
  */
 #include <cstdio>
@@ -24,6 +26,7 @@
 #include "linkcore.h"
 #include "ota.h"
 #include "trial.h"
+#include "mainlogic.h"
 
 // The install hooks ota.h declares; the trial never calls them.
 int otaFetch(const String &, String &) { return 0; }
@@ -72,6 +75,19 @@ static void crashAndBootOld() {
   shimOtaBootloaderReboot(); otaReset();
   trialBegin("1.7.0");
 }
+
+// commsCycle's gates (mainlogic.h mlCommsGate) with main.cpp's hooks faked; modemDown notes the
+// link down, as main.cpp's modemDown does.
+struct GateSim {
+  bool wantV = true, on = false, upOk = true;
+  uint32_t t = 0; int ticks = 0, ups = 0, downs = 0;
+  void trialTick(uint32_t ms) { ticks++; ::trialTick(ms); }
+  bool want() { return wantV; }
+  bool modemOn() { return on; }
+  void modemDown() { on = false; downs++; trialLinkUp(false, t); }
+  bool modemUp() { ups++; if (upOk) on = true; return upOk; }
+  CommsGate cycle(uint32_t ms) { t = ms; return mlCommsGate(*this, ms); }
+};
 
 int main() {
   beginCase("inactive_when_not_pending");
@@ -500,6 +516,38 @@ int main() {
     g_ota.bytes[0] = std::string(100, 'x');                                     // partition shorter than 256: cannot read
     CHECK(!trialOtaPathVerify(200, good));
     CHECK(chunkPath("1.7.1", 0, 256).indexOf("off=0&len=256") > 0); }
+
+  beginCase("comms_gate_ticks_first");
+  { const uint32_t M = 60u * 1000u;
+    // (a) comms never wanted (gate shut, power state 3, upload off or no key): unproven rollback at the cap
+    toTrial(true, false);
+    GateSim a; a.wantV = false; int n = 0; bool allOff = true;
+    for (uint32_t t = M; t < CAP; t += M) { allOff &= a.cycle(t) == CG_OFF; n++; }
+    CHECK(allOff && a.ticks == n && a.ups == 0 && g_ota.rollbackCalls == 0 && trialActive());
+    CHECK(a.cycle(CAP) == CG_OFF && a.ticks == n + 1);
+    CHECK(g_ota.rollbackCalls == 1 && g_ota.rebootRequested && nvs("ota_bad") == "<none>");
+    CHECK(nvs("rb_rep") == "u,1.7.1" && nvs("trial_un") == "1.7.1,1" && nvs("trial_up") == "1.7.1");
+    // (b) wanted, but the modem never comes up: the same rollback at the cap
+    toTrial(true, false);
+    GateSim b; b.upOk = false; n = 0; bool allNo = true;
+    for (uint32_t t = M; t < CAP; t += M) { allNo &= b.cycle(t) == CG_NO_MODEM; n++; }
+    CHECK(allNo && b.ticks == n && b.ups == n && g_ota.rollbackCalls == 0 && trialActive());
+    CHECK(b.cycle(CAP) == CG_NO_MODEM);
+    CHECK(g_ota.rollbackCalls == 1 && nvs("rb_rep") == "u,1.7.1" && nvs("trial_un") == "1.7.1,1");
+    // (c) a tick every minute does not double-count link time: 20 min of link, then comms switched
+    // off (modemDown notes the link down), counts exactly 20 min, and the cap rolls back unproven
+    toTrial(true, true);
+    GateSim c; CHECK(c.cycle(0) == CG_GO && c.on);
+    for (uint32_t t = M; t <= 20 * M; t += M) CHECK(c.cycle(t) == CG_GO);
+    CHECK(trial_detail::s.upAccumMs == 20 * M);
+    c.wantV = false; CHECK(c.cycle(20 * M + 1) == CG_OFF && c.downs == 1 && !c.on);
+    for (uint32_t t = 21 * M; t < CAP; t += M) c.cycle(t);
+    CHECK(trial_detail::s.upAccumMs == 20 * M + 1 && g_ota.rollbackCalls == 0);
+    c.cycle(CAP);
+    CHECK(g_ota.rollbackCalls == 1 && nvs("ota_bad") == "<none>" && nvs("rb_rep") == "u,1.7.1");
+    // (d) the gate passes only with comms wanted and the modem on; it powers the modem once
+    toTrial(true, false);
+    GateSim d; CHECK(d.cycle(M) == CG_GO && d.ups == 1 && d.cycle(2 * M) == CG_GO && d.ups == 1 && d.ticks == 2); }
 
   if (getenv("TRIALTEST_CANARY")) { beginCase("canary: must fail"); CHECK(1 == 2); }
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);

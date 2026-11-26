@@ -2,13 +2,17 @@
   python3 -I -B firmware/synthetic_wifi/test/fault_guard_check.py
 
 The bench macros are BENCH_FAULT_*, BENCH_IMAGE* and BENCH_CELL_HOST* (from tools/build_env.py).
-1. src/*.h and src/*.cpp, comments stripped:
+1. every .h / .cpp under src/ (recursively), comments stripped:
    a. every preprocessor conditional that mentions a bench macro is a positive guard, exactly
       #if defined(BENCH_X) or #ifdef BENCH_X: no #ifndef, no !, no || or && mixes, no #elif;
-      the one exception is the ">1 fault" #error test (WHITELIST, matched exactly);
+      the exceptions are the two #error tests in main.cpp (WHITELIST, matched exactly);
    b. a conditional group opened by a bench conditional has no #else and no #elif (nesting is
-      tracked, so an inner plain #if / #else inside a guard is fine);
-   c. every other use of a bench macro sits inside a positive guard.
+      tracked, so an inner plain #if / #else inside a guard is fine); the one exception is main.cpp's
+      LINK_HOST group (ELSE_OK: #if defined(BENCH_FAULT_BAD_HOST) ... #else, whose body is exactly
+      "#define LINK_HOST TRANSPORT_HOST");
+   c. every other use of a bench macro sits inside a positive guard;
+   d. a name #defined inside a bench group (BENCH_FAULT_NAME, or any other) is a bench name too,
+      across files, to a fixed point; a name the ELSE_OK #else also defines (LINK_HOST) is not.
 2. tools/build_env.py defines no bench macro for a field env (esp32dev, bench_fs_selftest, an
    unknown or missing env), and CELL_HOST is the field host there.
 3. platformio.ini (non-comment lines) names no BENCH_FAULT / BENCH_IMAGE / BENCH_CELL_HOST, with no
@@ -31,7 +35,12 @@ INI_CELL_HOST = re.compile(r"-D\s*CELL_HOST\b")
 POSITIVE = {"if": re.compile(r"defined\s*\(\s*(%s)\s*\)" % MACRO), "ifdef": re.compile(MACRO)}
 DIRECTIVE = re.compile(r"\s*#\s*(\w+)\s*(.*)")
 WHITELIST = ("(defined(BENCH_FAULT_CTOR_ABORT) + defined(BENCH_FAULT_SETUP_HANG) + defined(BENCH_FAULT_BAD_HOST) "
-             "+ defined(BENCH_FAULT_BAD_CHUNK)) > 1")
+             "+ defined(BENCH_FAULT_BAD_CHUNK)) > 1",
+             "TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT) || defined(BENCH_FAULT_SETUP_HANG) || "
+             "defined(BENCH_FAULT_BAD_HOST) || defined(BENCH_FAULT_BAD_CHUNK) || defined(BENCH_CELL_HOST)) && "
+             "!defined(BENCH_IMAGE)")
+ELSE_OK = ("defined(BENCH_FAULT_BAD_HOST)", "#define LINK_HOST TRANSPORT_HOST")
+DEFINE = re.compile(r"\s*#\s*define\s+(\w+)")
 FIELD_ENVS = ("esp32dev", "bench_fs_selftest", "unknown_env", None)
 
 
@@ -77,45 +86,90 @@ def norm(cond):
     return " ".join(cond.split())
 
 
-def positive(kind, cond):
-    pat = POSITIVE.get(kind)
+def bench_re(derived=()):
+    alt = "|".join([MACRO] + [re.escape(n) for n in sorted(derived)])
+    return re.compile(r"\b(?:%s)\b" % alt) if derived else TOKEN, alt
+
+
+def positive(kind, cond, alt=MACRO):
+    pat = {"if": re.compile(r"defined\s*\(\s*(?:%s)\s*\)" % alt), "ifdef": re.compile("(?:%s)" % alt)}.get(kind)
     return pat is not None and pat.fullmatch(cond.strip()) is not None
 
 
-def violations(text, name="<text>"):
-    bad = []
-    stack = []   # one [guard, bench] per open #if: is the current branch a positive guard; is it a bench group
-    for no, line in logical_lines(strip_comments(text)):
+def _scan(text, name, derived=()):
+    """(violations, names #defined inside a bench group) for one file."""
+    tok, alt = bench_re(derived)
+    bad, defs = [], set()
+    lines = list(logical_lines(strip_comments(text)))
+    code = [(no, l) for no, l in lines if l.strip()]
+    stack = []   # per open #if: [guard, bench, cond, defs in this group, else_ok]
+    for i, (no, line) in enumerate(code):
         m = DIRECTIVE.match(line)
         if m and m.group(1) in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
             kind, rest = m.group(1), m.group(2)
-            mentions = TOKEN.search(rest) is not None
+            mentions = tok.search(rest) is not None
             if kind in ("if", "ifdef", "ifndef"):
-                guard = mentions and positive(kind, rest)
-                if mentions and not guard and not (kind == "if" and norm(rest) == WHITELIST):
+                guard = mentions and positive(kind, rest, alt)
+                if mentions and not guard and not (kind == "if" and norm(rest) in WHITELIST):
                     bad.append("%s:%d: #%s on a bench macro is not a positive #if defined(...) / #ifdef: %s"
                                % (name, no, kind, norm(rest)))
-                stack.append([guard, mentions])
+                stack.append([guard, mentions, norm(rest) if kind == "if" else "", set(), False])
                 continue
             if kind == "endif":
                 if stack:
-                    stack.pop()
+                    top = stack.pop()
+                    if top[4]:   # ELSE_OK: what its #else defines is in every image, not a bench name
+                        defs.difference_update({ELSE_OK[1].split()[1]})
                 else:
                     bad.append("%s:%d: #endif without #if" % (name, no))
                 continue
             # #elif / #else
             if mentions:
                 bad.append("%s:%d: #%s on a bench macro: %s" % (name, no, kind, norm(rest)))
-            if stack and stack[-1][1]:
+            else_ok = (kind == "else" and stack and stack[-1][2] == ELSE_OK[0] and not stack[-1][4]
+                       and i + 2 < len(code) and norm(code[i + 1][1]) == ELSE_OK[1]
+                       and DIRECTIVE.match(code[i + 2][1]) and DIRECTIVE.match(code[i + 2][1]).group(1) == "endif")
+            if stack and stack[-1][1] and not else_ok:
                 bad.append("%s:%d: #%s in a bench guard group" % (name, no, kind))
             if stack:
-                stack[-1] = [False, stack[-1][1] or mentions]
+                stack[-1] = [False, stack[-1][1] or mentions, stack[-1][2], stack[-1][3], else_ok]
             continue
-        if TOKEN.search(line) and not any(g for g, _ in stack):
-            bad.append("%s:%d: unguarded %s" % (name, no, TOKEN.search(line).group(0)))
+        d = DEFINE.match(line)
+        if d and any(b for _, b, _, _, _ in stack):
+            defs.add(d.group(1))
+        if tok.search(line) and not any(g for g, _, _, _, _ in stack):
+            bad.append("%s:%d: unguarded %s" % (name, no, tok.search(line).group(0)))
     if stack:
         bad.append("%s: unterminated #if" % name)
-    return bad
+    return bad, defs
+
+
+def check_sources(files):
+    """files: {name: text}. Violations over all of them, with derived bench names to a fixed point."""
+    derived = set()
+    while True:
+        found = set()
+        for name, text in files.items():
+            found |= _scan(text, name, derived)[1]
+        found = {n for n in found if not re.fullmatch(MACRO, n)}
+        if found <= derived:
+            break
+        derived |= found
+    bad = []
+    for name, text in sorted(files.items()):
+        bad += _scan(text, name, derived)[0]
+    return bad, derived
+
+
+def violations(text, name="<text>"):
+    return check_sources({name: text})[0]
+
+
+def source_files(root):
+    """Every .h / .cpp under root/src, at any depth."""
+    src = os.path.join(root, "src")
+    return sorted(glob.glob(os.path.join(src, "**", "*.h"), recursive=True)
+                  + glob.glob(os.path.join(src, "**", "*.cpp"), recursive=True))
 
 
 def ini_violations(text):
@@ -139,7 +193,15 @@ def self_test():
     ok += "#if X\n#if defined(BENCH_FAULT_A)\nk(BENCH_FAULT_A);\n#endif\n#else\ny();\n#endif\n"
     # nested: a plain #if / #else inside a guard is still inside the guard
     ok += "#if defined(BENCH_FAULT_A)\n#if X\nk(BENCH_FAULT_A);\n#else\nj(BENCH_FAULT_A);\n#endif\n#endif\n"
-    ok += "#if " + WHITELIST + "\n#error \"at most one\"\n#endif\n"
+    ok += "".join("#if " + w + "\n#error \"x\"\n#endif\n" for w in WHITELIST)
+    ok += "#if TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT) || defined(BENCH_FAULT_SETUP_HANG) || \\\n" \
+          "     defined(BENCH_FAULT_BAD_HOST) || defined(BENCH_FAULT_BAD_CHUNK) || defined(BENCH_CELL_HOST)) && \\\n" \
+          "     !defined(BENCH_IMAGE)\n#error \"x\"\n#endif\n"
+    link = "#if defined(BENCH_FAULT_BAD_HOST)\n#define LINK_HOST \"invalid.invalid\"\n#else\n" \
+           "#define LINK_HOST TRANSPORT_HOST\n#endif\nrelink(LINK_HOST);\n"
+    ok += link
+    # a derived name used inside its own (derived) positive guard
+    ok += "#if defined(BENCH_FAULT_A)\n#define HANG_MS 5\n#endif\n#if defined(HANG_MS)\nsleep(HANG_MS);\n#endif\n"
     ok += "#if (defined(BENCH_FAULT_CTOR_ABORT) + defined(BENCH_FAULT_SETUP_HANG) + defined(BENCH_FAULT_BAD_HOST) + \\\n" \
           "     defined(BENCH_FAULT_BAD_CHUNK)) > 1\n#error \"x\"\n#endif\n"
     ok += '#if defined(BENCH_FAULT_A)\nputs("BENCH_FAULT_A in a string");\n#endif\n'
@@ -163,9 +225,22 @@ def self_test():
         "nested: inner bench group #else inside a plain #if": "#if X\n#if defined(BENCH_IMAGE)\n#else\nhang();\n"
                                                               "#endif\n#endif\n",
         "nested: inner #ifndef inside a guard": "#if defined(BENCH_FAULT_A)\n#ifndef BENCH_FAULT_B\nhang();\n#endif\n#endif\n",
-        "#else in the whitelisted group": "#if " + WHITELIST + "\n#error \"x\"\n#else\nhang();\n#endif\n",
+        "#else in the whitelisted group": "#if " + WHITELIST[0] + "\n#error \"x\"\n#else\nhang();\n#endif\n",
+        "#else in the 4b whitelisted group": "#if " + WHITELIST[1] + "\n#error \"x\"\n#else\nhang();\n#endif\n",
+        "4b whitelist is exact (BENCH_CELL_HOST dropped)":
+            "#if TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT)) && !defined(BENCH_IMAGE)\nhang();\n#endif\n",
+        "LINK_HOST #else body is exact": link.replace("TRANSPORT_HOST\n#endif", "TRANSPORT_HOST\nhang();\n#endif"),
+        "LINK_HOST #else, other guard": link.replace("defined(BENCH_FAULT_BAD_HOST)", "defined(BENCH_FAULT_BAD_CHUNK)"),
+        "LINK_HOST #else, other define": link.replace("#define LINK_HOST TRANSPORT_HOST", "#define LINK_HOST CELL_X"),
+        "LINK_HOST #elif": link.replace("#else", "#elif 1"),
+        "derived name unguarded (BENCH_FAULT_NAME style)": "#if defined(BENCH_FAULT_A)\n#define HANG_MS 5\n#endif\n"
+                                                          "sleep(HANG_MS);\n",
+        "derived name in a negative guard": "#if defined(BENCH_FAULT_A)\n#define HANG_MS 5\n#endif\n"
+                                            "#ifndef HANG_MS\nx();\n#endif\n",
+        "derived of derived": "#if defined(BENCH_FAULT_A)\n#define D1 1\n#endif\n#if defined(D1)\n#define D2 2\n#endif\n"
+                              "f(D2);\n",
         "whitelist is exact": "#if (defined(BENCH_FAULT_CTOR_ABORT) + defined(BENCH_FAULT_SETUP_HANG)) > 1\nhang();\n#endif\n",
-        "whitelisted line does not guard": "#if " + WHITELIST + "\nf(BENCH_FAULT_A);\n#endif\n",
+        "whitelisted line does not guard": "#if " + WHITELIST[0] + "\nf(BENCH_FAULT_A);\n#endif\n",
         "plain #if": "#if X\nf(BENCH_FAULT_A);\n#endif\n",
         "after #endif": '#if defined(BENCH_FAULT_A)\n#endif\nf(BENCH_FAULT_A); // x\n',
         "BENCH_IMAGE unguarded": "puts(BENCH_IMAGE_BANNER);\n",
@@ -174,6 +249,17 @@ def self_test():
     }
     for what, bad in bads.items():
         assert violations(bad), "self-test missed: " + what
+    # derived names cross files: a.h derives it, b.cpp uses it unguarded
+    assert check_sources({"a.h": "#if defined(BENCH_IMAGE)\n#define BANNER_X 1\n#endif\n", "b.cpp": "f(BANNER_X);\n"})[0]
+    # M16: a bench macro in a nested source directory is found
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "src", "sub"))
+        with open(os.path.join(t, "src", "sub", "x.cpp"), "w") as f:
+            f.write("int x = BENCH_FAULT_A;\n")
+        found = source_files(t)
+        assert [os.path.relpath(p, t) for p in found] == [os.path.join("src", "sub", "x.cpp")], found
+        assert violations(open(found[0]).read()), "M16"
     assert ini_violations("[env:x]\nbuild_flags =\n    -DBENCH_FAULT_SETUP_HANG\n"), "F6"
     assert ini_violations("build_flags = -DX -D BENCH_FAULT_BAD_HOST=1\n")
     assert ini_violations("build_flags = -DBENCH_IMAGE\n") and ini_violations("  -DBENCH_CELL_HOST='\"a.b\"'\n")
@@ -187,10 +273,13 @@ def self_test():
 def main():
     self_test()
     errs = []
-    files = sorted(glob.glob(os.path.join(ROOT, "src", "*.h")) + glob.glob(os.path.join(ROOT, "src", "*.cpp")))
+    files = source_files(ROOT)
+    texts = {}
     for path in files:
         with open(path, encoding="utf-8") as f:
-            errs += violations(f.read(), os.path.relpath(path, ROOT))
+            texts[os.path.relpath(path, ROOT)] = f.read()
+    bad, derived = check_sources(texts)
+    errs += bad
     spec = importlib.util.spec_from_file_location("build_env", os.path.join(ROOT, "tools", "build_env.py"))
     be = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(be)
@@ -207,7 +296,7 @@ def main():
         print("\n".join("  " + e for e in errs))
         return 1
     print("fault guard check: %d source files, every bench macro use positively guarded, no #else/#elif in a "
-          "bench group; field envs define none" % len(files))
+          "bench group but the LINK_HOST one; derived bench names %s; field envs define none" % (len(files), ", ".join(sorted(derived)) or "none"))
     return 0
 
 

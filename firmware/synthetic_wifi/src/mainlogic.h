@@ -155,6 +155,21 @@ inline uint32_t commsNextDelayMs(bool sentOk, bool moreQueued, uint32_t uploadS,
 
 inline bool restartAllowed(bool trialActive) { return !trialActive; }
 
+// commsCycle's gates. The trial ticks first, before either gate: restartAllowed holds every restart
+// during a trial, so a trial image whose comms are never wanted, or whose modem never comes up, must
+// still reach its 4 h cap and roll back (unproven) here, or only a cable could recover the box.
+// H: trialTick(ms), want(), modemOn(), modemDown() (notes the link down), modemUp().
+enum CommsGate : uint8_t { CG_OFF, CG_NO_MODEM, CG_GO };
+template <class H> CommsGate mlCommsGate(H &h, uint32_t nowMs) {
+  h.trialTick(nowMs);
+  if (!h.want()) {
+    if (h.modemOn()) h.modemDown();
+    return CG_OFF;
+  }
+  if (!h.modemOn() && !h.modemUp()) return CG_NO_MODEM;
+  return CG_GO;
+}
+
 // The fs lock waiter keeps checking in while it waits, but not forever: a holder
 // stuck for 10 min is a real hang the watchdog should see.
 inline bool fsWaitFeed(uint32_t waitedMs) { return waitedMs < 10u * 60u * 1000u; }
@@ -433,6 +448,36 @@ inline PhotoNext mlPhotoSettle(const PhotoTry &t, PhotoTries &n) {
 inline PhotoNext mlPhotoNext(const PhotoTry &t, PhotoTries &n) {
   PhotoNext c = mlPhotoCharge(n);
   return c == PHN_KEEP ? mlPhotoSettle(t, n) : c;
+}
+
+// One slot's attempt on the head photo, as main.cpp's photoService runs it. Called with the FS lock
+// held (the caller picked the head under it); returns with it released. The charge is persisted
+// before the POST (a body that takes the box down during its POST still uses a try); if that write
+// fails there is no POST and the photo is set aside, since an unpersisted charge could let a
+// crashing body POST forever. The POST runs unlocked. A failed refund write is ignored: the charge
+// stands on disk. H: lock(), unlock(), tries(), putTries(t) -> bool, load() -> bool (meta, body,
+// query; false = a local failure), post() -> status, settled(st, nx, after, acked) (log),
+// finish(nx, t) (delete or set aside, and drop the .n).
+template <class H> PhotoNext mlPhotoAttempt(H &h, bool readingsAcked) {
+  PhotoTries charged = h.tries();
+  if (mlPhotoCharge(charged) == PHN_QUARANTINE || !h.putTries(charged)) {
+    h.finish(PHN_QUARANTINE, charged);
+    h.unlock();
+    return PHN_QUARANTINE;
+  }
+  bool loaded = h.load();
+  h.unlock();
+  PhotoTry pt;
+  pt.status = loaded ? h.post() : ML_EARG;   // a local failure: the charge stands (mlPhotoSettle)
+  pt.readingsAcked = readingsAcked;
+  PhotoTries after = charged;
+  PhotoNext nx = mlPhotoSettle(pt, after);
+  h.settled(pt.status, nx, after, readingsAcked);
+  h.lock();
+  if (nx != PHN_KEEP) h.finish(nx, after);
+  else if (after.local != charged.local || after.pi != charged.pi) h.putTries(after);
+  h.unlock();
+  return nx;
 }
 
 inline int mlPhotoTriesPack(const PhotoTries &n, uint8_t out[2]) {

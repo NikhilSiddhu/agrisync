@@ -89,6 +89,16 @@ static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq 
 #if defined(BENCH_FAULT_BAD_CHUNK)
 #define BENCH_FAULT_NAME "bad_chunk"
 #endif
+// A cellular image with a fault or a bench host must be a cell_bench image (BENCH_IMAGE, its banner
+// and `?` line): build_env.py only sets them there; this stops a hand-made -D reaching a field image.
+#if TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT) || defined(BENCH_FAULT_SETUP_HANG) || \
+     defined(BENCH_FAULT_BAD_HOST) || defined(BENCH_FAULT_BAD_CHUNK) || defined(BENCH_CELL_HOST)) && \
+     !defined(BENCH_IMAGE)
+#error "a cellular bench fault or bench host is for -e cell_bench only (its bench image banner)"
+#endif
+#if !defined(FIRMWARE_VERSION) || !defined(DEVICE_ID) || !defined(CELL_HOST)
+#error "FIRMWARE_VERSION, DEVICE_ID and CELL_HOST come from tools/build_env.py (extra_scripts): it did not run"
+#endif
 #if defined(BENCH_FAULT_NAME)
 #define BENCH_FAULT_BANNER "*** BENCH FAULT " BENCH_FAULT_NAME ": bench test image, never for the field ***"
 #endif
@@ -177,7 +187,7 @@ static inline uint32_t sinceBootMs() { uint64_t m = upMs(); return m > UINT32_MA
 // ------------------------------------------------------------------ modem
 #if TRANSPORT == 1
 static WifiLink g_modem(WIFI_SSID, WIFI_PASSWORD);   // bench: the same 1.7 calls over WiFi
-#define LINK_HOST PI_HOST
+#define TRANSPORT_HOST PI_HOST
 #else
 struct GuardedOps : ModemLinkOps {
   explicit GuardedOps(Modem &mm) : ModemLinkOps(mm) {}
@@ -188,11 +198,14 @@ struct GuardedOps : ModemLinkOps {
 };
 static Modem g_modem(Serial2, PIN_MODEM_RX, PIN_MODEM_TX, CELL_APN);
 static GuardedOps g_ops(g_modem);
-#define LINK_HOST CELL_HOST
+#define TRANSPORT_HOST CELL_HOST
 #endif
+// LINK_HOST is TRANSPORT_HOST in every image but bad_host: one #if, so the fault host cannot leak
+// out of its guard (test/glue_check.py preprocesses this and proves it for both transports).
 #if defined(BENCH_FAULT_BAD_HOST)
-#undef LINK_HOST
 #define LINK_HOST "invalid.invalid"   // RFC 6761: .invalid never resolves
+#else
+#define LINK_HOST TRANSPORT_HOST
 #endif
 RTC_NOINIT_ATTR static ModemCtl g_mctl;
 RTC_NOINIT_ATTR static BrownoutRtc g_brown;
@@ -510,6 +523,7 @@ static void modemDown() {
   g_modem.forgetClock();
   g_modemOn = false;
   g_linkReady = false;
+  trialLinkUp(false, millis());           // modem off = no link: trial link time stops here
   Sh l;
   loadsModemOff(g_loads);
 }
@@ -873,14 +887,17 @@ static PhotoTries photoTriesGet(const char *pN, const char *name) {
   return mlPhotoTriesUnpack(b, n);
 }
 
-static void photoTriesPut(const char *pN, const char *name, const PhotoTries &t) {
+// false: the file write failed (the RAM copy still has t, for this boot).
+static bool photoTriesPut(const char *pN, const char *name, const PhotoTries &t) {
   strlcpy(s_ptName, name, sizeof s_ptName);
   s_ptRam = t;
   uint8_t b[2];
   int n = mlPhotoTriesPack(t, b);
   File f = LittleFS.open(pN, "w");
-  if (!f || f.write(b, n) != (size_t)n) Serial.printf("[photo] %s: try count kept in RAM only\n", name);
+  bool ok = f && f.write(b, n) == (size_t)n;
   if (f) f.close();
+  if (!ok) Serial.printf("[photo] %s: try count write failed\n", name);
+  return ok;
 }
 
 // The head photo is done (PHN_DELETE) or set aside (PHN_QUARANTINE). Called under fsLock.
@@ -922,62 +939,54 @@ static void photoService(bool readingsAcked) {
   }
   if (d) d.close();
   if (!name[0]) { fsUnlock(); return; }
-  char pB64[80], pMeta[80], pN[80], meta[160] = "";
-  snprintf(pB64, sizeof pB64, "/photo/%s.b64", name);
-  snprintf(pMeta, sizeof pMeta, "/photo/%s.m", name);
-  snprintf(pN, sizeof pN, "/photo/%s.n", name);
-  // Charge this attempt and persist it before the POST: a body that crashes or browns the box
-  // out during the POST still uses up a try, and is set aside after ML_PHOTO_TRIES of them.
-  PhotoTries charged = photoTriesGet(pN, name);
-  if (mlPhotoCharge(charged) == PHN_QUARANTINE) {
-    Serial.printf("[photo] %s: %u local tries used (a local failure, or a crash during its POST)\n", name,
-                  (unsigned)charged.local);
-    photoFinish(PHN_QUARANTINE, name, pB64, pMeta, pN, charged);
-    fsUnlock();
-    return;
-  }
-  photoTriesPut(pN, name, charged);
-  File m = LittleFS.open(pMeta, "r");
-  if (m) {
-    size_t n = m.readBytes(meta, sizeof meta - 1);
-    meta[n] = 0;
-    while (n && (meta[n - 1] == '\n' || meta[n - 1] == '\r')) meta[--n] = 0;
-    m.close();
-  }
-  File b = LittleFS.open(pB64, "r");
-  size_t size = b ? b.size() : 0;
-  uint8_t *body = (size && size <= 60000) ? (uint8_t *)malloc(size) : nullptr;
-  bool readOk = body && b.read(body, size) == size;
-  if (b) b.close();
-  fsUnlock();
-
-  int st;
-  char q[256];
-  if (!readOk || mlPhotoQuery(DEVICE_ID, name, meta, q, sizeof q) < 0) {
-    st = ML_EARG;   // a local failure: the charge stands, kept for a later slot (mlPhotoSettle)
-  } else {
-    static char rep[256];
-    crumb(STG_POST);
-    st = g_modem.postPhoto17(q, body, size, rep, sizeof rep);
-    noteLink(st);
-  }
-  free(body);
-  PhotoTries after = charged;
-  PhotoTry pt;
-  pt.status = st;
-  pt.readingsAcked = readingsAcked;
-  PhotoNext nx = mlPhotoSettle(pt, after);
-  static const char *const what[] = {"done", "kept", "set aside"};
-  Serial.printf("[photo] %s: %d, %s (local tries %u/%u, Pi failures %u/%u%s)\n", name, st, what[nx],
-                (unsigned)after.local, (unsigned)ML_PHOTO_TRIES, (unsigned)after.pi, (unsigned)ML_PHOTO_PI_TRIES,
-                readingsAcked ? "" : ", readings not acked: not counted");
-  fsLock();
-  if (nx == PHN_KEEP) {
-    if (after.local != charged.local || after.pi != charged.pi) photoTriesPut(pN, name, after);
-  } else {
-    photoFinish(nx, name, pB64, pMeta, pN, after);
-  }
-  fsUnlock();
+  // One attempt (mlPhotoAttempt): charge and persist before the POST (a body that crashes or browns
+  // the box out during its POST still uses a try; no persisted charge, no POST: set aside), POST
+  // unlocked, settle. Entered with fsLock held; returns with it released.
+  struct Hooks {
+    const char *name;
+    char pB64[80], pMeta[80], pN[80], meta[160] = "", q[256];
+    uint8_t *body = nullptr;
+    size_t size = 0;
+    ~Hooks() { free(body); }
+    void lock() { fsLock(); }
+    void unlock() { fsUnlock(); }
+    PhotoTries tries() { return photoTriesGet(pN, name); }
+    bool putTries(const PhotoTries &t) { return photoTriesPut(pN, name, t); }
+    bool load() {
+      File m = LittleFS.open(pMeta, "r");
+      if (m) {
+        size_t n = m.readBytes(meta, sizeof meta - 1);
+        meta[n] = 0;
+        while (n && (meta[n - 1] == '\n' || meta[n - 1] == '\r')) meta[--n] = 0;
+        m.close();
+      }
+      File b = LittleFS.open(pB64, "r");
+      size = b ? b.size() : 0;
+      body = (size && size <= 60000) ? (uint8_t *)malloc(size) : nullptr;
+      bool readOk = body && b.read(body, size) == size;
+      if (b) b.close();
+      return readOk && mlPhotoQuery(DEVICE_ID, name, meta, q, sizeof q) >= 0;
+    }
+    int post() {
+      static char rep[256];
+      crumb(STG_POST);
+      int st = g_modem.postPhoto17(q, body, size, rep, sizeof rep);
+      noteLink(st);
+      return st;
+    }
+    void settled(int st, PhotoNext nx, const PhotoTries &after, bool acked) {
+      static const char *const what[] = {"done", "kept", "set aside"};
+      Serial.printf("[photo] %s: %d, %s (local tries %u/%u, Pi failures %u/%u%s)\n", name, st, what[nx],
+                    (unsigned)after.local, (unsigned)ML_PHOTO_TRIES, (unsigned)after.pi,
+                    (unsigned)ML_PHOTO_PI_TRIES, acked ? "" : ", readings not acked: not counted");
+    }
+    void finish(PhotoNext nx, const PhotoTries &t) { photoFinish(nx, name, pB64, pMeta, pN, t); }
+  } h;
+  h.name = name;
+  snprintf(h.pB64, sizeof h.pB64, "/photo/%s.b64", name);
+  snprintf(h.pMeta, sizeof h.pMeta, "/photo/%s.m", name);
+  snprintf(h.pN, sizeof h.pN, "/photo/%s.n", name);
+  mlPhotoAttempt(h, readingsAcked);
 }
 
 // One POST of the current batch. Returns the HTTP status; reply and dateHdr filled.
@@ -1064,11 +1073,17 @@ static uint32_t commsCycle() {
   }
   bool gate = bootGateOpen(g_gate, g_restMv, sinceBootMs(), (uint32_t)(now - g_lastValidMs));
   bool want = gate && !powerModemOff(g_pstate) && eff.upload_s != POWER_UPLOAD_NEVER && g_keyOk;
-  if (!want) {
-    if (g_modemOn) { Serial.println("[modem] off (boot gate, power state 3, upload off or no key)"); modemDown(); }
-    return 60000;
-  }
-  if (!g_modemOn && !modemUp()) return 60000;
+  // The trial ticks before either gate (mlCommsGate): restarts are held during a trial, so an image
+  // whose comms are never wanted or whose modem never comes up must still roll back at the cap.
+  struct Gate {
+    bool w;
+    void trialTick(uint32_t ms) { ::trialTick(ms); }
+    bool want() { return w; }
+    bool modemOn() { return g_modemOn; }
+    void modemDown() { Serial.println("[modem] off (boot gate, power state 3, upload off or no key)"); ::modemDown(); }
+    bool modemUp() { return ::modemUp(); }
+  } gh{want};
+  if (mlCommsGate(gh, now) != CG_GO) return 60000;
 
   g_modem.sleepAllowed(false);
   crumbTask(2);

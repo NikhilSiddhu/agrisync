@@ -51,13 +51,17 @@ done
 
 # Build-time settings and bench fault images (tools/build_env.py): its unit tests, and the static
 # proof that a default build carries no fault code. Skipped by a name filter, like the suites.
-if [ -z "$filter" ] || [[ "build_env fault_guard" == *"$filter"* ]]; then
+if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release" == *"$filter"* ]]; then
   echo "=== build_env (python -I -B)"
   if python3 -I -B "$root/tools/test_build_env.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: build_env"; fail=$((fail+1)); failed+=("build_env"); fi
   echo "=== fault_guard (python -I -B)"
   if python3 -I -B "$here/fault_guard_check.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: fault_guard"; fail=$((fail+1)); failed+=("fault_guard"); fi
+  # main.cpp glue (call sites into the tested logic, and LINK_HOST per build), each check mutant-proven.
+  echo "=== glue (python -I -B)"
+  if python3 -I -B "$here/glue_check.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: glue"; fail=$((fail+1)); failed+=("glue"); fi
 fi
 
 echo
