@@ -2,7 +2,7 @@
   "id": "photo-good",
   "kind": "http",
   "description": "A signed base64 JPEG with exposure fields: stored, and the exposure fields are kept on the photo doc",
-  "task": 9,
+  "task": null,
   "spec": "design 7.7",
   "now": 1795586400,
   "device": "TEST-BOX-1",

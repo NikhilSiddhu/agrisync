@@ -2,7 +2,7 @@
   "id": "photo-same-bytes",
   "kind": "http",
   "description": "The same bytes under another name: already here",
-  "task": 9,
+  "task": null,
   "spec": "design 7.7",
   "now": 1795586400,
   "device": "TEST-BOX-1",

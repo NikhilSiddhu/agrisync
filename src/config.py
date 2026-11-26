@@ -13,6 +13,9 @@ class Config:
     # src/box/devices.py reads the environment itself at call time; this records the setting.
     ROOTSTOCK_SECRETS_DIR = os.getenv("ROOTSTOCK_SECRETS_DIR", "")
     PHOTO_DIR = os.getenv("PHOTO_DIR", "/home/agrisync/agrisync/data/canopy")
+    # 1.7 photos go to <PHOTO_STORE_ROOT>/photos/sha256/<aa>/<sha>.jpg. Empty: the parent of PHOTO_DIR.
+    PHOTO_STORE_ROOT = os.getenv("PHOTO_STORE_ROOT", "")
+    PHOTO_QUOTA_GB = float(os.getenv("PHOTO_QUOTA_GB", "20"))
     # Where the box acknowledgement log is appended (src/box/acks.py). Outside the database on purpose.
     ACKS_LOG = os.getenv("ACKS_LOG", "/home/agrisync/agrisync/data/acks.log")
     # Optional. When empty, GET endpoints are open. Set it before you expose
