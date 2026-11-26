@@ -16,7 +16,7 @@
 # The box is never cabled: this script reads files and the Pi's HTTP, never live box state.
 #
 # Inputs (flag, or env): --device/DEVICE_ID  --fw/FIRMWARE_VERSION  --seq0/PROV_SEQ0
-#   --keys-dir/AGRISYNC_KEYS_DIR (default ~/agrisync-keys; PEMs are read only through keys.py)
+#   --keys-dir/AGRISYNC_KEYS_DIR (only *.pub.pem files are read, never a private PEM; KEYS-MATCH is SKIP without it)
 #   --pi-state/AGRISYNC_PI_STATE: the PI_STATE line from pi_check.sh (last contact, ota_enabled, mirror checks)
 #   --pi/AGRISYNC_PI: base URL of the Pi's agrisync-api, e.g. http://<pi-lan-ip>:5000 (no default; post only)
 #   Overrides: --project-dir --bin-a --bin-b --slot-a --slot-b --signed-path (default /api/v1/firmware/manifest;
@@ -58,7 +58,7 @@ case "$MODE" in -h | --help | help) usage; exit 0 ;; esac
 shift
 case "$MODE" in pre | post | all) ;; *) usage >&2; exit 2 ;; esac
 
-KEYFILE="" ; KEYS_DIR=${AGRISYNC_KEYS_DIR:-$HOME/agrisync-keys}
+KEYFILE="" ; KEYS_DIR=${AGRISYNC_KEYS_DIR:-}
 DEVICE=${DEVICE_ID:-} ; FW=${FIRMWARE_VERSION:-} ; SEQ0=${PROV_SEQ0:-}
 RELEASE="" ; NVS="" ; PISTATE=${AGRISYNC_PI_STATE:-} ; PI=${AGRISYNC_PI:-}
 SIGNED_PATH=/api/v1/firmware/manifest
@@ -446,9 +446,71 @@ def post(a):
     else:
         out("FAIL", "SIGGET", "unexpected answer %d" % s, "check --signed-path matches the Pi's firmware manifest route")
 
+def keys(a):
+    header, kdir, fpfile = a
+    try:
+        text = open(header, encoding="latin-1").read()
+    except OSError:
+        out("FAIL", "KEYS-FIELD", "src/keys_pub.h not found", "generate the real keys and header: INSTALL.md 19.3-19.5")
+        return
+    arr, why = read_points(header)
+    if arr is None:
+        out("FAIL", "KEYS-FIELD", why, "generate the real keys and header: INSTALL.md 19.3-19.5")
+        return
+    names = ("RELEASE_PUB_K1", "RELEASE_PUB_K2", "SETTINGS_PUB")
+    pts = {n: arr[n] for n in names if n in arr and len(arr[n]) == 65}
+    test_fps = set()
+    try:
+        for ln in open(fpfile):
+            for tok in ln.split("#")[0].split():
+                if re.fullmatch(r"[0-9a-f]{16}", tok):
+                    test_fps.add(tok)
+    except OSError:
+        pass
+    fix = "generate the real keys and header: INSTALL.md 19.3-19.5"
+    hit = [n for n, p in pts.items() if fp(p) in test_fps]
+    if "AGRISYNC_KEYS_TEST" in text or re.search(r"TEST KEYS|BENCH KEYS", text, re.I):
+        out("FAIL", "KEYS-FIELD", "keys_pub.h is marked as test keys", fix)
+    elif "AGRISYNC_KEYS_FIELD" not in text:
+        out("FAIL", "KEYS-FIELD", "keys_pub.h lacks AGRISYNC_KEYS_FIELD", fix)
+    elif hit:
+        out("FAIL", "KEYS-FIELD", "published test key in keys_pub.h: " + ",".join(hit), fix)
+    elif len(pts) != 3:
+        out("FAIL", "KEYS-FIELD", "keys_pub.h is missing a key point", fix)
+    else:
+        out("PASS", "KEYS-FIELD", "keys_pub.h is marked field keys and holds no known test key")
+    if len(pts) == 3:
+        if pts["RELEASE_PUB_K1"] == pts["RELEASE_PUB_K2"]:
+            out("FAIL", "KEYS-DIFF", "release K1 and K2 are the same key",
+                "K2 is the spare: generate a separate key, INSTALL.md 19.3-19.5")
+        else:
+            out("PASS", "KEYS-DIFF", "K1 and K2 differ")
+    if not kdir:
+        out("SKIP", "KEYS-MATCH", "no --keys-dir: pass --keys-dir ~/agrisync-keys")
+        return
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric import ec
+    bad = []
+    for n, f in (("RELEASE_PUB_K1", "release_k1.pub.pem"), ("RELEASE_PUB_K2", "release_k2.pub.pem"),
+                 ("SETTINGS_PUB", "settings_pub.pem")):
+        try:
+            pub = ser.load_pem_public_key(open(os.path.join(kdir, f), "rb").read())
+            raw = pub.public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        except (OSError, ValueError, TypeError):
+            bad.append(f + " unreadable")
+            continue
+        if pts.get(n) != raw:
+            bad.append(n + " differs from " + f)
+    if bad:
+        out("FAIL", "KEYS-MATCH", "; ".join(bad),
+            "regenerate keys_pub.h from the .pub.pem files in --keys-dir, then rebuild (INSTALL.md 19.3-19.5)")
+    else:
+        out("PASS", "KEYS-MATCH", "keys_pub.h equals release_k1.pub.pem, release_k2.pub.pem, settings_pub.pem")
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
-    {"core": core, "bin": binsize, "release": release, "post": post}[cmd](args)
+    {"core": core, "bin": binsize, "release": release, "post": post, "keys": keys}[cmd](args)
 main()
 PYEOF
 
@@ -489,21 +551,7 @@ pre_checks() {
   else
     emit PASS KEYBANNER "keys_pub.h has no test/bench banner"
   fi
-  local spec id name pem o spem
-  spem=$KEYS_DIR/settings_pub.pem
-  [ -f "$spem" ] || spem=$KEYS_DIR/settings_priv.pem
-  for spec in "KEYK1|RELEASE_PUB_K1|$KEYS_DIR/release_k1.pem" "KEYK2|RELEASE_PUB_K2|$KEYS_DIR/release_k2.pem" "KEYSET|SETTINGS_PUB|$spem"; do
-    id=${spec%%|*}; pem=${spec##*|}; name=${spec#*|}; name=${name%%|*}
-    if [ ! -f "$pem" ]; then
-      emit FAIL "$id" "no PEM for $name in the keys dir" "put it in --keys-dir ($KEYS_DIR): release_k1.pem, release_k2.pem, settings_pub.pem (the Pi's settings public key)"
-    elif o=$("$PY" -I -B "$TOOLS/keys.py" check --pem "$pem" --header "$HEADER" --name "$name" 2>&1); then
-      emit PASS "$id" "$name matches its PEM"
-    elif printf '%s' "$o" | grep -q 'ModuleNotFoundError\|ImportError'; then
-      emit FAIL "$id" "cryptography is not installed" "python3 -m pip install -r firmware/synthetic_wifi/tools/requirements.txt"
-    else
-      emit FAIL "$id" "$name does not match its PEM (or keys_pub.h is unreadable)" "regenerate keys_pub.h from these PEMs: python3 tools/keys.py header ... --out src/keys_pub.h, then rebuild"
-    fi
-  done
+  hrun keys "$HEADER" "$KEYS_DIR" "$TOOLS/test_key_fps.txt"
   if [ -n "$RELEASE" ]; then hrun release "$RELEASE" "$HEADER"; else emit SKIP REL "no --release DIR given"; fi
   if [ -n "$NVS" ]; then
     if o=$("$PY" -I -B "$TOOLS/provision.py" check "$NVS" 2>&1); then

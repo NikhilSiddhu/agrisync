@@ -50,6 +50,10 @@ def world(tmp_path):
     hdr = proj / "src" / "keys_pub.h"
     assert keys_mod.main(["header", "--k1", str(kd / "release_k1.pem"), "--k2", str(kd / "release_k2.pem"),
                           "--settings-pub", str(kd / "settings_pub.pem"), "--out", str(hdr)]) == 0
+    hdr.write_text(hdr.read_text() + "\n#define AGRISYNC_KEYS_FIELD 1\n")
+    for n, f in (("release_k1.pem", "release_k1.pub.pem"), ("release_k2.pem", "release_k2.pub.pem")):
+        pk = ser.load_pem_private_key((kd / n).read_bytes(), password=None).public_key()
+        (kd / f).write_bytes(pk.public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo))
     kf = tmp_path / "devkey"
     kf.write_text(KEY + "\n")
     pts = {n: keys_mod.load_public_point(str(kd / p)) for n, p in
@@ -108,7 +112,7 @@ def test_pre_all_pass(world):
     assert p.returncode == 0, p.stdout
     assert p.stdout.splitlines()[-1] == "RESULT PASS"
     for i in ("DEV", "KEYFP", "SETFP", "K1FP", "K2FP", "SEQ0", "BINA", "BINB", "BENCH", "KEYBANNER",
-              "KEYK1", "KEYK2", "KEYSET", "REL", "NVS"):
+              "KEYS-FIELD", "KEYS-DIFF", "KEYS-MATCH", "REL", "NVS"):
         assert status(L, i) == "PASS", (i, p.stdout)
     assert L["KEYFP"] == "PASS KEYFP " + fp(KEY.encode())
     assert L["K1FP"] == "PASS K1FP " + fp(w["pts"]["k1"])
@@ -160,8 +164,7 @@ def test_key_mismatch_fails(world):
     other = world["tmp"] / "other"
     keys_mod.main(["gen", "--out", str(other)])
     p, L = run(world, "pre", "--keys-dir", str(other))
-    assert status(L, "KEYK1") == "FAIL" and status(L, "KEYK2") == "FAIL"
-    assert status(L, "KEYSET") == "FAIL"  # no settings pem there at all
+    assert status(L, "KEYS-MATCH") == "FAIL" and p.returncode == 1
 
 
 def test_release_bad_signature(world):
@@ -472,3 +475,64 @@ def test_release_must_match_header_key(world):
 def test_fingerprint_method_matches_rootstock():
     """pi_check.fp is sha256(data)[:16]; the key fingerprint hashes the ASCII hex string (no newline)."""
     assert fp(KEY.encode("ascii")) == hashlib.sha256(KEY.encode("ascii")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- key checks
+def test_keys_match_skip_without_dir(world):
+    cmd = ["bash", SCRIPT, "pre", "--project-dir", str(world["proj"])]
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(world["tmp"]), "MAC_CHECK_PY": sys.executable})
+    line = [x for x in p.stdout.splitlines() if " KEYS-MATCH " in x][0]
+    assert line.startswith("SKIP") and "pass --keys-dir ~/agrisync-keys" in line
+
+
+def test_keys_match_pub_pem_differs(world):
+    (world["kd"] / "release_k2.pub.pem").write_bytes((world["kd"] / "release_k1.pub.pem").read_bytes())
+    p, L = run(world)
+    assert status(L, "KEYS-MATCH") == "FAIL" and "RELEASE_PUB_K2" in L["KEYS-MATCH"]
+
+
+def test_keys_match_never_reads_private_pem(world):
+    for f in world["kd"].glob("*.pub.pem"):
+        f.unlink()
+    p, L = run(world)
+    assert status(L, "KEYS-MATCH") == "FAIL" and "unreadable" in L["KEYS-MATCH"]
+
+
+def test_keys_field_missing_marker(world):
+    h = world["hdr"]
+    h.write_text(h.read_text().replace("#define AGRISYNC_KEYS_FIELD 1", ""))
+    p, L = run(world)
+    assert status(L, "KEYS-FIELD") == "FAIL" and "INSTALL.md 19.3" in L["KEYS-FIELD"]
+
+
+def test_keys_field_test_marker(world):
+    h = world["hdr"]
+    h.write_text(h.read_text() + "\n#define AGRISYNC_KEYS_TEST 1\n")
+    p, L = run(world)
+    assert status(L, "KEYS-FIELD") == "FAIL"
+
+
+def test_keys_field_known_test_fingerprint(world):
+    fpfile = os.path.join(HERE, "test_key_fps.txt")
+    existed = os.path.exists(fpfile)
+    assert not existed, "test_key_fps.txt now exists: make this test use a copy of the tools dir"
+    try:
+        open(fpfile, "w").write("# test keys\n%s\n" % fp(world["pts"]["k2"]))
+        p, L = run(world)
+    finally:
+        os.unlink(fpfile)
+    assert status(L, "KEYS-FIELD") == "FAIL" and "RELEASE_PUB_K2" in L["KEYS-FIELD"]
+
+
+def test_keys_k1_equals_k2(world):
+    d = dict(world)
+    h = world["hdr"]
+    import re
+    txt = h.read_text()
+    k1 = re.search(r"RELEASE_PUB_K1\[65\] = \{(.*?)\};", txt, re.S).group(1)
+    txt = re.sub(r"(RELEASE_PUB_K2\[65\] = \{).*?\};", lambda m: m.group(1) + k1 + "};", txt, flags=re.S)
+    h.write_text(txt)
+    h.write_text(h.read_text() + "\n#define AGRISYNC_KEYS_FIELD 1\n")
+    p, L = run(world)
+    assert status(L, "KEYS-DIFF") == "FAIL" and p.returncode == 1
