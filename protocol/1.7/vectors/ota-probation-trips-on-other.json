@@ -2,7 +2,7 @@
   "id": "ota-probation-trips-on-other",
   "kind": "http",
   "description": "Probation trips on a reset reason of other: the release is halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

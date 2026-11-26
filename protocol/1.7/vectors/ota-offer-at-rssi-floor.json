@@ -2,7 +2,7 @@
   "id": "ota-offer-at-rssi-floor",
   "kind": "http",
   "description": "rssi -93 dBm is at the floor: still offered",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

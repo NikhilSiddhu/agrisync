@@ -2,7 +2,7 @@
   "id": "ota-probation-trips-on-repeated-brownout",
   "kind": "http",
   "description": "Two brownout resets in probation while battery_v stays at or above 12.0 V: halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

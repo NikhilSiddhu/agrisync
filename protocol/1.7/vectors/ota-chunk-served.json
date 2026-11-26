@@ -2,7 +2,7 @@
   "id": "ota-chunk-served",
   "kind": "http",
   "description": "A signed chunk GET (path and query signed) returns that slice of the image, base64",
-  "task": 7,
+  "task": null,
   "spec": "design 8.3",
   "now": 1795586400,
   "device": "TEST-BOX-1",

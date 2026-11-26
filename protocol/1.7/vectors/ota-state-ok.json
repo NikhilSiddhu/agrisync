@@ -2,7 +2,7 @@
   "id": "ota-state-ok",
   "kind": "http",
   "description": "ok:1.7.1 from a box now on 1.7.1: stored, nothing more on offer",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

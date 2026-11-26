@@ -2,7 +2,7 @@
   "id": "ota-no-offer-settings-ota_enabled-0",
   "kind": "http",
   "description": "The Pi's current signed settings for this device carry ota_enabled=0: no offer, release untouched",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

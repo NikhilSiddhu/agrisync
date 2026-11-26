@@ -2,7 +2,7 @@
   "id": "ota-offer-ignores-q_unacked",
   "kind": "http",
   "description": "A big unsent queue does not stop the offer: the box gates itself",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -1,5 +1,7 @@
 """Fixtures for the protocol vectors: a mongomock app, a frozen clock, and the
 TEST-ONLY secrets directory (never a real one)."""
+import json
+
 import mongomock
 import pytest
 
@@ -27,6 +29,9 @@ def vector_env(monkeypatch, tmp_path):
         monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(harness.TEST_ONLY_DIR))
         legacy_secret = (harness.TEST_ONLY_DIR / "legacy-secret.txt").read_text().strip()
         photo_dir = tmp_path / "photos"
+        fw_dir = tmp_path / "firmware"
+        monkeypatch.setenv("FIRMWARE_DIR", str(fw_dir))
+        harness.seed_releases(fw_dir, state.get("releases") or [])
 
         from main.app import create_app
 

@@ -2,7 +2,7 @@
   "id": "ota-state-rolled-back",
   "kind": "http",
   "description": "rolled_back:1.7.1 means the box refused or reverted the image: the release is halted at once, no offer",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

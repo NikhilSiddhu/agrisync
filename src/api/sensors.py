@@ -115,7 +115,7 @@ MAX_BATCH_READINGS = 32
 @bp.post("/readings/batch")
 @require_box_post
 def post_batch():
-    from src.box import acks, auth as box_auth, devices, ingest, settings as box_settings
+    from src.box import acks, auth as box_auth, devices, ingest, ota, settings as box_settings
     device = box_auth.device_of_post(request.get_data())
     if device and devices.protocol_of(device) == "1.7":
         db, acks_log = get_db(), current_app.config.get("ACKS_LOG")
@@ -132,6 +132,10 @@ def post_batch():
             offer = None
         if offer:
             out["settings"] = offer
+        # Task 7: the signed OTA offer, when every gate holds (src/box/ota.py).
+        ota_offer = ota.on_batch(db, device, res, datetime.now(timezone.utc))
+        if ota_offer:
+            out["ota"] = ota_offer
         return jsonify(out), 200
     items = request.get_json(silent=True)
     if not isinstance(items, list) or not items:

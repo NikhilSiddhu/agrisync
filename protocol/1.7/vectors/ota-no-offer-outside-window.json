@@ -2,7 +2,7 @@
   "id": "ota-no-offer-outside-window",
   "kind": "http",
   "description": "01:00 UTC is 06:30 IST: outside 09:00-16:00",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795568400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "ota-probation-no-trip-on-single-brownout",
   "kind": "http",
   "description": "One brownout reset in probation does not trip it: it must repeat (2 or more in 72 h)",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "ota-no-offer-rssi-below-floor",
   "kind": "http",
   "description": "rssi -100 dBm is under the -93 dBm floor (OTA_MIN_RSSI_DBM)",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

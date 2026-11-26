@@ -2,7 +2,7 @@
   "id": "reply-ota-offer",
   "kind": "http",
   "description": "Canary release, box in window, battery fine: the manifest is offered",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

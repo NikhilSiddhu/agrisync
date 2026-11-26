@@ -2,7 +2,7 @@
   "id": "ota-halts-release-on-firmware-regression",
   "kind": "http",
   "description": "The box ran 1.7.1 and now reports 1.7.0 after a non-power-on reset: it rolled back, so the release is halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",
