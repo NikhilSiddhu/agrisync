@@ -19,7 +19,7 @@ Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 30, OPEN 20 (9 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 3 are checks and docs; all in progress).
+Rows in section 2: PROVEN-HOST 111, HARDWARE-PENDING 30, OPEN 18 (8 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 2 are docs; all in progress).
 
 ## 2. Tables
 
@@ -94,7 +94,7 @@ Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 30, OPEN 20 (9 are fix roun
 | Image trailer signature (DER padded to 512) verifies | tool test [a] | `test_tools.py::test_image_trailer_der_padded_512_verifies` | 00689eb | PROVEN-HOST |
 | Manifest signature verifies with an independent library | tool test [a] | `test_tools.py::test_manifest_verifies_with_cryptography` | 00689eb | PROVEN-HOST |
 | Secrets refused inside an image | tool test [a] | `test_tools.py::test_refuses_secret_in_image` | 5fdd624 | PROVEN-HOST |
-| sign_release refuses BENCH images | tool test | | | OPEN (fix round 3 in progress) |
+| sign_release refuses BENCH images | tool test | `tools/test_sign_release.py` 8 passed (bench image and a mismatched --version refused) | 6858b7d | PROVEN-HOST |
 | Provisioning roundtrip, key and partition handling, clean and check | tool test [a] | `test_provision.py` (roundtrip, hmac key and access id, partition parsing, newkey, clean, check) | 9f3e0ea, 32dc0a7 | PROVEN-HOST |
 | No private key or secret tracked in the repo | static check | file listing reviewed; only code that handles keys is tracked | | PROVEN-HOST |
 
@@ -232,7 +232,7 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 | Pre-install checklist (plan) | field step | plan.md "Pre-install checklist" | | HARDWARE-PENDING |
 | INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage and the bench OTA rehearsal still to be matched to the final scripts | 4eed8bc | OPEN |
 | Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md step to be added | | OPEN |
-| tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | `tools/test_mac_check.py` 51 passed; still open: field-key checks and a run against Rootstock's local stack | 112da7f | OPEN |
+| tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | `tools/test_mac_check.py` 58 passed (adds KEYS-FIELD, KEYS-MATCH, KEYS-DIFF); live `post` run against Rootstock's local stack: right key RESULT PASS (SIGGET 404, nothing on offer), wrong key FAIL SIGGET 401 unauthorized with fix hint | 4f55957 | PROVEN-HOST |
 
 ## 3. Known deviations
 
@@ -242,11 +242,11 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 
 ## 4. Open before field
 
-- Fix round 3 (owner to update): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; sign_release refuses BENCH images; a failed photo charge skips the POST; fault_guard rglob.
+- Fix round 3 (owner to update): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; a failed photo charge skips the POST; fault_guard rglob.
 - Run `pio run` for Board A field env and Board B, and confirm the image is at most 90% of the slot.
 - Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`): fixes in progress.
 - OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
-- INSTALL.md: match mac_check usage, add the mandatory bench OTA rehearsal. tools/mac_check.sh in progress.
+- INSTALL.md: match mac_check usage (final at 4f55957), add the mandatory bench OTA rehearsal.
 - Board B is hand-flash only: its firmware must be final at install.
 - Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build must refuse it (tripwire in progress), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
