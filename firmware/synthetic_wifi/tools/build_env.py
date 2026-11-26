@@ -14,6 +14,11 @@ What each env ($PIOENV) honours:
   bench_wifi: BENCH_FAULT optional; BENCH_CELL_HOST refused (WiFi does not use the cellular host).
   cell_bench (cellular bench image): BENCH_FAULT and BENCH_CELL_HOST optional, and BENCH_IMAGE
       is always defined, so the image says it is a bench image even with neither.
+PROV_SEQ0 and CELL_APN are expanded into the compiler line by platformio.ini (${sysenv.*}), so a
+space or quote in them would add flags of their own: when set, PROV_SEQ0 must be digits only
+(1..4294967295, no leading zero) and CELL_APN letters, digits and . _ - (at most 63). Unset PROV_SEQ0
+is refused by main.cpp (#ifndef PROV_SEQ0, static_assert >= 1).
+The banner marks a version or device id that took its default: "(default: FW_VERSION unset)".
 A build flag from the environment (PLATFORMIO_BUILD_FLAGS and the like) naming BENCH_FAULT,
 BENCH_IMAGE or BENCH_CELL_HOST stops the build in every env: those come only from here.
 
@@ -40,6 +45,8 @@ VERSION_RE = re.compile(r"1\.7\.[0-9]{1,3}")
 DEVICE_RE = re.compile(r"[A-Za-z0-9-]{1,32}")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 HOST_RE = re.compile(r"(?=.{1,63}\Z)%s(?:\.%s)+" % (_LABEL, _LABEL))
+PROV_SEQ0_RE = re.compile(r"[1-9][0-9]{0,9}")
+APN_RE = re.compile(r"[A-Za-z0-9._-]{1,63}")
 BENCH_FLAG_RE = re.compile(r"BENCH_(?:FAULT|IMAGE|CELL_HOST)")
 
 
@@ -62,6 +69,14 @@ def resolve(environ, pioenv=None):
     for k in flag_vars(environ):
         raise BuildEnvError("%s names a bench macro (BENCH_FAULT/BENCH_IMAGE/BENCH_CELL_HOST): bench "
                             "images come only from BENCH_FAULT / BENCH_CELL_HOST and the env; unset %s" % (k, k))
+    seq0 = environ.get("PROV_SEQ0")
+    if seq0 and not (PROV_SEQ0_RE.fullmatch(seq0) and seq0.isascii() and int(seq0) <= 0xFFFFFFFF):
+        raise BuildEnvError("PROV_SEQ0=%r must be digits only, 1..4294967295 with no leading zero "
+                            "(the Pi's next_seq): it is pasted into the compiler line" % seq0)
+    apn = environ.get("CELL_APN")
+    if apn and not (APN_RE.fullmatch(apn) and apn.isascii()):
+        raise BuildEnvError("CELL_APN=%r must be 1-63 of A-Z a-z 0-9 . _ - (e.g. jionet): it is pasted "
+                            "into the compiler line" % apn)
     version = environ.get("FW_VERSION") or DEFAULT_VERSION
     if not VERSION_RE.fullmatch(version):
         raise BuildEnvError(
@@ -104,6 +119,21 @@ def defines(cfg, stringify):
     return out
 
 
+def banner(cfg, pioenv, environ):
+    """The build-log line: what this image is, with defaulted values and bench images marked."""
+    def val(name, var, v):
+        return "%s=%s%s" % (name, v, "" if environ.get(var) else " (default: %s unset)" % var)
+    out = "build_env.py: %s %s %s" % (pioenv, val("FIRMWARE_VERSION", "FW_VERSION", cfg["version"]),
+                                      val("DEVICE_ID", "DEVICE_ID", cfg["device"]))
+    if cfg["image"]:
+        out += "  *** BENCH IMAGE: not a field image ***"
+    if cfg["host"]:
+        out += "  *** BENCH HOST %s ***" % cfg["host"]
+    if cfg["fault"] != "none":
+        out += "  *** BENCH FAULT %s: not a field image ***" % cfg["fault"]
+    return out
+
+
 def apply(env, environ):
     pioenv = env["PIOENV"]
     try:
@@ -113,14 +143,7 @@ def apply(env, environ):
         env.Exit(1)
         return None
     env.Append(CPPDEFINES=defines(cfg, env.StringifyMacro))
-    banner = "build_env.py: %s FIRMWARE_VERSION=%s DEVICE_ID=%s" % (pioenv, cfg["version"], cfg["device"])
-    if cfg["image"]:
-        banner += "  *** BENCH IMAGE: not a field image ***"
-    if cfg["host"]:
-        banner += "  *** BENCH HOST %s ***" % cfg["host"]
-    if cfg["fault"] != "none":
-        banner += "  *** BENCH FAULT %s: not a field image ***" % cfg["fault"]
-    print(banner)
+    print(banner(cfg, pioenv, environ))
     return cfg
 
 

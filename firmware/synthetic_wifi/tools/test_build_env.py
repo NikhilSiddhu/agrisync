@@ -168,6 +168,68 @@ class Defines(unittest.TestCase):
         self.assertEqual([n for n, _ in d].count("CELL_HOST"), 1)
 
 
+class FlagEnv(unittest.TestCase):
+    """PROV_SEQ0 and CELL_APN reach the compiler line through platformio.ini's ${sysenv.*}: a value with
+    a space or a quote would add flags of its own (a bench fault in a field image)."""
+    INJECT = ("5 -DBENCH_FAULT_SETUP_HANG", "5\t-DBENCH_IMAGE", "5'-DX'", '5"', "-DBENCH_FAULT_BAD_HOST",
+              "0x5", "+5", "5 ", " 5", "5\n", "0", "00", "4294967296", "1e3", "٥")
+
+    def test_prov_seq0_digits_only(self):
+        for v in ("1", "5", "123456", "4294967295"):
+            self.assertEqual(be.resolve({"PROV_SEQ0": v}, "esp32dev")["version"], "1.7.0", v)
+        for e in FIELD + ("bench_wifi", "cell_bench"):
+            for v in self.INJECT:
+                with self.assertRaisesRegex(be.BuildEnvError, "PROV_SEQ0", msg=(e, v)):
+                    be.resolve({"PROV_SEQ0": v}, e)
+
+    def test_cell_apn_plain(self):
+        for v in ("jionet", "airtelgprs.com", "x", "a-b_c.d"):
+            self.assertEqual(be.resolve({"CELL_APN": v}, "esp32dev")["fault"], "none", v)
+        for e in FIELD + ("bench_wifi", "cell_bench"):
+            for v in ("jionet -DBENCH_FAULT_SETUP_HANG", 'x" -DBENCH_IMAGE "', "x'", "a b", "a\\b", "x" * 64,
+                      "jio$net", "jionet\n"):
+                with self.assertRaisesRegex(be.BuildEnvError, "CELL_APN", msg=(e, v)):
+                    be.resolve({"CELL_APN": v}, e)
+
+    def test_unset_left_to_main_cpp(self):
+        # Unset or empty PROV_SEQ0 is refused by main.cpp (#ifndef / static_assert >= 1), not here.
+        self.assertEqual(be.resolve({}, "esp32dev"), be.resolve({"PROV_SEQ0": "7", "CELL_APN": "jionet"}, "esp32dev"))
+
+
+class Banner(unittest.TestCase):
+    """Fix 6b: a silently defaulted version or device id is visible in the build log."""
+    def test_defaults_marked(self):
+        b = be.banner(be.resolve({}, "esp32dev"), "esp32dev", {})
+        self.assertIn("FIRMWARE_VERSION=1.7.0 (default: FW_VERSION unset)", b)
+        self.assertIn("DEVICE_ID=esp32-smoke-01 (default: DEVICE_ID unset)", b)
+
+    def test_given_values_unmarked(self):
+        environ = {"FW_VERSION": "1.7.1", "DEVICE_ID": "esp32-smoke-01"}
+        b = be.banner(be.resolve(environ, "esp32dev"), "esp32dev", environ)
+        self.assertIn("FIRMWARE_VERSION=1.7.1 DEVICE_ID=esp32-smoke-01", b)
+        self.assertNotIn("default", b)
+        self.assertNotIn("BENCH", b)
+
+    def test_empty_counts_as_default(self):
+        environ = {"FW_VERSION": "", "DEVICE_ID": ""}
+        b = be.banner(be.resolve(environ, "esp32dev"), "esp32dev", environ)
+        self.assertEqual(b.count("(default:"), 2)
+
+    def test_bench_marks(self):
+        environ = {"FW_VERSION": "1.7.2", "BENCH_FAULT": "ctor_abort"}
+        b = be.banner(be.resolve(environ, "cell_bench"), "cell_bench", environ)
+        self.assertIn("BENCH IMAGE", b)
+        self.assertIn("BENCH FAULT ctor_abort", b)
+
+    def test_apply_prints_it(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            be.apply(FakeEnv("esp32dev"), {"DEVICE_ID": "box-1"})
+        self.assertIn("FIRMWARE_VERSION=1.7.0 (default: FW_VERSION unset) DEVICE_ID=box-1", out.getvalue())
+
+
 class Apply(unittest.TestCase):
     def test_good_build(self):
         env = FakeEnv("cell_bench")
@@ -185,7 +247,9 @@ class Apply(unittest.TestCase):
                  ("bench_fs_selftest", {"BENCH_CELL_HOST": "bench.example.org"}),
                  ("cell_bench", {"BENCH_CELL_HOST": "Bench.example.org"}),
                  ("esp32dev", {"PLATFORMIO_BUILD_FLAGS": "-DBENCH_FAULT_SETUP_HANG"}),
-                 ("cell_bench", {"PLATFORMIO_BUILD_FLAGS": "-DBENCH_FAULT_SETUP_HANG"})]
+                 ("cell_bench", {"PLATFORMIO_BUILD_FLAGS": "-DBENCH_FAULT_SETUP_HANG"}),
+                 ("esp32dev", {"PROV_SEQ0": "5 -DBENCH_FAULT_SETUP_HANG"}),
+                 ("esp32dev", {"CELL_APN": "jionet -DBENCH_FAULT_SETUP_HANG"})]
         for pioenv, environ in cases:
             env = FakeEnv(pioenv)
             self.assertIsNone(be.apply(env, environ), (pioenv, environ))
