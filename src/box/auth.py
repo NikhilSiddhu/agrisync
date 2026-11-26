@@ -210,13 +210,28 @@ def require_box_post(fn):
     return _box_post(lambda: _post_identity(request.get_data()), hmac_auth.require_device_auth)(fn)
 
 
+def photo_device_id():
+    """The device a photo request names: `device` or `device_id`, in the query or a form field.
+
+    A 1.7 device named anywhere must prove itself with its own key, so it wins over any other name
+    (and the route stores under the id that was verified). None when nothing is named."""
+    request.get_data()                       # cache the body first, so reading the form does not consume it
+    named = []
+    for source in (request.args, request.form):
+        for field in ("device", "device_id"):
+            value = source.get(field)
+            if value and value not in named:
+                named.append(value)
+    return next((i for i in named if devices.protocol_of(i) == "1.7"), named[0] if named else None)
+
+
 def _photo_identity():
-    device_id = request.args.get("device")
+    device_id = photo_device_id()
     return (device_id, None) if device_id else LEGACY      # a photo has no tq: no window
 
 
 def require_box_photo(fn):
-    """Photo route: the device comes from ?device=; a request without it is a 1.x upload."""
+    """Photo route: the device comes from ?device= (or device_id, query or form); naming none is a 1.x upload."""
     return _box_post(_photo_identity, hmac_auth.require_hmac_only)(fn)
 
 

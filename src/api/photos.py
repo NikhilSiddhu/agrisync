@@ -37,6 +37,7 @@ import base64
 import io
 import re
 import zipfile
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,7 +46,9 @@ from flask import (Blueprint, abort, current_app, jsonify, redirect,
                    url_for)
 
 from src import notify, visitors, whoami
-from src.box.auth import require_box_photo
+from src.box import devices, photos as box_photos
+from src.box.auth import photo_device_id, require_box_photo
+from src.db import get_db
 
 bp = Blueprint("photos", __name__)
 
@@ -55,6 +58,8 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{5,60}$")
 ALLOWED_EXT = {".jpg", ".jpeg", ".png"}
 MAX_LISTED = 400
 MAX_UPLOAD_BYTES = 1_000_000
+# A 1.7 photo is named by its sha256 in the gallery and the image route.
+SHA_NAME = re.compile(r"^[0-9a-f]{64}$")
 
 # A zip of everything is built in memory. At ~30KB an image that is 30MB for a
 # thousand images, which a Pi handles, but the cap stops a runaway folder from
@@ -88,13 +93,20 @@ def _require_admin():
     return email
 
 
-def list_photos(limit: int = MAX_LISTED):
-    """Newest first, by modification time - the camera has no clock and its
-    filenames only order within a single boot."""
+def store_root() -> Path:
+    """Where 1.7 photos live (<root>/photos/sha256/..): PHOTO_STORE_ROOT, else the parent of PHOTO_DIR."""
+    configured = current_app.config.get("PHOTO_STORE_ROOT")
+    return Path(configured).expanduser() if configured else photo_dir().parent
+
+
+def _aware(stamp):
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _legacy_photos():
     d = photo_dir()
     if not d.is_dir():
         return []
-
     found = []
     for p in d.iterdir():
         if not p.is_file() or p.suffix.lower() not in ALLOWED_EXT:
@@ -104,14 +116,70 @@ def list_photos(limit: int = MAX_LISTED):
         st = p.stat()
         found.append({
             "name": p.name,
+            "label": p.name,
             "bytes": st.st_size,
             "kb": round(st.st_size / 1024, 1),
-            "captured_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            "when": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
             "shown_at": datetime.fromtimestamp(st.st_mtime).strftime("%d %b %Y, %H:%M"),
         })
+    return found
 
-    found.sort(key=lambda x: x["captured_at"], reverse=True)
-    return found[:limit]
+
+def _box_photos(limit):
+    """1.7 photos from the photos collection, newest captured_at first."""
+    try:
+        docs = list(get_db().photos.find({}).sort("captured_at", -1).limit(limit))
+    except Exception:
+        current_app.logger.exception("could not read the photos collection")
+        return []
+    found = []
+    for doc in docs:
+        when = _aware(doc["captured_at"])
+        found.append({
+            "name": doc["_id"],
+            "label": doc.get("name") or doc["_id"],
+            "bytes": doc.get("bytes", 0),
+            "kb": round(doc.get("bytes", 0) / 1024, 1),
+            "when": when,
+            "shown_at": when.astimezone(_site_tz()).strftime("%d %b %Y, %H:%M"),
+        })
+    return found
+
+
+def _site_tz():
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(current_app.config.get("SITE_TZ") or "UTC")
+    except Exception:
+        return timezone.utc
+
+
+def list_photos(limit: int = MAX_LISTED):
+    """Newest first. A 1.7 photo is ordered by its captured_at; a 1.x file has no such record, so it
+    is ordered by modification time - the old camera has no clock and its filenames only order within
+    a single boot. `name` is what the image route takes: the filename (1.x) or the sha256 (1.7)."""
+    found = _box_photos(limit) + _legacy_photos()
+    found.sort(key=lambda x: x["when"], reverse=True)
+    found = found[:limit]
+    for p in found:
+        p["captured_at"] = p.pop("when").isoformat()
+    return found
+
+
+def _photo_file(name: str):
+    """The file a gallery name stands for, or None. A sha256 resolves inside the store, a filename
+    inside the legacy folder; nothing else is ever joined to a path."""
+    if SHA_NAME.match(name):
+        path = box_photos.path_for(store_root(), name)
+        return path if path.is_file() else None
+    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+        return None
+    d = photo_dir()
+    try:
+        target = d / name
+        return target if target.is_file() and target.resolve().parent == d.resolve() else None
+    except OSError:
+        return None
 
 
 # ---------------------------------------------------------------- viewing
@@ -186,15 +254,8 @@ TEASER_COUNT = 4
 
 
 def _teaser_names():
-    """Filenames of the newest TEASER_COUNT images, newest first."""
-    d = photo_dir()
-    if not d.is_dir():
-        return set()
-    files = [p for p in d.iterdir()
-             if p.is_file() and p.suffix.lower() in ALLOWED_EXT
-             and SAFE_NAME.match(p.name)]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return {p.name for p in files[:TEASER_COUNT]}
+    """Names of the newest TEASER_COUNT images, newest first."""
+    return {p["name"] for p in list_photos(TEASER_COUNT)}
 
 
 @bp.get("/photos/img/<name>")
@@ -209,16 +270,13 @@ def image(name):
     if not visitors.is_granted(email) and name not in _teaser_names():
         abort(403)
 
-    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+    target = _photo_file(name)
+    if target is None:
         abort(404)
 
-    d = photo_dir()
-    if not (d / name).is_file():
-        abort(404)
-
-    # send_from_directory refuses to escape the directory, so even if the regex
+    # send_from_directory refuses to escape the directory, so even if the checks
     # above were wrong this cannot reach into the filesystem.
-    resp = send_from_directory(d, name, max_age=0)
+    resp = send_from_directory(target.parent, target.name, max_age=0)
     resp.headers["Cache-Control"] = "private, no-store"
     return resp
 
@@ -241,11 +299,15 @@ def download_all():
 
     d = photo_dir()
     files = sorted(
-        [p for p in d.iterdir()
+        [(p, p.name) for p in d.iterdir()
          if p.is_file() and p.suffix.lower() in ALLOWED_EXT
          and SAFE_NAME.match(p.name)],
-        key=lambda p: p.name,
+        key=lambda f: f[1],
     ) if d.is_dir() else []
+    for doc in get_db().photos.find({}, {"_id": 1}).sort("captured_at", -1).limit(MAX_ZIP_FILES + 1):
+        path = _photo_file(doc["_id"])
+        if path is not None:
+            files.append((path, f"{doc['_id']}.jpg"))
 
     if not files:
         return jsonify({"error": "nothing to download"}), 404
@@ -257,8 +319,8 @@ def download_all():
     # ZIP_STORED, not DEFLATED. JPEGs are already compressed - deflating them
     # again costs Pi CPU and saves a percent or two.
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        for p in files:
-            z.write(p, arcname=p.name)
+        for p, arcname in files:
+            z.write(p, arcname=arcname)
     buf.seek(0)
 
     current_app.logger.info("%s downloaded %d images as zip", email, len(files))
@@ -288,19 +350,11 @@ def download_selected():
         return jsonify({"error": f"too many at once, cap is "
                                  f"{MAX_SELECTED_DOWNLOAD}"}), 413
 
-    d = photo_dir()
     picked = []
     for name in names:
-        if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
-            continue
-        target = d / name
-        try:
-            if target.resolve().parent != d.resolve():
-                continue
-            if target.is_file():
-                picked.append(target)
-        except Exception:
-            continue
+        target = _photo_file(name)
+        if target is not None:
+            picked.append((target, f"{name}.jpg" if SHA_NAME.match(name) else name))
 
     if not picked:
         return jsonify({"error": "nothing to download"}), 404
@@ -309,8 +363,8 @@ def download_selected():
     # ZIP_STORED: JPEGs are already compressed. Deflating them again costs Pi
     # CPU and saves a percent or two.
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        for f in picked:
-            z.write(f, arcname=f.name)
+        for f, arcname in picked:
+            z.write(f, arcname=arcname)
     buf.seek(0)
 
     current_app.logger.info("%s downloaded %d selected image(s)",
@@ -362,7 +416,24 @@ def delete():
 
 # ---------------------------------------------------------------- upload
 
+def _size_guard(fn):
+    """413 from the headers alone, before auth reads the body into memory. The limit is the largest
+    body that can still decode to MAX_BYTES; a chunked body (no Content-Length) is capped by Flask
+    at the same number while it is read."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        limit = box_photos.MAX_BYTES
+        if request.args.get("enc") == "b64":
+            limit = box_photos.b64_len(limit)
+        if request.content_length is not None and request.content_length > limit:
+            return jsonify({"error": "too large"}), 413
+        request.max_content_length = limit
+        return fn(*args, **kwargs)
+    return wrapper
+
+
 @bp.post("/api/v1/photos")
+@_size_guard
 @require_box_photo
 def upload():
     """Board A posts a JPEG here.
@@ -373,17 +444,59 @@ def upload():
 
     Same signature scheme as sensor readings, so the secret never travels and
     nobody can drop images onto your disk by finding the URL.
+
+    A 1.7 box adds ?device=<id>&aec=&agc=&mean=&tries=&psram= and signs with its own key
+    (src/box/auth.py): the photo then goes to the content-addressed store (src/box/photos.py).
+    Anything else is the 1.x upload below, unchanged.
     """
+    device_id = photo_device_id()
+    if device_id and devices.protocol_of(device_id) == "1.7":
+        return _upload17(device_id)
+    return _upload_legacy()
+
+
+def _b64(data: bytes):
+    """The decoded bytes, or None. Runs after the signature check, never before."""
+    try:
+        return base64.b64decode(data, validate=True)
+    except Exception:
+        return None
+
+
+def _upload17(device_id: str):
+    data = request.get_data()
+    if request.args.get("enc") == "b64":
+        data = _b64(data)
+        if data is None:
+            return jsonify({"error": "bad base64"}), 400
+    name = (request.args.get("name") or "").strip()
+    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+        return jsonify({"error": "bad filename"}), 400
+
+    try:
+        status, sha = box_photos.store(
+            get_db(), store_root(), device_id, data, name, box_photos.parse_meta(request.args),
+            datetime.now(timezone.utc),
+            quota_bytes=box_photos.quota_from_gb(current_app.config.get("PHOTO_QUOTA_GB", box_photos.DEFAULT_QUOTA_GB)))
+    except box_photos.Rejected as rejected:
+        current_app.logger.warning("photo from %s refused: %s", device_id, rejected)
+        return jsonify({"error": rejected.error}), rejected.status
+    except OSError:
+        current_app.logger.exception("photo from %s could not be written", device_id)
+        return jsonify({"error": "storage"}), 500
+
+    current_app.logger.info("photo %s: %s (%d bytes) from %s", status, sha, len(data), device_id)
+    return jsonify({"status": status, "name": name, "sha256": sha, "bytes": len(data)}), \
+        201 if status == "stored" else 200
+
+
+def _upload_legacy():
     data = request.get_data()
 
-    # The signature is verified above against the body AS RECEIVED, so any
-    # tampering is caught. Decoding happens after that check, never before.
     if request.args.get("enc") == "b64":
-        try:
-            data = base64.b64decode(data, validate=True)
-        except Exception:
+        data = _b64(data)
+        if data is None:
             return jsonify({"error": "bad base64"}), 400
-
     if not data:
         return jsonify({"error": "empty body"}), 400
     if len(data) > MAX_UPLOAD_BYTES:
