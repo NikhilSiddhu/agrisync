@@ -51,7 +51,7 @@ done
 
 # Build-time settings and bench fault images (tools/build_env.py): its unit tests, and the static
 # proof that a default build carries no fault code. Skipped by a name filter, like the suites.
-if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release" == *"$filter"* ]]; then
+if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release keys" == *"$filter"* ]]; then
   echo "=== build_env (python -I -B)"
   if python3 -I -B "$root/tools/test_build_env.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: build_env"; fail=$((fail+1)); failed+=("build_env"); fi
@@ -69,6 +69,10 @@ if [ -z "$filter" ] || [[ "build_env fault_guard glue sign_release" == *"$filter
   python3 -I -c 'import cryptography' 2>/dev/null || spy="${SIGN_PY:-${PROTOCOL_DIR%/protocol/1.7}/.venv/bin/python}"
   if "$spy" -I -B "$root/tools/test_sign_release.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: sign_release ($spy)"; fail=$((fail+1)); failed+=("sign_release"); fi
+  # keys.py: TEST/FIELD header markers and gen's public PEMs (same python as sign_release).
+  echo "=== keys (python -I -B)"
+  if "$spy" -I -B "$root/tools/test_keys.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: keys ($spy)"; fail=$((fail+1)); failed+=("keys"); fi
 fi
 
 echo

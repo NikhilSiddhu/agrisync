@@ -1,0 +1,13 @@
+# Denylist of TEST and bench public keys: a field build (tools/build_env.py) and tools/mac_check.sh
+# refuse a src/keys_pub.h holding any of them (INSTALL.md 19.3-19.5).
+# Format: <sha256-16> <label>, where sha256-16 is the first 16 hex digits of sha256 of the key's
+# 65-byte uncompressed point (0x04 || X || Y). Public keys only; safe to commit.
+# ~/agrisync-bench-keys did not exist on this Mac (2026-11-26), so no bench keys are listed;
+# add them from their .pub.pem files only, never from a private PEM.
+
+0932613c6464e28c  firmware src/keys_pub.h TEST header RELEASE_PUB_K1
+395cbcc74ea13ca1  firmware src/keys_pub.h TEST header RELEASE_PUB_K2
+693cd20b78c1ce89  firmware src/keys_pub.h TEST header SETTINGS_PUB
+f2d999daa95f3cf3  Rootstock protocol/1.7/keys/ota-k1.pub.pem (TEST-ONLY)
+83f1e8aaab1383fc  Rootstock protocol/1.7/keys/ota-k2.pub.pem (TEST-ONLY)
+1d0e2f4849f5c2b3  Rootstock protocol/1.7/keys/settings.pub.pem (TEST-ONLY)

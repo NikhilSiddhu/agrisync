@@ -1,8 +1,11 @@
 """Unit tests for tools/build_env.py (the PlatformIO pre-script).
   python3 -I firmware/synthetic_wifi/tools/test_build_env.py
 -I keeps the script's directory off sys.path, so build_env is loaded from its explicit path."""
+import base64
+import hashlib
 import importlib.util
 import os
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,17 +19,69 @@ def q(v):
 
 
 FIELD = ("esp32dev", "bench_fs_selftest")
+ROOT = os.path.dirname(HERE)
+PROTOCOL_DIR = os.environ.get("PROTOCOL_DIR", "/Users/nikhilsiddhu/Project/worktrees/rootstock-2/protocol/1.7")
+SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+KEY_FILES = (("RELEASE_PUB_K1", "release_k1.pub.pem"), ("RELEASE_PUB_K2", "release_k2.pub.pem"),
+             ("SETTINGS_PUB", "settings_pub.pem"))
+
+
+def point(seed):
+    """A throwaway 65-byte uncompressed point (build_env checks bytes, not the curve)."""
+    return b"\x04" + hashlib.sha256(b"x" + seed.encode()).digest() + hashlib.sha256(b"y" + seed.encode()).digest()
+
+
+def pub_pem(p):
+    b = base64.b64encode(SPKI + p).decode()
+    return "-----BEGIN PUBLIC KEY-----\n%s\n%s\n-----END PUBLIC KEY-----\n" % (b[:64], b[64:])
+
+
+def header(points, marker="AGRISYNC_KEYS_FIELD"):
+    out = ["#pragma once", "// FIELD KEYS", "#define %s 1" % marker if marker else "", "#include <stdint.h>"]
+    for name, _ in KEY_FILES:
+        out.append("inline constexpr uint8_t %s[65] = {" % name)
+        out.append("    " + ", ".join("0x%02x" % b for b in points[name]) + ",")
+        out.append("};")
+    return "\n".join(out) + "\n"
+
+
+class FieldProject:
+    """A temp project (src/keys_pub.h, tools/test_key_fps.txt) and a keys dir of public PEMs."""
+    def __init__(self, points=None, pems=None, marker="AGRISYNC_KEYS_FIELD", deny=(), header_text=None):
+        self._t = tempfile.TemporaryDirectory()
+        self.dir = self._t.name
+        self.points = points or {n: point(n) for n, _ in KEY_FILES}
+        os.makedirs(os.path.join(self.dir, "src"))
+        os.makedirs(os.path.join(self.dir, "tools"))
+        os.makedirs(os.path.join(self.dir, "keys"))
+        with open(os.path.join(self.dir, "src", "keys_pub.h"), "w") as f:
+            f.write(header_text if header_text is not None else header(self.points, marker))
+        with open(os.path.join(self.dir, "tools", "test_key_fps.txt"), "w") as f:
+            f.write("# denylist\n" + "".join("%s  test\n" % be.key_fp(p) for p in deny))
+        pems = pems if pems is not None else self.points
+        for name, fn in KEY_FILES:
+            if pems.get(name) is not None:
+                with open(os.path.join(self.dir, "keys", fn), "w") as f:
+                    f.write(pub_pem(pems[name]))
+        self.environ = {"AGRISYNC_KEYS_DIR": os.path.join(self.dir, "keys")}
+
+    def check(self, pioenv="esp32dev", environ=None):
+        return be.field_keys(pioenv, self.environ if environ is None else environ, self.dir)
+
+    def close(self):
+        self._t.cleanup()
 HOST_DEF = ("CELL_HOST", '"ingest.agrisync.tech"')
 
 
 class FakeEnv:
-    def __init__(self, pioenv="esp32dev"):
+    def __init__(self, pioenv="esp32dev", project_dir=ROOT):
         self.cppdefines = []
         self.exit_code = None
         self.pioenv = pioenv
+        self.project_dir = project_dir
 
     def __getitem__(self, k):
-        return {"PIOENV": self.pioenv}[k]
+        return {"PIOENV": self.pioenv, "PROJECT_DIR": self.project_dir}[k]
 
     def StringifyMacro(self, v):
         return q(v)
@@ -145,8 +200,10 @@ class Defines(unittest.TestCase):
             for v in ("", "none"):
                 for environ in ({"BENCH_FAULT": v}, {"BENCH_CELL_HOST": v}, {"BENCH_FAULT": v, "BENCH_CELL_HOST": v}):
                     self.assertEqual(be.defines(be.resolve(environ, e), q), want, (e, environ))
-            env = FakeEnv(e)
-            be.apply(env, {"BENCH_FAULT": "none", "BENCH_CELL_HOST": ""})
+            keys = FieldProject()                   # a good field key setup, for esp32dev
+            self.addCleanup(keys.close)
+            env = FakeEnv(e, keys.dir)
+            be.apply(env, dict(keys.environ, BENCH_FAULT="none", BENCH_CELL_HOST=""))
             self.assertIsNone(env.exit_code)
             self.assertEqual(env.cppdefines, want)
 
@@ -226,8 +283,126 @@ class Banner(unittest.TestCase):
         import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            be.apply(FakeEnv("esp32dev"), {"DEVICE_ID": "box-1"})
+            be.apply(FakeEnv("bench_fs_selftest"), {"DEVICE_ID": "box-1"})
         self.assertIn("FIRMWARE_VERSION=1.7.0 (default: FW_VERSION unset) DEVICE_ID=box-1", out.getvalue())
+
+
+class FieldKeys(unittest.TestCase):
+    """A field image must carry the field release and settings keys (INSTALL.md 19.3-19.5): FIELD marker,
+    no TEST marker, no denylisted (TEST or bench) point, and the points of AGRISYNC_KEYS_DIR's public PEMs."""
+    def proj(self, **kw):
+        p = FieldProject(**kw)
+        self.addCleanup(p.close)
+        return p
+
+    def refused(self, p, pattern, pioenv="esp32dev", environ=None):
+        with self.assertRaisesRegex(be.BuildEnvError, pattern) as cm:
+            p.check(pioenv, environ)
+        self.assertIn("INSTALL.md 19.3-19.5", str(cm.exception))
+
+    def test_good_field_header_passes(self):
+        p = self.proj(deny=(point("other"),))
+        for e in ("esp32dev", "some_new_env"):
+            self.assertIsNone(p.check(e), e)
+
+    def test_test_marker_refused(self):
+        self.refused(self.proj(marker="AGRISYNC_KEYS_TEST"), "holds TEST keys")
+        both = self.proj()
+        with open(os.path.join(both.dir, "src", "keys_pub.h"), "a") as f:
+            f.write("#define AGRISYNC_KEYS_TEST 1\n")
+        self.refused(both, "holds TEST keys")
+        self.refused(self.proj(marker=None), "AGRISYNC_KEYS_FIELD")
+        self.refused(self.proj(marker="AGRISYNC_KEYS_FIELDX"), "AGRISYNC_KEYS_FIELD")
+
+    def test_denylisted_point_refused(self):
+        for name, _ in KEY_FILES:
+            p = self.proj()
+            with open(os.path.join(p.dir, "tools", "test_key_fps.txt"), "a") as f:
+                f.write(be.key_fp(p.points[name]) + "  rootstock TEST\n")
+            self.refused(p, name)
+
+    def test_missing_denylist_refused(self):
+        p = self.proj()
+        os.remove(os.path.join(p.dir, "tools", "test_key_fps.txt"))
+        self.refused(p, "test_key_fps.txt")
+
+    def test_keys_dir_missing_refused(self):
+        p = self.proj()
+        self.refused(p, "AGRISYNC_KEYS_DIR", environ={})
+        self.refused(p, "AGRISYNC_KEYS_DIR", environ={"AGRISYNC_KEYS_DIR": ""})
+        self.refused(p, "AGRISYNC_KEYS_DIR", environ={"AGRISYNC_KEYS_DIR": os.path.join(p.dir, "nope")})
+
+    def test_header_not_matching_keys_dir_refused(self):
+        for name, fn in KEY_FILES:
+            pems = {n: point(n) for n, _ in KEY_FILES}
+            pems[name] = point("someone else")
+            self.refused(self.proj(pems=pems), name)
+            pems[name] = None                                    # the .pub.pem is missing
+            self.refused(self.proj(pems=pems), fn)
+
+    def test_private_or_bad_pem_refused(self):
+        p = self.proj()
+        with open(os.path.join(p.dir, "keys", "release_k1.pub.pem"), "w") as f:
+            f.write("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+        self.refused(p, "release_k1.pub.pem")
+        for der, why in ((SPKI[:-1] + b"\x01" + p.points["RELEASE_PUB_K1"], "not a BIT STRING of 66"),
+                         (SPKI.replace(bytes.fromhex("030107"), bytes.fromhex("030108")) + p.points["RELEASE_PUB_K1"],
+                          "another curve OID"),
+                         (SPKI + p.points["RELEASE_PUB_K1"] + b"\0", "trailing byte")):
+            b = base64.b64encode(der).decode()
+            with open(os.path.join(p.dir, "keys", "release_k1.pub.pem"), "w") as f:
+                f.write("-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n" % b)
+            with self.subTest(why):
+                self.refused(p, "release_k1.pub.pem is not a P-256 public key")
+
+    def test_same_key_twice_refused(self):
+        pts = {n: point(n) for n, _ in KEY_FILES}
+        for a, b in (("RELEASE_PUB_K1", "RELEASE_PUB_K2"), ("RELEASE_PUB_K1", "SETTINGS_PUB"),
+                     ("RELEASE_PUB_K2", "SETTINGS_PUB")):
+            q = dict(pts)
+            q[b] = q[a]
+            self.refused(self.proj(points=q), "same key")
+
+    def test_missing_array_refused(self):
+        p = self.proj(header_text="#define AGRISYNC_KEYS_FIELD 1\n")
+        self.refused(p, "RELEASE_PUB_K1")
+
+    def test_bench_envs_unaffected(self):
+        p = self.proj(marker="AGRISYNC_KEYS_TEST")
+        for e in ("bench_wifi", "cell_bench", "bench_fs_selftest"):
+            self.assertIsNone(p.check(e, {}), e)
+
+    def test_committed_header_is_test_and_refused_for_the_field(self):
+        with self.assertRaisesRegex(be.BuildEnvError, "holds TEST keys"):
+            be.field_keys("esp32dev", {"AGRISYNC_KEYS_DIR": ROOT}, ROOT)
+        for e in ("bench_wifi", "cell_bench", "bench_fs_selftest"):
+            self.assertIsNone(be.field_keys(e, {}, ROOT), e)
+
+    def test_denylist_covers_the_test_keys(self):
+        with open(os.path.join(ROOT, "tools", "test_key_fps.txt")) as f:
+            deny = be.parse_denylist(f.read())
+        with open(os.path.join(ROOT, "src", "keys_pub.h")) as f:
+            committed = be.header_points(f.read())
+        self.assertEqual(sorted(committed), sorted(n for n, _ in KEY_FILES))
+        for name, p in committed.items():
+            self.assertIn(be.key_fp(p), deny, name)
+        kd = os.path.join(PROTOCOL_DIR, "keys")
+        pems = sorted(fn for fn in os.listdir(kd) if fn.endswith(".pub.pem"))
+        self.assertEqual(len(pems), 3, pems)
+        for fn in pems:
+            self.assertIn(be.key_fp(be.pem_point(os.path.join(kd, fn))), deny, fn)
+
+    def test_apply_stops_a_field_build(self):
+        env = FakeEnv("esp32dev")
+        self.assertIsNone(be.apply(env, {}))
+        self.assertEqual((env.exit_code, env.cppdefines), (1, []))
+        p = self.proj()
+        env = FakeEnv("esp32dev", p.dir)
+        self.assertIsNotNone(be.apply(env, p.environ))
+        self.assertIsNone(env.exit_code)
+        env = FakeEnv("cell_bench")
+        self.assertIsNotNone(be.apply(env, {}))
+        self.assertIsNone(env.exit_code)
 
 
 class Apply(unittest.TestCase):
