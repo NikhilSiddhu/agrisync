@@ -352,7 +352,7 @@ def test_indexes_are_declared():
     assert ("lost", ("device_id", "from", "through")) in names
     for c, keys, opts in db_module.BOX_INDEXES:
         if c in ("readings", "quarantine"):
-            assert opts["unique"] and opts["partialFilterExpression"] == {"seq": {"$type": "int"}}
+            assert opts["unique"] and opts["partialFilterExpression"] == {"seq": {"$type": ["int", "long"]}}
 
 
 def test_ranges_come_from_the_registry():
@@ -368,3 +368,205 @@ def test_input_record_is_not_mutated(box17):
     before = copy.deepcopy(r)
     ingest.store_batch(box17.db, DEV, [r], datetime.fromtimestamp(NOW, timezone.utc))
     assert r == before
+
+
+# ---------------------------------------------------------------- review 1: fixes
+
+import mongomock.collection  # noqa: E402
+from bson.errors import InvalidDocument  # noqa: E402
+from pymongo.errors import BulkWriteError, DuplicateKeyError  # noqa: E402
+
+
+def _bulk_failing(monkeypatch, details, insert_first=None):
+    """insert_many raises BulkWriteError(details) after optionally storing a competing document."""
+    def fake(self, docs, *a, **kw):
+        if insert_first is not None and self.name == "readings":
+            self.insert_one(insert_first(docs))
+        raise BulkWriteError(details)
+    monkeypatch.setattr(mongomock.collection.Collection, "insert_many", fake)
+
+
+@pytest.mark.parametrize("details", [
+    {"writeErrors": [{"index": 0, "code": 11000}], "writeConcernErrors": [{"code": 64, "errmsg": "wc"}]},
+    {"writeErrors": [], "writeConcernErrors": [{"code": 64, "errmsg": "journal"}]},
+    {"writeErrors": [], "writeConcernErrors": []},
+    {"writeErrors": [{"index": 0, "code": 121}], "writeConcernErrors": []},
+    {"writeErrors": [{"index": 0, "code": 11000}, {"index": 1, "code": 121}], "writeConcernErrors": []},
+])
+def test_write_concern_or_other_write_errors_are_raised_not_acked(box17, monkeypatch, details):
+    _bulk_failing(monkeypatch, details)
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    with pytest.raises(BulkWriteError):
+        ingest.store_batch(box17.db, DEV, [rec(1), rec(2)], now)
+    assert box17.db.devices.find_one({"_id": DEV}).get("high_water", {}).get("seq", 0) == 0
+
+
+def test_pure_duplicate_key_race_with_same_content_is_a_duplicate(box17, monkeypatch):
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    real = mongomock.collection.Collection.insert_many
+
+    def fake(self, docs, *a, **kw):
+        if self.name == "readings":
+            self.insert_one({**docs[1], "_id": "rival"})     # a rival stored seq 2, same content
+            real(self, [docs[0]] + docs[2:], *a, **kw)
+            raise BulkWriteError({"writeErrors": [{"index": 1, "code": 11000}], "writeConcernErrors": []})
+        return real(self, docs, *a, **kw)
+    monkeypatch.setattr(mongomock.collection.Collection, "insert_many", fake)
+    res = ingest.store_batch(box17.db, DEV, [rec(1), rec(2), rec(3)], now)
+    assert (res.stored, res.duplicate, res.quarantined) == (2, 1, 0)
+
+
+def test_duplicate_key_race_with_different_content_is_seq_conflict_and_p1(box17, monkeypatch):
+    now = datetime.fromtimestamp(NOW, timezone.utc)
+    real = mongomock.collection.Collection.insert_many
+
+    def fake(self, docs, *a, **kw):
+        if self.name == "readings":
+            self.insert_one({**docs[1], "_id": "rival", "payload_sha": "other"})
+            real(self, [docs[0]], *a, **kw)
+            raise BulkWriteError({"writeErrors": [{"index": 1, "code": 11000}], "writeConcernErrors": []})
+        return real(self, docs, *a, **kw)
+    monkeypatch.setattr(mongomock.collection.Collection, "insert_many", fake)
+    res = ingest.store_batch(box17.db, DEV, [rec(1), rec(2)], now)
+    assert (res.stored, res.duplicate, res.quarantined) == (1, 0, 1)
+    assert box17.db.quarantine.find_one({})["reason"] == "seq_conflict"
+    assert box17.db.box_alerts.find_one({"severity": "P1"}) is not None
+
+
+def test_concurrent_lost_upsert_duplicate_key_is_not_a_500(box17, monkeypatch):
+    real = mongomock.collection.Collection.update_one
+
+    def fake(self, *a, **kw):
+        if self.name == "lost":
+            raise DuplicateKeyError("E11000")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(mongomock.collection.Collection, "update_one", fake)
+    r = send(box17, {"device_id": DEV, "readings": [rec(1), rec(2), rec(4)], "lost": [[3, 3]]})
+    assert r.status_code == 200 and r.get_json()["stored"] == 3
+
+
+def test_unencodable_value_quarantines_that_record_only(box17):
+    r = send(box17, [rec(1), rec(2, zzz=10**30), rec(3)])
+    j = r.get_json()
+    assert r.status_code == 200 and (j["stored"], j["quarantined"]) == (2, 1)
+    q = box17.db.quarantine.find_one({})
+    assert q["reason"] == "unencodable" and q["seq"] == 2
+    assert [d["seq"] for d in stored(box17)] == [1, 3]
+    assert box17.db.devices.find_one({"_id": DEV})["high_water"]["seq"] == 3
+
+
+def test_unencodable_value_in_an_invalid_record_still_quarantines(box17):
+    j = send(box17, [rec(1, humidity_pct=340, zzz=10**30)]).get_json()
+    assert j["quarantined"] == 1 and box17.db.quarantine.count_documents({}) == 1
+
+
+def test_unencodable_check_is_bson_invalid_document(box17, monkeypatch):
+    import bson
+    real = bson.encode
+
+    def fake(doc, *a, **kw):
+        if isinstance(doc, dict) and doc.get("seq") == 2 and "payload_sha" in doc:
+            raise InvalidDocument("nope")
+        return real(doc, *a, **kw)
+    monkeypatch.setattr(bson, "encode", fake)
+    j = send(box17, [rec(1), rec(2)]).get_json()
+    assert (j["stored"], j["quarantined"]) == (1, 1)
+
+
+def test_seq_above_int32_is_stored_and_quarantinable(box17):
+    big = 3_000_000_000
+    assert send(box17, [rec(big, up_s=5, sampled_at=SAMPLED)]).get_json()["stored"] == 1
+    assert quarantine.put(box17.db, DEV, big + 1, "range:x", {"seq": big + 1}, datetime.now(timezone.utc)) is True
+    assert quarantine.put(box17.db, DEV, big + 1, "range:x", {"seq": big + 1}, datetime.now(timezone.utc)) is False
+
+
+def test_sens_flag_skips_fields_the_record_does_not_carry(box17):
+    send(box17, [rec(1, sens={"sht": "absent"}, sht_rh_pct=None, sht_temp_c=20.0)])
+    f = flags(stored(box17)[0])
+    assert "sht_temp_c:sens_absent" in f and "sht_rh_pct:sens_absent" not in f
+
+
+# surviving-mutant tests
+
+def test_humidity_exactly_99_is_censored_and_98_9_is_not(box17):
+    send(box17, [rec(1, humidity_pct=99.0), rec(2, humidity_pct=98.9)])
+    a, b = stored(box17)
+    assert "humidity_pct:censored" in flags(a) and "humidity_pct:censored" not in flags(b)
+
+
+def test_previous_boots_higher_rain_count_does_not_touch_the_new_boots_delta(box17):
+    send(box17, [rec(1, boot=6, rain_tips=50)])
+    send(box17, [rec(2, boot=7, rain_tips=3)])
+    d = stored(box17, seq=2)[0]
+    assert d.get("rain_tips_delta") == 3 and "rain_tips:decreased" not in flags(d)
+
+
+def test_tq_none_never_trusts_sampled_at(box17):
+    send(box17, [rec(1, tq="none")])
+    d = stored(box17)[0]
+    assert "ts:unknown" in flags(d) and d["ts_source"] != "device"
+
+
+def test_tq_none_is_placed_by_uptime_not_by_its_sampled_at(box17):
+    send(box17, [rec(1, boot=7, up_s=300)])
+    send(box17, [rec(2, tq="none", boot=7, up_s=600, sampled_at=SAMPLED - 5000)])
+    d = stored(box17, seq=2)[0]
+    assert d["ts_source"] == "device_uptime"
+    assert d["ts"].replace(tzinfo=timezone.utc).timestamp() == SAMPLED + 60 + 300
+
+
+def test_batch_is_written_at_w1_j_true(box17, monkeypatch):
+    seen = []
+    real = mongomock.collection.Collection.insert_many
+
+    def spy(self, docs, *a, **kw):
+        if self.name == "readings":
+            seen.append(self.write_concern.document)
+        return real(self, docs, *a, **kw)
+    monkeypatch.setattr(mongomock.collection.Collection, "insert_many", spy)
+    send(box17, [rec(1)])
+    assert seen == [{"w": 1, "j": True}]
+
+
+def test_same_seq_twice_in_one_batch_with_different_content_is_seq_conflict(box17):
+    j = send(box17, [rec(1), rec(1, air_temp_c=1.0)]).get_json()
+    assert (j["stored"], j["duplicate"], j["quarantined"]) == (1, 0, 1)
+    assert box17.db.quarantine.find_one({})["reason"] == "seq_conflict"
+
+
+def test_backfill_window_is_30_days(box17):
+    send(box17, [rec(1, sampled_at=NOW - 30 * 86400), rec(2, sampled_at=NOW - 31 * 86400)])
+    a, b = stored(box17)
+    assert a["ts_source"] == "device" and "ts:unknown" not in flags(a)
+    assert "ts:unknown" in flags(b)
+
+
+def _desynced(seq=1, **over):
+    return rec(seq, tq="none", ts_src="none", sync_age_s=None, sampled_at=None, **over)
+
+
+def test_desynced_resend_of_a_synced_record_is_a_duplicate_and_keeps_the_first(box17):
+    post_batch(box17, records=[rec(1, sync_age_s=30)])
+    j = post_batch(box17, records=[_desynced(1)]).get_json()
+    assert (j["stored"], j["duplicate"], j["quarantined"]) == (0, 1, 0)
+    d = stored(box17)[0]
+    assert d["tq"] == "synced" and d["ts_source"] == "device"
+
+
+def test_original_resend_after_the_desynced_copy_is_a_duplicate_and_keeps_the_first(box17):
+    post_batch(box17, records=[_desynced(1)])
+    j = post_batch(box17, records=[rec(1, sync_age_s=30)]).get_json()
+    assert (j["stored"], j["duplicate"], j["quarantined"]) == (0, 1, 0)
+    assert stored(box17)[0]["tq"] == "none"
+
+
+def test_desynced_copy_with_a_changed_value_is_seq_conflict(box17):
+    post_batch(box17, records=[rec(1)])
+    j = post_batch(box17, records=[_desynced(1, air_temp_c=1.0)]).get_json()
+    assert (j["duplicate"], j["quarantined"]) == (0, 1)
+    assert box17.db.quarantine.find_one({})["reason"] == "seq_conflict"
+
+
+def test_desynced_copy_in_the_same_batch_is_a_duplicate(box17):
+    j = send(box17, [rec(1), _desynced(1)]).get_json()
+    assert (j["stored"], j["duplicate"], j["quarantined"]) == (1, 1, 0)

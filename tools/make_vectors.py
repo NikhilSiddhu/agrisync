@@ -539,6 +539,17 @@ def build(b: Builder):
     ingest("seq-conflict", "Same (boot, seq) as a stored reading but different content: quarantined",
            [rd(1, air_temp_c=31.0)], {"stored": 0, "duplicate": 0, "quarantined": 1}, q(),
            setup=[b.batch([rd(1)])])
+    ingest("resend-desynced-copy-is-duplicate",
+           "After a 401 clock_skew the box re-posts a copy with tq/ts_src none and sync_age_s/sampled_at null: "
+           "a duplicate of the stored original, which is kept",
+           [rd(1, tq="none")], {"stored": 0, "duplicate": 1, "quarantined": 0},
+           {**stored_has(1, {"seq": 1, "tq": "synced"}), "quarantine": {"count": 0}},
+           setup=[b.batch([rd(1)])], spec="firmware 1.7 b2865e8")
+    ingest("resend-original-after-desynced-is-duplicate",
+           "The queue's original arrives after the desynced copy was stored: a duplicate, the first copy is kept",
+           [rd(1)], {"stored": 0, "duplicate": 1, "quarantined": 0},
+           {**stored_has(1, {"seq": 1, "tq": "none"}), "quarantine": {"count": 0}},
+           setup=[b.batch([rd(1, tq="none")])], spec="firmware 1.7 b2865e8")
     anchor = rd(1, at=NOW - 600, up_s=300)
     ingest("uptime-placement-anchor-already-stored",
            "No clock: placed by up_s against a stored reading of the same boot (anchor + 300 s)",

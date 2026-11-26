@@ -10,8 +10,10 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+import bson
+from bson.errors import InvalidDocument
 from pymongo import WriteConcern
-from pymongo.errors import BulkWriteError
+from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from src.box import quarantine, registry
 from src.validation import registry_range
@@ -157,8 +159,15 @@ def validate(raw):
     return {"fields": fields, "extra": extra, "flags": flags}, None
 
 
+# After a 401 clock_skew the box re-posts an in-memory copy with the clock fields wiped; the queue keeps the
+# original. Either may arrive second, so the clock fields do not count as content.
+DESYNCED = {"tq": "none", "ts_src": "none", "sync_age_s": None, "sampled_at": None}
+
+
 def _content_hash(raw: dict) -> str:
     body = {k: v for k, v in raw.items() if k not in SEND_TIME_FIELDS}
+    body.update({k: v for k, v in DESYNCED.items() if k in body})
+    body = {k: v for k, v in body.items() if v is not None}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -174,7 +183,8 @@ def _derived_flags(f, flags):
     if isinstance(sens, dict):
         for name, state in sens.items():
             if state != "ok":
-                flags += [f"{fld}:sens_{state}" for fld in SENS_FIELDS.get(name, ())]
+                # A field the record does not carry has nothing to flag.
+                flags += [f"{fld}:sens_{state}" for fld in SENS_FIELDS.get(name, ()) if f.get(fld) is not None]
 
 
 def _utc(ts):
@@ -288,25 +298,53 @@ def _fix_successors(db, docs):
 
 # ---------------------------------------------------------------- store
 
+def _qseq(seq):
+    """A seq usable as a quarantine key: an integer BSON can hold, else None."""
+    return seq if _is_int(seq) and -2**63 <= seq < 2**63 else None
+
+
 def _key(boot, seq):
     return (boot if _is_int(boot) else -1, seq)
 
 
 def _insert(db, docs):
-    """insert_many(ordered=False) at w=1, j=True. A duplicate-key error (a concurrent identical batch)
-    is a duplicate, not a failure. Returns (inserted docs, duplicate count)."""
+    """insert_many(ordered=False) at w=1, j=True. Only a pure duplicate-key failure (a concurrent batch
+    holding the same seq) is absorbed; a write-concern or journal error, or any other write error, is
+    raised so the box is not acked for data that may be lost.
+    Returns (inserted docs, docs that hit a duplicate key)."""
     if not docs:
-        return [], 0
+        return [], []
     coll = db.readings.with_options(write_concern=WriteConcern(w=1, j=True))
     try:
         coll.insert_many(docs, ordered=False)
-        return docs, 0
+        return docs, []
     except BulkWriteError as exc:
-        errors = exc.details.get("writeErrors", [])
-        if any(e.get("code") != DUPLICATE_KEY for e in errors):
+        details = exc.details or {}
+        errors = details.get("writeErrors") or []
+        if not errors or details.get("writeConcernErrors") or any(e.get("code") != DUPLICATE_KEY for e in errors):
             raise
-        lost_idx = {e["index"] for e in errors}
-        return [d for i, d in enumerate(docs) if i not in lost_idx], len(lost_idx)
+        dup_idx = {e["index"] for e in errors}
+        return ([d for i, d in enumerate(docs) if i not in dup_idx],
+                [d for i, d in enumerate(docs) if i in dup_idx])
+
+
+def _resolve_races(db, dups, device_id, now, result):
+    """Same seq stored by a concurrent batch: identical content is a duplicate, different content a seq_conflict."""
+    for doc in dups:
+        held = db.readings.find_one({"device_id": device_id, "seq": doc["seq"]}, {"payload_sha": 1})
+        if held is not None and held.get("payload_sha") != doc["payload_sha"] \
+                and quarantine.put(db, device_id, doc["seq"], "seq_conflict", doc.get("_raw"), now):
+            result.quarantined += 1
+        else:
+            result.duplicate += 1
+
+
+def _encodable(doc) -> bool:
+    try:
+        bson.encode(doc)
+        return True
+    except (OverflowError, InvalidDocument):
+        return False
 
 
 def _advance_device(db, device_id, newest_key, max_seq):
@@ -333,7 +371,7 @@ def store_batch(db, device_id: str, items: list, now: datetime) -> BatchResult:
     for raw in items:
         parsed, reason = validate(raw)
         seq = raw.get("seq") if isinstance(raw, dict) else None
-        seq = seq if _is_int(seq) else None
+        seq = _qseq(seq)
         if parsed is None:
             if reason == "no_seq" or seq is None:
                 reason = reason if reason in ("no_seq", "not_object") else "bad_seq"
@@ -368,7 +406,7 @@ def store_batch(db, device_id: str, items: list, now: datetime) -> BatchResult:
                 result.duplicate += 1
                 _ = digest
 
-    all_seen = [r for r in items if isinstance(r, dict) and _is_int(r.get("seq"))]
+    all_seen = [r for r in items if isinstance(r, dict) and _qseq(r.get("seq")) is not None]
     all_valid_raw = [raw for _, _, raw in valid.values()]
     docs, trusted = [], []
     for seq in sorted(valid):
@@ -389,11 +427,21 @@ def store_batch(db, device_id: str, items: list, now: datetime) -> BatchResult:
         flags = doc.pop("_flags")
         if flags:
             doc["quality_flags"] = flags
+    good = []
+    for doc in docs:
+        if _encodable(doc):
+            doc["_raw"] = valid[doc["seq"]][2]
+            good.append(doc)
+        elif quarantine.put(db, device_id, _qseq(doc["seq"]), "unencodable", valid[doc["seq"]][2], now):
+            result.quarantined += 1
+        else:
+            result.duplicate += 1
+    docs = good
     _apply_rain(db, docs)
 
-    inserted, raced = _insert(db, docs)
+    inserted, dups = _insert(db, [{k: v for k, v in d.items() if k != "_raw"} for d in docs])
     result.stored += len(inserted)
-    result.duplicate += raced
+    _resolve_races(db, [{**d, "_raw": valid[d["seq"]][2]} for d in dups], device_id, now, result)
     _fix_successors(db, inserted)
 
     seen_keys = [_key(r.get("boot"), r["seq"]) for r in all_seen]
@@ -456,8 +504,11 @@ def store_lost(db, device_id: str, ranges: list, boot, now: datetime):
         a = max(a, acked + 1)
         if a > b:
             continue
-        db.lost.update_one({"device_id": device_id, "from": a, "through": b},
-                           {"$setOnInsert": {"boot": boot, "received_at": now}}, upsert=True)
+        try:
+            db.lost.update_one({"device_id": device_id, "from": a, "through": b},
+                               {"$setOnInsert": {"boot": boot, "received_at": now}}, upsert=True)
+        except DuplicateKeyError:
+            pass        # a concurrent batch declared the same range first
     recount_lost(db, device_id)
 
 

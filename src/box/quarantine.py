@@ -4,8 +4,11 @@ counts as received (design 7.3, 01's rule), so the box's ack never stalls on one
 `box_alerts` below is the smallest possible hook for the alert rules; routing (P1 pages, P2
 digests) is not Task 4's.
 """
+import json
 from datetime import datetime
 
+import bson
+from bson.errors import InvalidDocument
 from pymongo.errors import DuplicateKeyError
 
 P1_REASONS = {"seq_conflict"}
@@ -30,6 +33,11 @@ def put(db, device_id: str, seq: "int | None", reason: str, raw, now: datetime) 
     """Store one rejected record. False when this (device, seq) is already quarantined
     (a resend); the record then counts as a duplicate, not a second row."""
     doc = {"device_id": device_id, "seq": seq, "reason": reason, "raw": raw, "received_at": now}
+    try:
+        bson.encode(doc)
+    except (OverflowError, InvalidDocument):
+        # The record that cannot be stored is kept as text, so the evidence survives.
+        doc["raw"] = json.dumps(raw, default=str)
     if seq is not None and db.quarantine.find_one({"device_id": device_id, "seq": seq}, {"_id": 1}):
         return False
     try:

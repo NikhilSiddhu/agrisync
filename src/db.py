@@ -12,7 +12,7 @@ _db = None
 
 # Task 4 (1.7 ingest). The partial filter keeps records without an integer seq (and 1.x
 # readings, which have none) out of the unique indexes.
-_INT_SEQ = {"seq": {"$type": "int"}}
+_INT_SEQ = {"seq": {"$type": ["int", "long"]}}    # fields.json allows seq up to 4294967295
 BOX_INDEXES = [
     ("readings", [("device_id", ASCENDING), ("seq", ASCENDING)],
      {"unique": True, "partialFilterExpression": _INT_SEQ}),
