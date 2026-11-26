@@ -74,11 +74,11 @@ Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix roun
 | T13 desync batch matches clock_skew vector | host test | `mainlogic_host_test::desync_batch_matches_clock_skew_vector` | c0c246e | PROVEN-HOST |
 | T13 PROV_SEQ0 seeds first seq | host test | `mainlogic_host_test::prov_seq0_seeds_first_seq` | 39aee68 | PROVEN-HOST |
 | Cross-check against Rootstock protocol vectors (152) | sim scenario [a] | `sim/run_e2e.sh vectors` | 069c83b | PROVEN-HOST |
-| Rootstock live stack end-to-end | sim scenario | `run_e2e.sh rootstock` against Rootstock's local stack (127.0.0.1:5001); clock-skew and seq-carry fixes in progress | 069c83b | OPEN |
-| OTA enabled only by signed settings; offer ignored while ota_enabled=0 | sim scenario | `run_e2e.sh` `ota_enable` (mock and rootstock), in progress | | OPEN |
-| OTA happy path: manifest, chunks, image sig+sha, install, trial, markValid, `ok:<ver>` acked | sim scenario | `run_e2e.sh` `ota` (mock); rootstock mode in progress | 069c83b | OPEN (rootstock mode) |
-| OTA trial failure rolls back to the old slot and reports `rolled_back:<ver>` | sim scenario | `run_e2e.sh` `ota_rollback`, in progress | | OPEN |
-| Bad image (sha, sig, truncated chunk) gives `fail:<stage>:<ver>`, nothing installed | sim scenario | `run_e2e.sh` `ota_bad_image`, in progress | | OPEN |
+| Rootstock live stack end-to-end | sim scenario | `run_e2e.sh rootstock` (Rootstock's real `create_app` via `sim/rs_stack.py`, fake clock, with controls): steady outage crash ota_* all PASS; live 5001 (real clock) steady outage crash PASS; mock 14 scenarios PASS, vectors 145 agree 0 disagree 7 n/a | abeea40 | PROVEN-HOST |
+| OTA enabled only by signed settings; offer ignored while ota_enabled=0 | sim scenario | `run_e2e.sh` `ota_enable` (mock and rootstock) | abeea40 | PROVEN-HOST |
+| OTA happy path: manifest, chunks, image sig+sha, install, trial, markValid, `ok:<ver>` acked | sim scenario | `run_e2e.sh` `ota` (mock) and `ota_enable` (rootstock) run to `ok:1.7.1` seen by the server | abeea40 | PROVEN-HOST |
+| OTA trial failure rolls back to the old slot and reports `rolled_back:<ver>` | sim scenario | `run_e2e.sh` `ota_rollback` (mock and rootstock) | abeea40 | PROVEN-HOST |
+| Bad image (sha, sig, truncated chunk) gives `fail:<stage>:<ver>`, nothing installed | sim scenario | `run_e2e.sh` `ota_bad_image` (mock and rootstock) | abeea40 | PROVEN-HOST |
 | Bad manifests refused (sig, expired, wrong hw, downgrade, replay) | sim scenario | `run_e2e.sh` `ota_bad` (mock) | 069c83b | PROVEN-HOST [a] |
 
 ### 2.3 Auth and keys (T1, T4, T16)
@@ -86,7 +86,7 @@ Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix roun
 | Requirement | Proof type | Proof | Commit | Status |
 |---|---|---|---|---|
 | Field build refuses TEST, bench or mismatched release/settings keys (FIELD marker, denylist, AGRISYNC_KEYS_DIR match) | tool test | `tools/test_build_env.py`, in progress | | OPEN |
-| Box accepts a release and settings signed with its own key, and refuses one signed with a TEST key | sim scenario | `run_e2e.sh` `ota_keytrust`, in progress | | OPEN |
+| Box accepts a release and settings signed with its own key, and refuses one signed with a TEST key | sim scenario | `run_e2e.sh` `ota_trust_field`, `ota_trust_release`, `ota_trust_settings` (mock and rootstock) | abeea40 | PROVEN-HOST |
 | Real release and settings keys generated, backed up offline, public header committed with the FIELD marker | field step | INSTALL.md 19.3-19.5 (user step; `~/agrisync-keys` does not exist yet) | | HARDWARE-PENDING |
 | Telemetry POST signs the send time | host test | `modem_host_test::post_signs_send_time` | 392c3cd | PROVEN-HOST |
 | Signed GET header and clock (signed17) | host test | `modem_host_test::get_signed17_header_and_clock` | 392c3cd | PROVEN-HOST |
