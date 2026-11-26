@@ -19,7 +19,7 @@ Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 111, HARDWARE-PENDING 31, OPEN 17 (8 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 1 is INSTALL.md waiting on the tripwire's final flag names; all in progress).
+Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix round 3 and 1 the field-key tripwire, all committed and in final review; 6 are the OTA and key-trust proof and Rootstock e2e, in progress).
 
 ## 2. Tables
 
@@ -29,7 +29,7 @@ Rows in section 2: PROVEN-HOST 111, HARDWARE-PENDING 31, OPEN 17 (8 are fix roun
 |---|---|---|---|---|
 | T1 platform pinned (pioarduino 55.03.313) | static check | `platformio.ini` Board A and Board B pins | 46c7399 | PROVEN-HOST |
 | T1 HW_ID, UPDATE_SIGN, default.csv set for Board A | static check | `platformio.ini` | 46c7399 | PROVEN-HOST |
-| T1 field image fits the slot (90% budget) | static check | no pio build this pass [p]; STATUS records T1 image at 82.8% | 46c7399 | OPEN |
+| T1 field image fits the slot (90% budget) | static check | `pio run -e esp32dev` from `git archive` of 51d065f in scratch, with a throwaway FIELD header and AGRISYNC_KEYS_DIR, PROV_SEQ0=1864: Flash 592210 of 1310720 bytes (45.2%), RAM 65552 of 327680 (20.0%). The same build with the repo's TEST header is refused by build_env (INSTALL.md 19.3-19.5 message), and with PROV_SEQ0 unset by main.cpp's static_assert | 51d065f | PROVEN-HOST |
 | T1 public key header matches PEM | tool test [a] | `tools/keys.py check`; `test_tools.py` key tests | 46c7399 | PROVEN-HOST |
 | T1 build env rules (faults only in bench envs, bench image only in cell-bench) | tool test | `test_build_env.py::test_faults_in_bench_envs`, `test_field_envs_refuse_any_fault`, `test_bench_image_only_in_cell_bench`, `test_host_regex`, `test_each_fault_defines_exactly_its_macro` | 0935ff3, 54004d3 | PROVEN-HOST |
 | T13 field builds carry no BENCH_FAULT / BENCH_IMAGE / BENCH_CELL_HOST code | static check | `test/fault_guard_check.py` | 54004d3 | PROVEN-HOST |
@@ -230,7 +230,7 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 | Desk build: idle and night current, feed choice | field step | task-17-desk-build.md E14-E16 | | HARDWARE-PENDING |
 | Mount sensors | field step | task-17-desk-build.md F18-F20 | | HARDWARE-PENDING |
 | Pre-install checklist (plan) | field step | plan.md "Pre-install checklist" | | HARDWARE-PENDING |
-| INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage matched to 4f55957; bench OTA rehearsal 6F2 added; keys 19.3 to 19.5 are a user step. Still open: confirm the `keys.py header --field` flag once the tripwire commits | 9626f0b | OPEN |
+| INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage matched to 4f55957; bench OTA rehearsal 6F2 added; keys 19.3 to 19.5 are a user step; the 19.5 `keys.py header ... --field` command run as written with throwaway keys writes `AGRISYNC_KEYS_FIELD` | 51d065f | PROVEN-HOST |
 | Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md 6F2 (R11.1 to R11.9, mandatory): good push 1.7.6 to `ota_state=ok`, rollback check with a `ctor_abort` bench image to `rolled_back` (fallback `fail:sha`), then OTA off and the bench image retired. Commands checked against Rootstock scripts/release.py and box_status.py; rollback relies on CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (trial.h) | 9626f0b | HARDWARE-PENDING |
 | tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | `tools/test_mac_check.py` 58 passed (adds KEYS-FIELD, KEYS-MATCH, KEYS-DIFF); live `post` run against Rootstock's local stack: right key RESULT PASS (SIGGET 404, nothing on offer), wrong key FAIL SIGGET 401 unauthorized with fix hint | 4f55957 | PROVEN-HOST |
 
@@ -242,11 +242,9 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 
 ## 4. Open before field
 
-- Fix round 3 (owner to update): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; a failed photo charge skips the POST; fault_guard rglob.
-- Run `pio run` for Board A field env and Board B, and confirm the image is at most 90% of the slot.
+- Fix round 3 and the field-key tripwire (committed 9bd422b, a17cb80, 6858b7d, f7c364f; final review running): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; a failed photo charge skips the POST; fault_guard rglob.
 - Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`): fixes in progress.
 - OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
-- INSTALL.md: confirm the `--field` flag in 19.5 after the tripwire commit, then drop the verify comment.
 - Board B is hand-flash only: its firmware must be final at install.
-- Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build must refuse it (tripwire in progress), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
+- Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build refuses it (f7c364f; proven by a real `pio run`), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
