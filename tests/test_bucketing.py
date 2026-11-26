@@ -104,7 +104,7 @@ def test_bucketed_falls_back_when_aggregation_is_unsupported():
 def test_both_paths_produce_identical_output(minutes):
     from pymongo import MongoClient
     from src.bucketing import _via_aggregation
-    db = MongoClient(REAL).get_default_database()
+    db = MongoClient(REAL).get_default_database("agrisync_test")
     db.bucket_probe.drop()
     db.bucket_probe.insert_many(hourly_docs(24 * 40))
 
