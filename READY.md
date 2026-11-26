@@ -15,11 +15,11 @@ Footnotes:
 - [p] `pio run` was not executed in this pass.
 - [f3] Fix round 3 in progress (another agent; rows to be updated by the owner).
 
-Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build.md` (sections A-F) in the plan folder `01-firmware-1.7/steps/`. `INSTALL.md` is not yet written.
+Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build.md` (sections A-F) in the plan folder `01-firmware-1.7/steps/`. `INSTALL.md` at the repo root is the single install sheet.
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 106, HARDWARE-PENDING 29, OPEN 13 (of which 9 are fix round 3 in progress).
+Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 29, OPEN 18 (9 are fix round 3, 1 is the Board A size build, 5 are the OTA proof and Rootstock e2e, 3 are checks and docs; all in progress).
 
 ## 2. Tables
 
@@ -42,7 +42,8 @@ Rows in section 2: PROVEN-HOST 106, HARDWARE-PENDING 29, OPEN 13 (of which 9 are
 | main.cpp: trialTick before the commsCycle early returns | host test | | | OPEN (fix round 3 in progress) |
 | photo-glue tests | host test | | | OPEN (fix round 3 in progress) |
 | Bluetooth memory released, CPU 80 MHz | static check | `main.cpp` `esp_bt_controller_mem_release`, `setCpuFrequencyMhz(80)`; runtime effect on bench | 61002f8 | HARDWARE-PENDING |
-| Board B build and fits huge_app | static check | no pio build this pass [p] | 3555952 | OPEN |
+| Board B build and fits huge_app | static check | `pio run -e esp32cam` from a clean `git archive` of 835e216, scratch PlatformIO core: 513299 of 3145728 bytes (16.3%), huge_app.csv | 95742af | PROVEN-HOST |
+| Board B cannot be updated over the air (no OTA code; huge_app.csv has one app slot) | static check | `firmware/esp32cam_capture/src` has no OTA path; its image must be final at install and is changed only by hand with a cable | 95742af | PROVEN-HOST (by design) |
 | Bench-only filesystem selftest | bench step | `BENCH_FS_SELFTEST` path; bench-steps.md Part S | 54004d3 | HARDWARE-PENDING |
 | Switches default off at reset (G13) | field step | task-17-desk-build.md C7 | | HARDWARE-PENDING |
 | Boot strap check, five power cycles | field step | task-17-desk-build.md C8 | | HARDWARE-PENDING |
@@ -73,7 +74,12 @@ Rows in section 2: PROVEN-HOST 106, HARDWARE-PENDING 29, OPEN 13 (of which 9 are
 | T13 desync batch matches clock_skew vector | host test | `mainlogic_host_test::desync_batch_matches_clock_skew_vector` | c0c246e | PROVEN-HOST |
 | T13 PROV_SEQ0 seeds first seq | host test | `mainlogic_host_test::prov_seq0_seeds_first_seq` | 39aee68 | PROVEN-HOST |
 | Cross-check against Rootstock protocol vectors (152) | sim scenario [a] | `sim/run_e2e.sh vectors` | 069c83b | PROVEN-HOST |
-| Rootstock live stack end-to-end | sim scenario | `run_e2e.sh rootstock` built; Rootstock has no local stack yet | 069c83b | OPEN |
+| Rootstock live stack end-to-end | sim scenario | `run_e2e.sh rootstock` against Rootstock's local stack (127.0.0.1:5001); clock-skew and seq-carry fixes in progress | 069c83b | OPEN |
+| OTA enabled only by signed settings; offer ignored while ota_enabled=0 | sim scenario | `run_e2e.sh` `ota_enable` (mock and rootstock), in progress | | OPEN |
+| OTA happy path: manifest, chunks, image sig+sha, install, trial, markValid, `ok:<ver>` acked | sim scenario | `run_e2e.sh` `ota` (mock); rootstock mode in progress | 069c83b | OPEN (rootstock mode) |
+| OTA trial failure rolls back to the old slot and reports `rolled_back:<ver>` | sim scenario | `run_e2e.sh` `ota_rollback`, in progress | | OPEN |
+| Bad image (sha, sig, truncated chunk) gives `fail:<stage>:<ver>`, nothing installed | sim scenario | `run_e2e.sh` `ota_bad_image`, in progress | | OPEN |
+| Bad manifests refused (sig, expired, wrong hw, downgrade, replay) | sim scenario | `run_e2e.sh` `ota_bad` (mock) | 069c83b | PROVEN-HOST [a] |
 
 ### 2.3 Auth and keys (T1, T4, T16)
 
@@ -221,18 +227,22 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 | Desk build: idle and night current, feed choice | field step | task-17-desk-build.md E14-E16 | | HARDWARE-PENDING |
 | Mount sensors | field step | task-17-desk-build.md F18-F20 | | HARDWARE-PENDING |
 | Pre-install checklist (plan) | field step | plan.md "Pre-install checklist" | | HARDWARE-PENDING |
-| INSTALL.md written | static check | file does not exist yet | | OPEN |
+| INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage and the bench OTA rehearsal still to be matched to the final scripts | 4eed8bc | OPEN |
+| Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md step to be added | | OPEN |
+| tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | in progress | | OPEN |
 
 ## 3. Known deviations
 
 - B8: the plan expected the manifest verdict in a reply field. In 1.7 it is reported on serial only (`[ota] offer: start N, manifest N`).
 - B4 and R6: the bad_host image rolls back unproven at the 4 h cap (fail:fetch), not at 30 min. The 30 min deadline is link-aware and extends while the link is down, so the cap is what ends the trial.
-- Image size, Board B build and sim e2e were not re-run in this pass. Tool, provisioning, Board B capture and sim suites are outside `run_all.sh`.
+- Image size and sim e2e were not re-run in this pass. Tool, provisioning, Board B capture and sim suites are outside `run_all.sh`.
 
 ## 4. Open before field
 
 - Fix round 3 (owner to update): trialTick before the commsCycle early returns; LINK_HOST tripwire; photo-glue tests; PROV_SEQ0 digit check; TRANSPORT==2 `#error`; sign_release refuses BENCH images; a failed photo charge skips the POST; fault_guard rglob.
 - Run `pio run` for Board A field env and Board B, and confirm the image is at most 90% of the slot.
-- Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`) once a local stack exists.
-- INSTALL.md and the Task 19 step sheet (R1-R10) are not written.
+- Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`): fixes in progress.
+- OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
+- INSTALL.md: match mac_check usage, add the mandatory bench OTA rehearsal. tools/mac_check.sh in progress.
+- Board B is hand-flash only: its firmware must be final at install.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
