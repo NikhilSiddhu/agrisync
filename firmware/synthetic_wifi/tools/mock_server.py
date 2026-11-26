@@ -37,15 +37,19 @@ Control routes (no auth, for tests and the simulator):
                             and three extras for the OTA-negative scenarios: badsig_manifest,
                             wrong_hw, replay_manifest. A mode stays until the next /_fault.
                             Bench modes (the box must refuse each; they need a key):
-                            downgrade_manifest  (--release-key) re-signs the release with fw = the
-                                running version minus one patch (floor x.y.0), offered even though it
-                                is not newer: the one mode that skips the older-version gate.
-                                Expected verdict MAN_NOT_NEWER.
+                            downgrade_manifest  (--release-key) re-signs the release with fw = min = the
+                                running version minus one patch (floor x.y.0), exp = now + 1 day and
+                                seq = release seq + 1000, so only NOT_NEWER is left to refuse it. It
+                                is offered even though it is not newer: the one mode that skips the
+                                older-version gate. Expected verdict MAN_NOT_NEWER; the box's
+                                ver_floor (the min of its last install) can still pre-empt that with
+                                MAN_BELOW_FLOOR.
                             replay_settings     (--settings-key) re-offers the exact body+sig the box
                                 last applied (its set_seq), even when set_seq >= settings seq.
                                 Expected SET_OLD.
                             stale_settings      (--settings-key) a fresh signed body, current values,
-                                seq = box set_seq - 1 (at least 1). Expected SET_OLD.
+                                seq = box set_seq - 1; nothing is offered while set_seq < 2
+                                (seq 1 would be newer than 0 and applied). Expected SET_OLD.
   GET /_time?now=EPOCH|real set or release the mock clock (Date header and the window).
   GET /_settings?k=v&...    change settings values; the seq goes up by exactly 1 and the box is
                             re-offered. Refused with 400 (nothing changes) what the Pi signer
@@ -103,7 +107,14 @@ FAULT_MODES = ("ok", "500", "slow30", "trunc", "badsig_settings", "stale_manifes
                "drop_ack", "clock_skew", "photo_quota", "badsig_manifest", "wrong_hw",
                "replay_manifest", "downgrade_manifest", "replay_settings", "stale_settings")
 LAST_FIELDS = ("seq", "firmware", "ota_state", "reset", "crash", "sens", "set_seq", "modem_steps",
-               "power_state", "battery_v", "boot", "up_s")
+               "power_state", "battery_v", "boot", "up_s",
+               "tq", "ts_src", "air_temp_c", "humidity_pct", "pressure_hpa", "sht_temp_c", "sht_rh_pct",
+               "canopy_temp_c", "soil_temp_c", "soil_kpa", "leaf_wet_mv", "rain_wet", "sky_temp_c",
+               "ir_amb_c", "panel_v")
+_LOG_DEVICE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_LOG_NUM = re.compile(r"^[0-9]{1,12}$")
+DOWNGRADE_SEQ_BUMP = 1000
+_LOG_LOCK = threading.Lock()
 OTA_LOG_MAX = 200
 _RELEASE_V = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$", re.ASCII)
 _UNSET = object()
@@ -193,7 +204,17 @@ class Release:
     @classmethod
     def from_dist(cls, dist, v, key_id="k1"):
         """v must already have passed _RELEASE_V; the path is built from nothing else."""
-        return cls.from_files(Path(dist) / f"manifest-{v}.txt", Path(dist) / f"firmware-{v}.signed.bin", key_id)
+        rel = cls.from_files(Path(dist) / f"manifest-{v}.txt", Path(dist) / f"firmware-{v}.signed.bin", key_id)
+        f = rel.fields
+        if any(k not in f for k in MANIFEST_ORDER):
+            raise ValueError("manifest_missing_key")
+        if f["fw"] != v:
+            raise ValueError("manifest_fw_mismatch")
+        if f["sha256"] != hashlib.sha256(rel.image).hexdigest():
+            raise ValueError("manifest_sha256_mismatch")
+        if f["size"] != str(len(rel.image)):
+            raise ValueError("manifest_size_mismatch")
+        return rel
 
     def summary(self):
         try:
@@ -336,6 +357,7 @@ class State:
                           and isinstance(r.get("seq"), int))])
         if lost and any(b > hw_after for _, b in lost):
             return 400, {"error": "lost_above_high_water"}
+        # ota_prev follows arrival order across batches (within one batch, seq order)
         for r in sorted(stored, key=lambda x: x["seq"]):
             s = r["seq"]
             d["readings"][s] = r
@@ -372,7 +394,9 @@ class State:
             old = self.offered_settings.get(set_seq)
             return {"body": old[0], "sig": old[1], "seq": set_seq} if old else None
         if mode == "stale_settings":
-            seq = max(1, set_seq - 1)
+            if set_seq < 2:
+                return None
+            seq = set_seq - 1
             body = join_kv(["seq", *(k for k, _ in SETTINGS_DEFAULTS)], {"seq": seq, **self.settings})
             return {"body": body, "sig": sig_hex_for(self.settings_key, body.encode()), "seq": seq}
         if set_seq >= self.settings_seq:
@@ -393,7 +417,13 @@ class State:
         mode = self.fault
         if mode == "downgrade_manifest" and self.release_key is not None and len(running) == 3:
             f = dict(rel.fields)
-            f["fw"] = f"{running[0]}.{running[1]}.{max(0, running[2] - 1)}"
+            f["fw"] = f["min"] = f"{running[0]}.{running[1]}.{max(0, running[2] - 1)}"
+            f["exp"] = str(self.now() + 86400)
+            try:
+                seq = int(f["seq"]) + DOWNGRADE_SEQ_BUMP
+            except (KeyError, ValueError):
+                seq = DOWNGRADE_SEQ_BUMP
+            f["seq"] = str(min(seq, 2**32 - 2))               # a u32 in 1..2^32-1, never the top
             body = join_kv(MANIFEST_ORDER, f)
             sig = sig_hex_for(self.release_key, body.encode())
         elif mode in ("stale_manifest", "wrong_hw", "replay_manifest") and self.release_key is not None:
@@ -476,14 +506,20 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if getattr(self.server, "log_requests", False):
                 url = urlsplit(self.path)
-                path = url.path
+                path = re.sub(r"[^\x21-\x7e]", "?", url.path)
                 if path == "/api/v1/firmware/chunk":
                     q = parse_qs(url.query)
-                    kept = [f"{k}={q[k][0]}" for k in ("v", "off") if k in q]
+                    ok = {"v": _RELEASE_V, "off": _LOG_NUM}
+                    kept = [f"{k}={q[k][0] if ok[k].fullmatch(q[k][0]) else '?'}" for k in ok if k in q]
                     path += ("?" + "&".join(kept)) if kept else ""
-                print(f"{datetime.datetime.now().isoformat(timespec='seconds')} {self.client_address[0]} "
-                      f"{self.command} {path} {self._status if self._status is not None else '-'} "
-                      f"{self._device or '-'}", flush=True)
+                dev = self._device if self._device and _LOG_DEVICE.fullmatch(self._device) else None
+                if self._device and dev is None:
+                    dev = "?"
+                with _LOG_LOCK:                              # one write per line, never interleaved
+                    sys.stdout.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} "
+                                     f"{self.client_address[0]} {self.command} {path} "
+                                     f"{self._status if self._status is not None else '-'} {dev or '-'}\n")
+                    sys.stdout.flush()
 
     @property
     def st(self) -> State:
