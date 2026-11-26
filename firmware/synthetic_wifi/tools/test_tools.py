@@ -1547,3 +1547,49 @@ def test_state_last_carries_the_sensor_values(c):
             assert k not in last                                   # not on the list
         else:
             assert last[k] == v, k
+
+
+# =====================================================================================
+# Log hardening: path sanitizer and the line lock
+# =====================================================================================
+LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\S* 127\.0\.0\.1 (GET|POST) [\x21-\x7e]+ \d{3} \S+$")
+
+
+def test_log_path_sanitizer_replaces_control_and_non_ascii_bytes(mock, capfd):
+    mock.httpd.log_requests = True
+    s = socket.create_connection(("127.0.0.1", mock.port), timeout=5)
+    s.sendall(b"GET /a\x1b\xffb\x7f HTTP/1.0\r\n\r\n")
+    s.recv(4096)
+    s.close()
+    out = _log_lines(capfd, 1)
+    assert out.count("\n") == 1
+    assert "GET /a??b? 404 -" in out
+    assert not re.search(r"[^\x20-\x7e\n]", out)                  # no raw control or 8-bit byte
+
+
+def test_log_lines_are_whole_under_concurrent_requests(mock, capfd):
+    import threading
+    mock.httpd.log_requests = True
+    threads, per, nthreads = [], 5, 20
+    errors = []
+
+    def work():
+        try:
+            cl = Client(mock)
+            for _ in range(per):
+                assert cl.raw("GET", "/_state")[0] == 200
+        except Exception as e:                                      # noqa: BLE001
+            errors.append(e)
+
+    t0 = time.time()
+    for _ in range(nthreads):
+        threads.append(threading.Thread(target=work))
+        threads[-1].start()
+    for t in threads:
+        t.join(10)
+    assert not errors
+    out = _log_lines(capfd, nthreads * per)
+    lines = out.split("\n")
+    assert lines[-1] == "" and len(lines) - 1 == nthreads * per
+    assert all(LOG_LINE.match(ln) for ln in lines[:-1]), [ln for ln in lines if not LOG_LINE.match(ln)][:3]
+    assert time.time() - t0 < 2
