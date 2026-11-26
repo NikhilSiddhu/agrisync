@@ -2,7 +2,7 @@
   "id": "ack-gap-missing",
   "kind": "http",
   "description": "1..5 then 9..12: ack_through stops at 5, 6..8 missing",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "reply-resend-from",
   "kind": "http",
   "description": "The server asked for a resend from 41 and the gap is still open: still 41",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

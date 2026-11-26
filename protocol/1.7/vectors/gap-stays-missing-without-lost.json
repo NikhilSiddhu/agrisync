@@ -2,7 +2,7 @@
   "id": "gap-stays-missing-without-lost",
   "kind": "http",
   "description": "No lost declaration: a gap below the batch and a gap inside it both stay in missing",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

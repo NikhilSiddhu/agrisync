@@ -2,7 +2,7 @@
   "id": "lost-then-late-reading-stored",
   "kind": "http",
   "description": "6..8 declared lost, then 7 arrives after all: it is stored, and lost_count drops to 2",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

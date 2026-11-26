@@ -2,7 +2,7 @@
   "id": "lost-at-high-water-ok",
   "kind": "http",
   "description": "The range may end exactly at the high-water seq after this body's readings (9): ack_through 9",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

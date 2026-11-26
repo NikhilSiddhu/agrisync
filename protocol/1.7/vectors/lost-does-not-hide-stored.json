@@ -2,7 +2,7 @@
   "id": "lost-does-not-hide-stored",
   "kind": "http",
   "description": "4..7 declared lost but 6 and 7 are stored: they stay, and only 4 and 5 count as lost",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "resend-from-cleared-when-gap-closed",
   "kind": "http",
   "description": "41..45 arrive: resend_from goes back to null",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

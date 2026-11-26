@@ -2,7 +2,7 @@
   "id": "ack-duplicate-batch-still-acks",
   "kind": "http",
   "description": "A pure duplicate batch is still acknowledged",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

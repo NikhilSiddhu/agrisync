@@ -2,7 +2,7 @@
   "id": "ack-contiguous",
   "kind": "http",
   "description": "1..12 all stored: ack_through 12, nothing missing",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

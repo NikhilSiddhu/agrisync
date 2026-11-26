@@ -1,7 +1,7 @@
 """Batch ingest for 1.7 boxes (design 7.3, 7.4): validation against the field registry,
 quarantine-and-acknowledge, dedupe by (device, seq), time placement, derived values.
 
-Out of scope here: the reply's ack fields (Task 5), settings and OTA (Tasks 6, 7).
+The reply's ack fields are built by src.box.acks; settings and OTA are Tasks 6 and 7.
 """
 import hashlib
 import json
@@ -15,7 +15,7 @@ from bson.errors import InvalidDocument
 from pymongo import WriteConcern
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
-from src.box import quarantine, registry
+from src.box import acks, quarantine, registry
 from src.validation import registry_range
 
 MAX_BATCH = 32
@@ -481,6 +481,7 @@ def recount_lost(db, device_id):
     """devices.lost_count = declared-lost seqs (each counted once) minus those that were stored after all."""
     docs = list(db.lost.find({"device_id": device_id}, {"from": 1, "through": 1}))
     if not docs:
+        db.devices.update_one({"_id": device_id, "lost_count": {"$ne": 0}}, {"$set": {"lost_count": 0}})
         return
     merged = []
     for a, b in sorted((d["from"], d["through"]) for d in docs):
@@ -512,8 +513,8 @@ def store_lost(db, device_id: str, ranges: list, boot, now: datetime):
     recount_lost(db, device_id)
 
 
-def handle(db, raw: bytes, now: datetime) -> BatchResult:
-    """The whole body: validate the shape and the lost ranges, then readings, then lost. BodyError on refusal."""
+def handle(db, raw: bytes, now: datetime, acks_log=None) -> BatchResult:
+    """The whole body: validate the shape and the lost ranges, then readings, then lost, then ack_through. BodyError on refusal."""
     body = parse_body(raw)
     if body.lost:
         check_lost(db, body.device_id, body.readings, body.lost)
@@ -521,4 +522,5 @@ def handle(db, raw: bytes, now: datetime) -> BatchResult:
     if body.lost:
         boot = (result.newest or {}).get("boot")
         store_lost(db, body.device_id, body.lost, boot if _is_int(boot) else None, now)
+    acks.advance(db, body.device_id, acks_log)
     return result

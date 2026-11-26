@@ -2,7 +2,7 @@
   "id": "ack-missing-capped-at-8",
   "kind": "http",
   "description": "Ten gaps: only the 8 lowest are listed",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

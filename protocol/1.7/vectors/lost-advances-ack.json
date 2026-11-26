@@ -2,7 +2,7 @@
   "id": "lost-advances-ack",
   "kind": "http",
   "description": "Readings 9..12 with 6..8 declared lost: nothing missing, ack_through 12",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

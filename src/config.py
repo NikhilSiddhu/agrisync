@@ -13,6 +13,8 @@ class Config:
     # src/box/devices.py reads the environment itself at call time; this records the setting.
     ROOTSTOCK_SECRETS_DIR = os.getenv("ROOTSTOCK_SECRETS_DIR", "")
     PHOTO_DIR = os.getenv("PHOTO_DIR", "/home/agrisync/agrisync/data/canopy")
+    # Where the box acknowledgement log is appended (src/box/acks.py). Outside the database on purpose.
+    ACKS_LOG = os.getenv("ACKS_LOG", "/home/agrisync/agrisync/data/acks.log")
     # Optional. When empty, GET endpoints are open. Set it before you expose
     # the API through a tunnel or a port forward.
     READ_API_KEY = os.getenv("READ_API_KEY", "")

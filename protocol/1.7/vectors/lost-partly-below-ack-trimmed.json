@@ -2,7 +2,7 @@
   "id": "lost-partly-below-ack-trimmed",
   "kind": "http",
   "description": "7..11 declared lost while ack_through is 9: only 10..11 count, then 12..13 are stored, 14..15 stay missing",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

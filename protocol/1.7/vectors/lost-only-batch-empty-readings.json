@@ -2,7 +2,7 @@
   "id": "lost-only-batch-empty-readings",
   "kind": "http",
   "description": "No readings, only a declaration: it still advances ack_through",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

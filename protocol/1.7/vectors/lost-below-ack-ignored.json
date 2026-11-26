@@ -2,7 +2,7 @@
   "id": "lost-below-ack-ignored",
   "kind": "http",
   "description": "A range entirely at or below ack_through changes nothing",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

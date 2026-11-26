@@ -2,7 +2,7 @@
   "id": "ack-quarantined-counts-as-received",
   "kind": "http",
   "description": "A quarantined seq does not stall ack_through",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

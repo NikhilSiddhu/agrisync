@@ -2,7 +2,7 @@
   "id": "restore-resend-from-then-lost-clears",
   "kind": "http",
   "description": "After a restore the server asks for 41: the box sends what it still holds (43, 44), declares 41..42 lost, and resend_from clears",
-  "task": 5,
+  "task": null,
   "spec": "design 7.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",
