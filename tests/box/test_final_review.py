@@ -188,3 +188,49 @@ def test_settings_cli_loads_dotenv_and_prints_the_off_default(monkeypatch, capsy
     monkeypatch.setattr(settings_cli, "load_dotenv", lambda: monkeypatch.setenv("OTA_ENABLED", "1"))
     settings_cli.main(["--device", "D", "show"], db=db)
     assert "global OTA_ENABLED: 1" in capsys.readouterr().out
+
+
+# --- sign_release --header: the field key is checked against firmware's keys_pub.h, never the repo TEST pubkeys ---
+
+def _header_for(pem_path, name="RELEASE_PUB_K1"):
+    from cryptography.hazmat.primitives import serialization as _ser
+    priv = _ser.load_pem_private_key(pem_path.read_bytes(), None)
+    pt = priv.public_key().public_bytes(_ser.Encoding.X962, _ser.PublicFormat.UncompressedPoint)
+    body = ", ".join(f"0x{b:02x}" for b in pt)
+    return f"#pragma once\n#include <cstdint>\ninline constexpr uint8_t {name}[65] = {{{body}}};\n"
+
+
+def test_sign_release_header_accepts_matching_key(tmp_path, monkeypatch):
+    from scripts import sign_release
+    monkeypatch.setenv("SIGN_RELEASE_ALLOW_REPO_KEY", "1")
+    image, elf = _inputs(tmp_path)
+    hdr = tmp_path / "keys_pub.h"
+    hdr.write_text(_header_for(KEYS / "ota-k2.pem"))          # a non-repo-default key for k1: header decides
+    got = sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, KEYS / "ota-k2.pem", tmp_path / "o",
+                            key_id="k1", header=hdr)
+    assert len(got["sig"]) == 128
+
+
+def test_sign_release_header_refuses_other_key(tmp_path, monkeypatch):
+    import pytest as _pytest
+    from scripts import sign_release
+    monkeypatch.setenv("SIGN_RELEASE_ALLOW_REPO_KEY", "1")
+    image, elf = _inputs(tmp_path)
+    hdr = tmp_path / "keys_pub.h"
+    hdr.write_text(_header_for(KEYS / "ota-k1.pem"))
+    with _pytest.raises(SystemExit, match="RELEASE_PUB_K1"):
+        sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, KEYS / "ota-k2.pem", tmp_path / "o",
+                          key_id="k1", header=hdr)
+    hdr.write_text("inline constexpr uint8_t SETTINGS_PUB[65] = {0x04};\n")
+    with _pytest.raises(SystemExit, match="cannot read RELEASE_PUB_K1"):
+        sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, KEYS / "ota-k1.pem", tmp_path / "o2",
+                          key_id="k1", header=hdr)
+
+
+def test_sign_release_cli_requires_header_or_pub(tmp_path):
+    import pytest as _pytest
+    from scripts import sign_release
+    with _pytest.raises(SystemExit) as e:
+        sign_release.main(["--image", "x", "--elf", "y", "--fw", "1.7.1", "--min", "1.7.0", "--seq", "1",
+                           "--expires-days", "1", "--key", "k", "--out", str(tmp_path / "o")])
+    assert e.value.code == 2

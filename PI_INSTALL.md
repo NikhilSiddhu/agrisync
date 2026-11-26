@@ -533,10 +533,11 @@ Only for a fault that makes the box unusable in the field. The season image stay
 # on the Mac, in the repo
 python3 scripts/sign_release.py --image <firmware.bin> --elf <firmware.elf> --fw <version, e.g. 1.7.1> \
   --min <lowest version allowed to take it> --seq <release seq> --expires-days <days> \
-  --key ~/agrisync-keys/release_k1.pem --out ~/release-<version>/
+  --key ~/agrisync-keys/release_k1.pem \
+  --header <firmware worktree>/firmware/synthetic_wifi/src/keys_pub.h --out ~/release-<version>/
 ```
 
-`--key-id k1|k2` is optional (default `k1`; it must name the key you pass: `release_k1.pem` is `k1`, `release_k2.pem` is `k2`). `--out` must not exist or must be empty. What you should see: `signed <version>: sha256 <16 hex>... -> <folder>`; the folder holds `image.bin`, `manifest.kv`, `manifest.sig`, `firmware.elf` and `release.json`. Copy the whole folder to a **scratch folder** on the Pi (`scp -r`), then on the Pi:
+`--header` must be the `keys_pub.h` that was flashed into the box. The script refuses the key unless its public half equals `RELEASE_PUB_K1` (or `K2`) in that file, so a release the box would reject is never written. It also refuses to run without `--header` (or `--pub`, for test keys only). `--key-id k1|k2` is optional (default `k1`; it must name the key you pass: `release_k1.pem` is `k1`, `release_k2.pem` is `k2`). `--out` must not exist or must be empty. What you should see: `signed <version>: sha256 <16 hex>... -> <folder>`; the folder holds `image.bin`, `manifest.kv`, `manifest.sig`, `firmware.elf` and `release.json`. Copy the whole folder to a **scratch folder** on the Pi (`scp -r`), then on the Pi:
 
 ```bash
 cd "$APP"
