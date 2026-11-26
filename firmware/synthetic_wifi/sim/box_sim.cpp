@@ -12,7 +12,7 @@
  * Usage: box_sim --base http://127.0.0.1:PORT --key-file hmac.txt --settings-pub P --release-pub P
  *                --state-dir DIR --scenario NAME [--device ID] [--no-ctl]
  *        box_sim --vectors DIR/1.7        (agree/disagree against the protocol vectors, no server)
- * Scenarios: steady outage settings ota ota_bad resend crash soak
+ * Scenarios: steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image resend crash soak
  * Exit 0 only when every assertion held and the server's ack_through equals the last allocated seq.
  */
 #define OTA_HOST_TEST 1
@@ -217,6 +217,7 @@ static void bootBox(int resetCode, const DumpSummary *dump, bool dumpPresent) {
   }
   trialBegin(FW);
   { Preferences p; g_okPending = mlOkPendLoad(p, FW); }
+  g_wasTrial = trialActive();   // as commsTask does at its start: the trial passing later sets ok-pending
   bool pv = g_ota.state[g_ota.running] == ESP_OTA_IMG_PENDING_VERIFY;
   crashApply(crashDecide(resetCode, pv, g_crumb, dumpPresent, dump));
 }
@@ -591,6 +592,7 @@ static void runUntil(uint64_t endWall, const std::function<bool()> &stop = nullp
     if (g_nextComms <= g_wallMs) {
       uint32_t dl = commsCycle();
       g_nextComms = g_wallMs + dl;
+      if (g_ota.rebootRequested) g_rebootReq = true;      // esp_ota_mark_app_invalid_rollback_and_reboot succeeded
       if (g_rebootReq) {
         g_rebootReq = false;
         g_st.reboots++;
@@ -608,7 +610,8 @@ static void runUntil(uint64_t endWall, const std::function<bool()> &stop = nullp
 // ================================================================== mock helpers
 struct Srv {
   bool ok = false;
-  int64_t ack = -1, lost = 0, stored = 0, chunkGets = 0, setSeq = 0, quarantined = 0;
+  int64_t ack = -1, lost = 0, stored = 0, chunkGets = 0, setSeq = 0, quarantined = 0, setApplied = 0;
+  std::string otaLog;     // every ota_state the server saw change, space separated
 };
 static Srv srvState() {
   Srv s;
@@ -621,6 +624,8 @@ static Srv srvState() {
   f["stored"] = true;
   f["quarantined"] = true;
   f["chunk_gets"] = true;
+  f["ota_log"] = true;
+  f["last"]["set_seq"] = true;
   JsonDocument d;
   std::string t = ctlCall("/_state");
   if (deserializeJson(d, t, DeserializationOption::Filter(filter))) return s;
@@ -633,9 +638,13 @@ static Srv srvState() {
   s.quarantined = dv["quarantined"].is<JsonArray>() ? (long long)dv["quarantined"].size() : (long long)(dv["quarantined"] | 0);
   s.chunkGets = dv["chunk_gets"]["count"] | 0;
   s.setSeq = d["settings_seq"] | 0;
+  s.setApplied = dv["last"]["set_seq"] | 0;
+  for (JsonVariant e : dv["ota_log"].as<JsonArray>()) { s.otaLog += e[1] | "?"; s.otaLog += ' '; }
   return s;
 }
 static void fault(const std::string &m) { ctlCall("/_fault?mode=" + m); }
+static void ctlRelease(const char *v) { ctlCall(std::string("/_release?v=") + v); }
+static bool otaLogHas(const char *w) { return srvState().otaLog.find(w) != std::string::npos; }
 static long ctlSettings(const std::string &q) {
   std::string t = ctlCall("/_settings?" + q);
   JsonDocument d;
@@ -646,7 +655,7 @@ static long ctlSettings(const std::string &q) {
 /* Fault-free, no new samples: run comms until the server holds everything the box allocated. */
 static bool drain(uint64_t maxMs = 6 * H) {
   g_net = SimNet(g_net);
-  g_net.linkDown = g_net.dns = g_net.denied = g_net.noNtp = false;
+  g_net.linkDown = g_net.dns = g_net.denied = g_net.noNtp = g_net.chunkFlip = g_net.chunkTrunc = false;
   fault("ok");
   g_sampling = false;
   g_nextComms = g_wallMs;
@@ -812,6 +821,7 @@ static void otaChecks() {
   CHECK(!strcmp(FW, "1.7.1") && g_ota.running == 1, "running 1.7.1 from the other slot", "fw=%s slot=%d", FW, g_ota.running);
   CHECK(g_ota.markValidCalls >= 1 && g_ota.state[g_ota.running] == ESP_OTA_IMG_VALID, "trial passed: marked valid", "calls=%d", g_ota.markValidCalls);
   CHECK(!g_okPending, "ok:1.7.1 reported and acked");
+  if (g_net.useCtl) CHECK(otaLogHas("ok:1.7.1"), "the server saw ota_state ok:1.7.1, log=%s", srvState().otaLog.c_str());
   CHECK(!trialActive(), "trial over");
   if (g_net.useCtl) CHECK(s.chunkGets > 0, "image downloaded in chunks", "chunk_gets=%lld", (long long)s.chunkGets);
 }
@@ -864,6 +874,199 @@ static int scnOtaBad() {
   snprintf(x, sizeof x, "badsig=%ld expired=%ld hw=%ld notnewer=%ld below=%ld", g_st.verdict[MAN_BADSIG], g_st.verdict[MAN_EXPIRED], g_st.verdict[MAN_WRONG_HW], g_st.verdict[MAN_NOT_NEWER], g_st.verdict[MAN_BELOW_FLOOR]);
   report("ota_bad", x);
   writeResult("ota_bad", "");
+  return g_fails;
+}
+
+
+// ---------------------------------------------------------------- the OTA path, end to end
+
+/* The box as shipped has ota_enabled=0. An offered manifest is then not acted on; only a signed setting turns
+   it on (a badly signed one does not); then the same offer runs through to markValid and ok:<ver>. */
+static int scnOtaEnable() {
+  freshBox(0);
+  startMock();
+  ctlRelease("1.7.1");
+  CHECK(g_set.ota_enabled == 0 && g_set.seq == 0, "a fresh box ships with ota_enabled=0", "ota=%d", (int)g_set.ota_enabled);
+  long s0 = ctlSettings("ota_enabled=0");
+  runUntil(g_wallMs + 2 * H);
+  CHECK(g_net.useCtl ? (s0 > 0 && g_set.seq == (uint32_t)s0) : true, "the signed settings (ota_enabled=0) were applied", "seq=%lu srv=%ld", (unsigned long)g_set.seq, s0);
+  CHECK(g_st.otaOffers > 0, "the manifest was offered to the box", "offers=%ld", g_st.otaOffers);
+  {
+    ManVerdict mv = MAN_OK;
+    OtaStart st = otaStartWith(g_set, g_otaBody, g_otaSig, FW, (uint32_t)simEpoch(), millis(), OTA_SLOT_BYTES, g_pubRel, g_pubRel, &mv);
+    CHECK(st == OTA_START_DISABLED, "the engine itself refuses the offered manifest while ota_enabled=0", "start=%d", (int)st);
+  }
+  CHECK(g_st.otaStarted == 0 && !otaJob.active, "nothing started");
+  CHECK(!g_ota.bootable[1] && g_ota.state[1] == ESP_OTA_IMG_UNDEFINED && g_ota.version[1].empty(), "slot 1 untouched");
+  CHECK(g_st.reboots == 0 && !strcmp(FW, "1.7.0"), "still 1.7.0, no reboot");
+  Srv a = srvState();
+  if (g_net.useCtl) CHECK(a.chunkGets == 0, "no chunk GET", "chunk_gets=%lld", (long long)a.chunkGets);
+  // enabling settings with a bad signature
+  fault("badsig_settings");
+  long s1 = ctlSettings("ota_enabled=1");
+  long bb = g_st.setVerdict[SET_BADSIG];
+  runUntil(g_wallMs + 90 * 60 * 1000ull);
+  CHECK(g_st.setVerdict[SET_BADSIG] > bb, "the badly signed enabling setting was refused", "badsig=%ld", g_st.setVerdict[SET_BADSIG]);
+  BoxSettings re;
+  settingsLoad(re);
+  CHECK(g_set.ota_enabled == 0 && re.ota_enabled == 0 && g_set.seq == (uint32_t)s0, "OTA stays off, also after a reload");
+  CHECK(g_st.otaStarted == 0 && !g_ota.bootable[1] && g_st.reboots == 0, "and still nothing started");
+  if (g_net.useCtl) CHECK(srvState().chunkGets == 0, "still no chunk GET");
+  // the genuine enabling setting
+  fault("ok");
+  runUntil(g_wallMs + 90 * 60 * 1000ull, [&] { return g_set.seq == (uint32_t)s1; });
+  CHECK(g_set.seq == (uint32_t)s1 && g_set.ota_enabled == 1, "the signed enabling setting applied", "seq=%lu srv=%ld", (unsigned long)g_set.seq, s1);
+  if (g_net.useCtl) {
+    runUntil(g_wallMs + H, [&] { return srvState().setApplied == s1; });
+    CHECK(srvState().setApplied == s1 && s1 > s0, "the server sees settings_applied_seq advance", "applied=%lld", (long long)srvState().setApplied);
+  }
+  bool done = runOtaToEnd(5 * H);
+  CHECK(done, "then the same offer ran end to end: install, reboot, trial, markValid, ok:1.7.1", "reboots=%ld", g_st.reboots);
+  otaChecks();
+  if (g_net.useCtl) CHECK(otaLogHas("ok:1.7.1"), "the server logged ok:1.7.1, log=%s", srvState().otaLog.c_str());
+  CHECK(g_ota.bytes[1].size() > 512, "the image is in slot 1");
+  runUntil(g_wallMs + H);
+  finalChecks();
+  report("ota_enable", "");
+  writeResult("ota_enable", "");
+  return g_fails;
+}
+
+/* The image is good, the new firmware fails its trial. Two ways: the link works but nothing is acked (a proven bad
+   image: rolled_back, the version is never taken again), and no link at all for the 4 h cap (unproven: fail:fetch,
+   not blamed, tried once more, and the second time it is blamed). */
+static void resignRelease() { Preferences p; if (p.begin("ps17", false)) { p.putUInt("man_seq", 0); p.end(); } }
+
+static int scnOtaRollback() {
+  freshBox(0);
+  g_ota.state[0] = ESP_OTA_IMG_VALID;   // a box that has taken an OTA before: its other slot is a validated image
+  startMock();
+  ctlRelease("1.7.1");
+  runUntil(g_wallMs + 30 * H, [] { return g_st.reboots >= 1; });   // the offer window is 09:00-16:00 only
+  CHECK(g_st.reboots == 1 && g_ota.running == 1 && trialActive(), "1.7.1 installed and on trial", "reboots=%ld", g_st.reboots);
+  if (g_net.useCtl) fault("500"); else g_net.denied = false;
+  runUntil(g_wallMs + 3 * H, [] { return g_st.reboots >= 2; });
+  CHECK(g_st.reboots == 2 && g_ota.running == 0 && !strcmp(FW, "1.7.0"), "the trial failed: back on slot 0, 1.7.0", "reboots=%ld fw=%s", g_st.reboots, FW);
+  CHECK(g_ota.rollbackCalls == 1 && g_ota.markValidCalls == 0 && g_ota.state[1] == ESP_OTA_IMG_INVALID, "rolled back by the rollback call, never marked valid", "rb=%d mv=%d", g_ota.rollbackCalls, g_ota.markValidCalls);
+  { char bad[16]; CHECK(otaBadVersion(bad, sizeof bad) && !strcmp(bad, "1.7.1"), "1.7.1 recorded bad"); }
+  fault("ok");
+  runUntil(g_wallMs + 3 * H, [] { return otaLogHas("rolled_back:1.7.1") && !g_otaPub[0]; });
+  CHECK(otaLogHas("rolled_back:1.7.1") && !g_otaPub[0], "rolled_back:1.7.1 reported and acked");
+  long g0 = srvState().chunkGets;
+  runUntil(g_wallMs + 12 * H);
+  /* The installed manifest is also refused as a replay (its seq is now the floor), so the engine's bad-version guard
+     is only reached by a re-signed release: the server publishing 1.7.1 again with a higher seq, stood in for by
+     taking the floor back. */
+  resignRelease();
+  long bad0 = g_st.startRes[OTA_START_BAD];
+  runUntil(g_wallMs + 12 * H);
+  CHECK(g_st.startRes[OTA_START_BAD] > bad0, "a re-signed 1.7.1 is refused as recorded bad on every offer", "bad %ld -> %ld", bad0, g_st.startRes[OTA_START_BAD]);
+  CHECK(srvState().chunkGets == g0, "and never downloaded again", "chunk_gets %lld -> %lld", (long long)g0, (long long)srvState().chunkGets);
+  CHECK(g_st.reboots == 2 && g_ota.running == 0, "no further reboot or install");
+  ctlRelease("1.7.3");
+  runUntil(g_wallMs + 12 * H, [] { return !strcmp(FW, "1.7.3") && !trialActive() && !g_okPending && !g_otaPub[0]; });
+  CHECK(!strcmp(FW, "1.7.3") && g_ota.markValidCalls == 1 && otaLogHas("ok:1.7.3"), "a strictly higher release is still taken, passes and reports ok:1.7.3", "fw=%s", FW);
+  runUntil(g_wallMs + H);
+  finalChecks();
+
+  // unproven: the link never came up
+  freshBox(0);
+  g_ota.state[0] = ESP_OTA_IMG_VALID;   // a box that has taken an OTA before: its other slot is a validated image
+  startMock();
+  ctlRelease("1.7.1");
+  runUntil(g_wallMs + 30 * H, [] { return g_st.reboots >= 1; });   // the offer window is 09:00-16:00 only
+  g_net.linkDown = true;
+  runUntil(g_wallMs + 6 * H, [] { return g_st.reboots >= 2; });
+  CHECK(g_st.reboots == 2 && g_ota.running == 0 && !strcmp(FW, "1.7.0"), "no link for the 4 h cap: back on 1.7.0", "reboots=%ld", g_st.reboots);
+  g_net.linkDown = false;
+  runUntil(g_wallMs + 4 * H, [] { return otaLogHas("fail:fetch:1.7.1") && !g_otaPub[0]; });
+  CHECK(otaLogHas("fail:fetch:1.7.1") && !otaLogHas("rolled_back"), "reported as fail:fetch:1.7.1 (unproven), not rolled_back");
+  { char bad[16]; CHECK(!otaBadVersion(bad, sizeof bad), "the first unproven rollback does not blame the version"); }
+  resignRelease();   // a release withdrawn for a fault is re-signed with a higher seq
+  runUntil(g_wallMs + 30 * H, [] { return g_st.reboots >= 3; });
+  CHECK(g_st.reboots == 3 && g_ota.running == 1, "offered again, installed again: reboots=%ld running=%d state=%d", g_st.reboots, g_ota.running, (int)g_ota.state[1]);
+  g_net.linkDown = true;
+  runUntil(g_wallMs + 6 * H, [] { return g_st.reboots >= 4; });
+  g_net.linkDown = false;
+  CHECK(g_st.reboots == 4 && g_ota.running == 0, "unproven a second time: back on 1.7.0", "reboots=%ld", g_st.reboots);
+  runUntil(g_wallMs + 4 * H, [] { return otaLogHas("rolled_back:1.7.1") && !g_otaPub[0]; });
+  CHECK(otaLogHas("rolled_back:1.7.1"), "the second one is blamed: rolled_back:1.7.1");
+  { char bad[16]; CHECK(otaBadVersion(bad, sizeof bad) && !strcmp(bad, "1.7.1"), "1.7.1 now recorded bad"); }
+  long g1 = srvState().chunkGets;
+  resignRelease();
+  runUntil(g_wallMs + 12 * H);
+  CHECK(srvState().chunkGets == g1 && g_st.reboots == 4, "the download-trial-rollback loop stops there");
+  finalChecks();
+
+  // a box flashed over the cable and never OTA'd has no validated image to go back to: the IDF refuses the
+  // rollback call (ESP_ERR_OTA_ROLLBACK_FAILED) and trial.h then keeps the image, marks it valid, and still blames and reports it
+  freshBox(0);
+  startMock();
+  ctlRelease("1.7.1");
+  runUntil(g_wallMs + 30 * H, [] { return g_st.reboots >= 1; });   // the offer window is 09:00-16:00 only
+  fault("500");
+  runUntil(g_wallMs + 3 * H, [] { return g_ota.rollbackCalls >= 1; });
+  fault("ok");
+  CHECK(g_ota.rollbackCalls == 1 && g_st.reboots == 1 && g_ota.running == 1 && !strcmp(FW, "1.7.1"), "first OTA on a serial-flashed box: the rollback call is refused, the box stays on 1.7.1: calls=%d reboots=%ld running=%d fw=%s", g_ota.rollbackCalls, g_st.reboots, g_ota.running, FW);
+  runUntil(g_wallMs + H, [] { return g_ota.markValidCalls >= 1; });
+  CHECK(g_ota.markValidCalls >= 1 && g_ota.state[1] == ESP_OTA_IMG_VALID, "it is then marked valid, not left to strand on a reset");
+  { char bad[16]; CHECK(otaBadVersion(bad, sizeof bad) && !strcmp(bad, "1.7.1"), "1.7.1 is still recorded bad"); }
+  runUntil(g_wallMs + 3 * H, [] { return otaLogHas("rolled_back:1.7.1") && !g_otaPub[0]; });
+  CHECK(otaLogHas("rolled_back:1.7.1") && !g_otaPub[0], "rolled_back:1.7.1 is still reported and acked");
+  long g2 = srvState().chunkGets;
+  runUntil(g_wallMs + 12 * H);
+  CHECK(srvState().chunkGets == g2 && g_st.reboots == 1, "no further download or reboot");
+  char x[64];
+  snprintf(x, sizeof x, "reboots=%ld", g_st.reboots);
+  report("ota_rollback", x);
+  writeResult("ota_rollback", "");
+  return g_fails;
+}
+
+/* A valid manifest and a bad image: the box checks before it installs. Each case ends with nothing bootable, 1.7.0
+   still running, readings still acked, the exact fail:<stage>:<ver> at the server, and the version not tried
+   for ever. A higher good release is then taken. */
+static void badImageCase(const char *name, const char *rel, const char *want, const std::function<void(bool)> &inject) {
+  printf("  -- %s\n", name);
+  freshBox(0);
+  startMock();
+  ctlRelease(rel);
+  inject(true);
+  runUntil(g_wallMs + 8 * H, [&] { return g_net.useCtl ? otaLogHas(want) : g_otaPub[0] && strstr(g_otaPub, want); });
+  CHECK(g_net.useCtl ? otaLogHas(want) : (bool)strstr(g_otaPub, want), "the exact report", "want=%s", want);
+  CHECK(!g_ota.bootable[1] && g_ota.state[1] == ESP_OTA_IMG_UNDEFINED && g_ota.version[1].empty(), "nothing bootable in slot 1");
+  CHECK(g_st.reboots == 0 && g_ota.markValidCalls == 0 && !strcmp(FW, "1.7.0"), "still running 1.7.0");
+  Srv a = srvState();
+  uint32_t seqA = g_lastSeq;
+  long bad0 = g_st.startRes[OTA_START_BAD];
+  runUntil(g_wallMs + 8 * H);
+  Srv b = srvState();
+  if (g_net.useCtl) CHECK(b.ack > a.ack, "readings kept being acked meanwhile", "ack %lld -> %lld", (long long)a.ack, (long long)b.ack);
+  CHECK(g_lastSeq > seqA, "and kept being taken");
+  // the failure caps run on a backoff of 15 min doubling to 6 h: give it days, with the fault still on
+  runUntil(g_wallMs + 96 * H, [&] { return g_st.startRes[OTA_START_BAD] > bad0; });
+  inject(false);
+  long c1 = srvState().chunkGets;
+  runUntil(g_wallMs + 12 * H);
+  CHECK(g_st.startRes[OTA_START_BAD] > bad0, "the version is recorded bad and refused on every offer: bad %ld -> %ld, res ok=%ld dis=%ld busy=%ld back=%ld ref=%ld", bad0, g_st.startRes[OTA_START_BAD], g_st.startRes[0], g_st.startRes[1], g_st.startRes[2], g_st.startRes[3], g_st.startRes[4]);
+  CHECK(srvState().chunkGets == c1, "so it is not downloaded again", "chunk_gets %lld -> %lld", (long long)c1, (long long)srvState().chunkGets);
+  CHECK(!g_ota.bootable[1] && g_st.reboots == 0 && !strcmp(FW, "1.7.0"), "still 1.7.0 with nothing installed");
+  ctlRelease("1.7.3");
+  runUntil(g_wallMs + 14 * H, [] { return !strcmp(FW, "1.7.3") && !trialActive() && !g_okPending && !g_otaPub[0]; });
+  CHECK(!strcmp(FW, "1.7.3") && g_ota.markValidCalls == 1, "a higher good release then installs and passes", "fw=%s", FW);
+  finalChecks();
+}
+
+static int scnOtaBadImage() {
+  badImageCase("sha mismatch: one byte of a chunk flipped", "1.7.1", "fail:sha:1.7.1", [](bool on) {
+    if (g_net.useCtl) fault(on ? "bad_image" : "ok"); else g_net.chunkFlip = on;
+  });
+  badImageCase("bad image signature, valid manifest and sha", "1.7.2", "fail:sig:1.7.2", [](bool) {});
+  badImageCase("short chunks: the link drops mid download", "1.7.1", "fail:chunk:1.7.1", [](bool on) { g_net.chunkTrunc = on; });
+  char x[64];
+  snprintf(x, sizeof x, "reboots=%ld", g_st.reboots);
+  report("ota_bad_image", x);
+  writeResult("ota_bad_image", "");
   return g_fails;
 }
 
@@ -1099,6 +1302,9 @@ int main(int argc, char **argv) {
   else if (scn == "settings") rc = scnSettings();
   else if (scn == "ota") rc = scnOta();
   else if (scn == "ota_bad") rc = scnOtaBad();
+  else if (scn == "ota_enable") rc = scnOtaEnable();
+  else if (scn == "ota_rollback") rc = scnOtaRollback();
+  else if (scn == "ota_bad_image") rc = scnOtaBadImage();
   else if (scn == "resend") rc = scnResend();
   else if (scn == "crash") rc = scnCrash();
   else if (scn == "soak") rc = scnSoak();

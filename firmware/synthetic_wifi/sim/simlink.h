@@ -22,6 +22,8 @@ struct SimNet {
   bool dns = false;          // every request ends MODEM_EDNS
   bool denied = false;       // every request ends MODEM_EFAIL, nothing sent
   bool noNtp = false;        // syncTime() returns 0 (the clock then comes from a reply's Date)
+  bool chunkFlip = false;    // a firmware chunk arrives with its first byte changed (a bad image, whichever server)
+  bool chunkTrunc = false;   // a firmware chunk arrives cut short (the link dropped mid-reply)
   bool useCtl = true;        // set the mock's clock through /_time
   std::string base;          // "http://127.0.0.1:port"
   long reqs = 0;             // requests that reached the wire (not ctl)
@@ -156,6 +158,10 @@ private:
     strncpy(_lastDate, o.date.c_str(), sizeof _lastDate - 1);
     _lastDate[sizeof _lastDate - 1] = 0;
     noteDate(st);
+    if (st == 200 && strstr(url, "/api/v1/firmware/chunk") && !o.body.empty()) {
+      if (g_net.chunkFlip) o.body[0] = o.body[0] == 'A' ? 'B' : 'A';
+      if (g_net.chunkTrunc) o.body.resize(o.body.size() / 2 & ~3u);
+    }
     if (out && cap) {
       if (o.body.size() >= cap) {
         if (!(keep2xx && st >= 200 && st < 300)) return MODEM_EBIG;

@@ -76,12 +76,10 @@ mock)
     "$PY" -I "$TOOLS/keys.py" gen --out "$K" --settings >/dev/null
     for k in release_k1 release_k2; do openssl ec -in "$K/$k.pem" -pubout -out "$K/$k.pub.pem" 2>/dev/null; done
     openssl rand -hex 32 | tr -d '\n' >"$K/hmac.txt"
-    "$PY" -I -c 'import os,sys;open(sys.argv[1],"wb").write(b"\xe9"+os.urandom(9000))' "$SCRATCH/fw.bin"
-    "$PY" -I "$TOOLS/sign_release.py" "$SCRATCH/fw.bin" --version 1.7.1 --min 1.7.0 --seq 1 \
-      --expires-days 400 --key "$K/release_k1.pem" --out "$SCRATCH/dist" --no-env-check --now 1794974400 >/dev/null
+    "$PY" -I "$HERE/mkdist.py" --tools "$TOOLS" --keys "$K" --out "$SCRATCH/dist" >/dev/null
   fi
   DEV=esp32-smoke-01
-  SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad resend crash soak"}
+  SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image resend crash soak"}
   fails=0
   for scn in $SCN; do
     PORT=$(freeport)
@@ -89,6 +87,8 @@ mock)
     otaargs=()
     case "$scn" in
       ota|ota_bad) otaargs=(--manifest "$SCRATCH/dist/manifest-1.7.1.txt" --image "$SCRATCH/dist/firmware-1.7.1.signed.bin" --ota-key k1) ;;
+      # these load their releases themselves, through /_release?v=, from --dist
+      ota_enable|ota_rollback|ota_bad_image) otaargs=(--dist "$SCRATCH/dist" --ota-key k1) ;;
     esac
     "$PY" -I "$TOOLS/mock_server.py" --port "$PORT" --device "$DEV=$(cat "$K/hmac.txt")" \
       --settings-key "$K/settings_priv.pem" --release-key "$K/release_k1.pem" \
