@@ -1148,3 +1148,248 @@ def test_none_in_a_non_nullable_field_is_quarantined(c, field):
     if field in ("device_id", "seq"):
         return                                       # no device / no seq: 401 or quarantined as no_seq
     assert st == 200 and j["stored"] == 0 and j["quarantined"] == 1, field
+
+
+# =====================================================================================
+# Bench controls: --dist/_release, _state views, --log, downgrade/replay/stale fault modes
+# =====================================================================================
+def _kv(body):
+    return dict(p.split("=", 1) for p in body.split(";"))
+
+
+@pytest.fixture
+def bench(tmp_path):
+    """A mock with generated keys, a dist/ holding signed 1.7.1 and 1.7.2, and --dist set."""
+    rel_key, rel_path = make_key(tmp_path, "rel.pem")
+    set_key, _ = make_key(tmp_path, "set.pem")
+    for ver, seq, n in (("1.7.1", "7", 3000), ("1.7.2", "8", 3500)):
+        rc, out = run_sign(tmp_path, image=fake_image(n), key_path=rel_path, version=ver,
+                           extra=("--seq", seq))
+        assert rc == 0
+    with mock_server.MockServer({DEV: KEY}, now=NOW, settings_key=set_key, release_key=rel_key,
+                                dist=out, slow_seconds=0.3, log=True) as srv:
+        srv.rel_key, srv.set_key, srv.dist = rel_key, set_key, out
+        yield srv
+
+
+def _chunk(c, v="1.7.1", off=0, device=DEV):
+    return c.get(f"/api/v1/firmware/chunk?v={v}&off={off}&len=512&device={device}")
+
+
+def test_release_route_loads_swaps_and_withdraws_keeping_acks(bench):
+    c = Client(bench)
+    assert c.batch([1, 2, 3])[0] == 200
+    st, _, data = c.raw("GET", "/_release?v=1.7.1")
+    j = json.loads(data)
+    assert st == 200 and j["release"] == "1.7.1" and j["seq"] == 7
+    assert j["sha256"] == _kv((bench.dist / "manifest-1.7.1.txt").read_text().split("\n")[0])["sha256"]
+    assert c.state()["release"] == {"fw": "1.7.1", "seq": 7}
+    assert "ota" in c.batch([4])[1]
+    j = json.loads(c.raw("GET", "/_release?v=1.7.2")[2])
+    assert j["release"] == "1.7.2" and j["seq"] == 8
+    assert _chunk(c, "1.7.2")[0] == 200 and _chunk(c, "1.7.1")[0] == 404
+    assert c.state()["devices"][DEV]["ack_through"] == 4            # nothing forgotten
+    assert json.loads(c.raw("GET", "/_release?v=none")[2]) == {"release": None, "seq": None, "sha256": None}
+    assert c.state()["release"] is None
+    assert "ota" not in c.batch([5])[1]
+    assert c.state()["devices"][DEV]["ack_through"] == 5
+
+
+@pytest.mark.parametrize("v", ["../x", "1.7", "1.7.1.2", "1.7.1/../../x", "..%2Fx", "%31.7.1%0a",
+                               "12345.0.0", "1.7.x", "", "%D9%A1.7.1"])
+def test_release_route_refuses_bad_versions_and_keeps_the_old_release(bench, v):
+    c = Client(bench)
+    assert c.raw("GET", "/_release?v=1.7.1")[0] == 200
+    assert c.raw("GET", f"/_release?v={v}")[0] == 400
+    assert c.state()["release"] == {"fw": "1.7.1", "seq": 7}
+
+
+def test_release_route_missing_file_and_missing_param_keep_old(bench):
+    c = Client(bench)
+    c.raw("GET", "/_release?v=1.7.1")
+    assert c.raw("GET", "/_release?v=1.7.9")[0] == 400
+    assert c.raw("GET", "/_release")[0] == 400
+    (bench.dist / "firmware-1.7.2.signed.bin").unlink()               # manifest alone is not enough
+    assert c.raw("GET", "/_release?v=1.7.2")[0] == 400
+    assert c.state()["release"]["fw"] == "1.7.1"
+
+
+def test_release_route_without_dist_is_400(mock):
+    c = Client(mock)
+    assert c.raw("GET", "/_release?v=1.7.1")[0] == 400
+    assert c.raw("GET", "/_release?v=none")[0] == 400
+
+
+def test_state_release_is_null_without_one(c):
+    assert c.state()["release"] is None
+
+
+def test_cli_dist_and_manifest_image_both_work(tmp_path, bench):
+    dk = tmp_path / "dk.json"
+    dk.write_text(json.dumps({DEV: {"epoch": 1, "key_hex": KEY.hex()}}))
+    for extra in (["--dist", str(bench.dist)],
+                  ["--manifest", str(bench.dist / "manifest-1.7.1.txt"),
+                   "--image", str(bench.dist / "firmware-1.7.1.signed.bin")]):
+        p = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "mock_server.py"), "--port", "0",
+                              "--device-keys", str(dk), "--now", str(NOW), *extra],
+                             stdout=subprocess.PIPE, text=True)
+        try:
+            m = re.search(r"http://127.0.0.1:(\d+)", p.stdout.readline())
+            cl = Client(type("S", (), {"port": int(m.group(1))}))
+            if "--dist" in extra:
+                assert cl.state()["release"] is None
+                assert cl.raw("GET", "/_release?v=1.7.2")[0] == 200
+            else:
+                assert cl.state()["release"]["fw"] == "1.7.1"
+        finally:
+            p.terminate()
+            p.wait(5)
+
+
+def test_state_last_and_ota_log_follow_batches(c):
+    mk = lambda s, **kw: reading(s, **kw)
+    rs = [mk(1, ota_state="idle", boot=3, up_s=10), mk(2, ota_state="idle"), mk(3, ota_state="downloading"),
+          mk(4, ota_state="downloading", crash={"pc": "0x4"}, reset="panic", sens={"a": 1},
+             set_seq=2, modem_steps={"x": 1}, power_state=1, battery_v=3.9, up_s=77)]
+    assert c.batch(body=json.dumps(rs))[0] == 200
+    d = c.state()["devices"][DEV]
+    assert d["ota_log"] == [[1, "idle"], [3, "downloading"]]
+    last = d["last"]
+    assert last["seq"] == 4 and last["crash"] == {"pc": "0x4"} and last["reset"] == "panic"
+    assert last["sens"] == {"a": 1} and last["set_seq"] == 2 and last["modem_steps"] == {"x": 1}
+    assert last["power_state"] == 1 and last["battery_v"] == 3.9 and last["up_s"] == 77
+    assert last["firmware"] == "1.7.0" and last["boot"] == 7 and last["ota_state"] == "downloading"
+    assert "tq" not in last
+    # a later batch, out of order: the highest seq still wins; ota_log only grows on a change
+    assert c.batch(body=json.dumps([mk(6, ota_state="idle"), mk(5, ota_state="idle")]))[0] == 200
+    d = c.state()["devices"][DEV]
+    assert d["last"]["seq"] == 6 and d["ota_log"][-1] == [5, "idle"] and len(d["ota_log"]) == 3
+    # a duplicate stores nothing and logs nothing
+    c.batch(body=json.dumps([mk(6, ota_state="idle")]))
+    assert len(c.state()["devices"][DEV]["ota_log"]) == 3
+
+
+def test_state_last_omits_absent_fields_and_ota_log_keeps_200(c):
+    c.batch([1])
+    assert c.state()["devices"][DEV]["last"] == {"seq": 1, "firmware": "1.7.0", "boot": 7, "set_seq": 0}
+    assert c.state()["devices"][DEV]["ota_log"] == []
+    rs = [reading(s, ota_state=f"s{s}") for s in range(1, 31)]
+    for i in range(0, 30, 10):
+        c.batch(body=json.dumps(rs[i:i + 10]))
+    # push well past 200 changes
+    seq = 31
+    for _ in range(9):
+        c.batch(body=json.dumps([reading(seq + i, ota_state=f"s{seq + i}") for i in range(30)]))
+        seq += 30
+    log = c.state()["devices"][DEV]["ota_log"]
+    assert len(log) == 200 and log[-1][0] == seq - 1
+
+
+def test_chunk_gets_counts_good_signed_gets_per_device_and_version(bench):
+    c = Client(bench)
+    c.raw("GET", "/_release?v=1.7.1")
+    c.batch([1])
+    assert c.state()["devices"][DEV]["chunk_gets"] == {"count": 0, "last_off": None, "versions": {}}
+    assert _chunk(c, off=0)[0] == 200 and _chunk(c, off=512)[0] == 200
+    assert c.get(f"/api/v1/firmware/chunk?v=1.7.1&off=0&len=512&device={DEV}", sig="1." + "0" * 64)[0] == 401
+    assert _chunk(c, "1.7.9", 1024)[0] == 404                      # not served: not counted
+    assert c.get(f"/api/v1/firmware/chunk?v=1.7.1&off=1024&len=512&device={DEV}", ts=NOW - 5000)[0] == 401
+    assert c.state()["devices"][DEV]["chunk_gets"] == {"count": 2, "last_off": 512, "versions": {"1.7.1": 2}}
+    c.raw("GET", "/_release?v=1.7.2")
+    assert _chunk(c, "1.7.2", 0)[0] == 200
+    g = c.state()["devices"][DEV]["chunk_gets"]
+    assert g == {"count": 3, "last_off": 0, "versions": {"1.7.1": 2, "1.7.2": 1}}
+
+
+def test_log_prints_a_line_per_request_and_never_the_signature(bench, capfd):
+    c = Client(bench)
+    c.raw("GET", "/_release?v=1.7.1")
+    capfd.readouterr()
+    body = body_of([1])
+    sig = hmac_sig(KEY, NOW, body.encode())
+    c.post(BATCH, body, sig=sig)
+    path = f"/api/v1/firmware/chunk?v=1.7.1&off=512&len=512&device={DEV}"
+    chunk_sig = hmac_sig(KEY, NOW, path.encode())
+    c.get(path, sig=chunk_sig)
+    c.raw("GET", "/_state?secret=zzz")
+    out = capfd.readouterr().out
+    assert out.count("\n") == 3
+    lines = out.splitlines()
+    assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\S* 127\.0\.0\.1 POST /api/v1/sensors/readings/batch 200 "
+                    + DEV + "$", lines[0])
+    assert lines[1].endswith(f"GET /api/v1/firmware/chunk?v=1.7.1&off=512 200 {DEV}")
+    assert "len=" not in lines[1] and "device=" not in lines[1]
+    assert "/_state" in lines[2] and "zzz" not in out
+    for secret in (sig, chunk_sig, sig.split(".")[1], KEY.hex(), body):
+        assert secret not in out
+
+
+def test_log_is_off_by_default(mock, capfd):
+    Client(mock).batch([1])
+    assert capfd.readouterr().out == ""
+
+
+def _offer_state(c, **kw):
+    return c.batch(body=json.dumps([reading(kw.pop("seq", 1), **kw)]))[1]
+
+
+def test_downgrade_manifest_is_validly_signed_one_patch_below_running(bench):
+    c = Client(bench)
+    c.raw("GET", "/_release?v=1.7.2")
+    c.fault("downgrade_manifest")
+    o = _offer_state(c, firmware="1.7.1")["ota"]
+    assert _kv(o["body"])["fw"] == "1.7.0" and _verify(bench.rel_key, o["body"], o["sig"])
+    assert _kv(o["body"])["seq"] == "8" and _kv(o["body"])["size"] == "4012"
+    # the gate is bypassed: running == release and running > release still get the offer
+    assert _kv(_offer_state(c, seq=2, firmware="1.7.2")["ota"]["body"])["fw"] == "1.7.1"
+    assert _kv(_offer_state(c, seq=3, firmware="1.9.4")["ota"]["body"])["fw"] == "1.9.3"
+    # floor at x.y.0
+    assert _kv(_offer_state(c, seq=4, firmware="1.7.0")["ota"]["body"])["fw"] == "1.7.0"
+    # no release: no offer
+    c.raw("GET", "/_release?v=none")
+    assert "ota" not in _offer_state(c, seq=6, firmware="1.7.1")
+
+
+def test_other_modes_still_do_not_offer_to_a_box_that_is_not_older(bench):
+    c = Client(bench)
+    assert "ota" not in _offer_state(c, firmware="1.7.1")
+    c.fault("replay_manifest")
+    assert "ota" not in _offer_state(c, seq=2, firmware="1.7.1")
+
+
+def test_replay_settings_reoffers_the_last_applied_body_and_sig(bench):
+    c = Client(bench)
+    first = _offer_state(c, set_seq=0)["settings"]
+    assert first["seq"] == 1
+    c.raw("GET", "/_settings?i=60")
+    second = _offer_state(c, seq=2, set_seq=1)["settings"]
+    assert second["seq"] == 2
+    assert "settings" not in _offer_state(c, seq=3, set_seq=2)    # applied: nothing offered in ok mode
+    c.fault("replay_manifest")                                     # unrelated mode: still nothing
+    c.fault("replay_settings")
+    again = _offer_state(c, seq=4, set_seq=2)["settings"]
+    assert again == second and _verify(bench.set_key, again["body"], again["sig"])
+    again1 = _offer_state(c, seq=5, set_seq=1)["settings"]         # box on 1: gets 1 back, not 2
+    assert again1 == first
+    assert "settings" not in _offer_state(c, seq=6, set_seq=0)     # nothing was ever applied
+
+
+def test_stale_settings_is_a_fresh_valid_body_one_seq_behind_the_box(bench):
+    c = Client(bench)
+    for _ in range(4):
+        c.raw("GET", "/_settings?i=60")                            # settings_seq 5
+    c.fault("stale_settings")
+    s = _offer_state(c, set_seq=5)["settings"]
+    assert s["seq"] == 4 and _kv(s["body"])["seq"] == "4" and _kv(s["body"])["i"] == "60"
+    assert _verify(bench.set_key, s["body"], s["sig"])
+    assert _kv(_offer_state(c, seq=2, set_seq=1)["settings"]["body"])["seq"] == "1"   # at least 1
+    assert _kv(_offer_state(c, seq=3, set_seq=0)["settings"]["body"])["seq"] == "1"
+
+
+def test_new_modes_are_listed_in_help_and_accepted(c):
+    out = subprocess.run([sys.executable, "-I", "-B", str(HERE / "mock_server.py"), "--help"],
+                         capture_output=True, text=True).stdout
+    for tok in ("downgrade_manifest", "replay_settings", "stale_settings", "--dist", "--log", "/_release"):
+        assert tok in out
+    for m in ("downgrade_manifest", "replay_settings", "stale_settings"):
+        assert c.fault(m) == {"mode": m}

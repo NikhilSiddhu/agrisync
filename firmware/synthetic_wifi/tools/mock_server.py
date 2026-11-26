@@ -5,6 +5,9 @@
                  [--device-keys device-keys.json] [--device ID=HEXKEY ...]
                  [--settings-key settings-key.pem] [--release-key ota-k1.pem]
                  [--manifest manifest-1.7.1.txt --image firmware-1.7.1.signed.bin --ota-key k1]
+                 [--dist DIR]   serve DIR/manifest-X.Y.Z.txt + DIR/firmware-X.Y.Z.signed.bin on demand
+                                (switch with GET /_release?v=X.Y.Z; no release until the first switch)
+                 [--log]        one line per request on stdout (no X-Sig, bodies or keys)
                  [--now EPOCH] [--slow-seconds 30]
 
 Routes (the protocol/1.7/PROTOCOL.md contract; records are kept in memory):
@@ -33,18 +36,39 @@ Control routes (no auth, for tests and the simulator):
                             bad_image, drop_ack, resend_from=N, clock_skew, photo_quota,
                             and three extras for the OTA-negative scenarios: badsig_manifest,
                             wrong_hw, replay_manifest. A mode stays until the next /_fault.
+                            Bench modes (the box must refuse each; they need a key):
+                            downgrade_manifest  (--release-key) re-signs the release with fw = the
+                                running version minus one patch (floor x.y.0), offered even though it
+                                is not newer: the one mode that skips the older-version gate.
+                                Expected verdict MAN_NOT_NEWER.
+                            replay_settings     (--settings-key) re-offers the exact body+sig the box
+                                last applied (its set_seq), even when set_seq >= settings seq.
+                                Expected SET_OLD.
+                            stale_settings      (--settings-key) a fresh signed body, current values,
+                                seq = box set_seq - 1 (at least 1). Expected SET_OLD.
   GET /_time?now=EPOCH|real set or release the mock clock (Date header and the window).
   GET /_settings?k=v&...    change settings values; the seq goes up by exactly 1 and the box is
                             re-offered. Refused with 400 (nothing changes) what the Pi signer
                             refuses: out of range, s1-s3 over 14000, steps not 200 mV apart.
                             Add force=1 to sign out-of-bounds values anyway (to prove the box
                             itself rejects them).
-  GET /_state               what the server holds, as JSON.   GET /_reset  forget everything.
+  GET /_release?v=X.Y.Z     load DIR/manifest-X.Y.Z.txt + firmware-X.Y.Z.signed.bin from --dist as
+                            the current release (v=none withdraws it). v must be N.N.N (1-4 digits
+                            each); 400 and the old release kept if --dist is unset, v is bad or a
+                            file is missing. Replies {"release", "seq", "sha256"}. Devices' ack and
+                            missing state is untouched.
+  GET /_state               what the server holds, as JSON: per device also last (the highest-seq
+                            reading's seq, firmware, ota_state, reset, crash, sens, set_seq,
+                            modem_steps, power_state, battery_v, boot, up_s), ota_log ([seq, ota_state]
+                            on each change, last 200) and chunk_gets {count, last_off, versions};
+                            top level release {fw, seq} or null.
+  GET /_reset               forget everything.
 """
 import argparse
 import base64
 import binascii
 import bisect
+import datetime
 import hashlib
 import hmac
 import json
@@ -77,7 +101,12 @@ SETTINGS_DEFAULTS = (("i", "300"), ("u", "900"), ("b", "12"), ("ct", "630,735,84
                      ("s3", "11500"), ("ota_enabled", "1"))
 FAULT_MODES = ("ok", "500", "slow30", "trunc", "badsig_settings", "stale_manifest", "bad_image",
                "drop_ack", "clock_skew", "photo_quota", "badsig_manifest", "wrong_hw",
-               "replay_manifest")
+               "replay_manifest", "downgrade_manifest", "replay_settings", "stale_settings")
+LAST_FIELDS = ("seq", "firmware", "ota_state", "reset", "crash", "sens", "set_seq", "modem_steps",
+               "power_state", "battery_v", "boot", "up_s")
+OTA_LOG_MAX = 200
+_RELEASE_V = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$", re.ASCII)
+_UNSET = object()
 # Reading field types (copied from rootstock protocol/1.7/fields.json; a test compares them).
 FIELD_TYPES = {
     "device_id": "str", "seq": "int", "tq": "str", "ts_src": "str", "sync_age_s": "int", "boot": "int",
@@ -161,12 +190,25 @@ class Release:
         lines = Path(manifest_path).read_text().split("\n")
         return cls(lines[0], lines[1], Path(image_path).read_bytes(), key_id)
 
+    @classmethod
+    def from_dist(cls, dist, v, key_id="k1"):
+        """v must already have passed _RELEASE_V; the path is built from nothing else."""
+        return cls.from_files(Path(dist) / f"manifest-{v}.txt", Path(dist) / f"firmware-{v}.signed.bin", key_id)
+
+    def summary(self):
+        try:
+            seq = int(self.fields.get("seq"))
+        except (TypeError, ValueError):
+            seq = None
+        return {"release": self.fields.get("fw"), "seq": seq, "sha256": self.fields.get("sha256")}
+
 
 class State:
     """Everything the server remembers. One lock guards all of it."""
 
     def __init__(self, device_keys, settings_key=None, release_key=None, release=None, now=None,
-                 slow_seconds=30.0, body_timeout=BODY_TIMEOUT_S):
+                 slow_seconds=30.0, body_timeout=BODY_TIMEOUT_S, dist=None, ota_key_id="k1"):
+        self.dist, self.ota_key_id = dist, ota_key_id
         self.body_timeout = body_timeout
         self.lock = threading.RLock()
         self.device_keys = dict(device_keys)           # id -> bytes
@@ -186,6 +228,7 @@ class State:
             self.photo_quarantine = []
             self.settings = dict(SETTINGS_DEFAULTS)
             self.settings_seq = 1
+            self.offered_settings = {}                 # settings seq -> (body, sig) as first offered
             self.requests = 0
 
     def now(self):
@@ -195,7 +238,9 @@ class State:
         # "iv" = sorted disjoint [a, b] intervals of every received seq (stored, quarantined or
         # lost), so a huge seq or a huge lost range costs O(intervals), never O(seq).
         return self.devices.setdefault(device, {"readings": {}, "sseq": [], "iv": [], "lost": [],
-                                                "ack": 0, "hw": 0, "quarantine_log": []})
+                                                "ack": 0, "hw": 0, "quarantine_log": [],
+                                                "ota_log": [], "ota_prev": _UNSET,
+                                                "chunks": {"count": 0, "last_off": None, "versions": {}}})
 
     # ---- fault -----------------------------------------------------------------------------
     def set_fault(self, mode):
@@ -291,9 +336,13 @@ class State:
                           and isinstance(r.get("seq"), int))])
         if lost and any(b > hw_after for _, b in lost):
             return 400, {"error": "lost_above_high_water"}
-        for r in stored:
+        for r in sorted(stored, key=lambda x: x["seq"]):
             s = r["seq"]
             d["readings"][s] = r
+            if "ota_state" in r and r["ota_state"] != d["ota_prev"]:
+                d["ota_prev"] = r["ota_state"]
+                d["ota_log"].append([s, r["ota_state"]])
+                del d["ota_log"][:-OTA_LOG_MAX]
             bisect.insort(d["sseq"], s)
             self._add(d["iv"], s, s, True)
         for r, why in quar:
@@ -319,22 +368,35 @@ class State:
         if not isinstance(set_seq, int) or isinstance(set_seq, bool):
             set_seq = 0
         mode = self.fault
+        if mode == "replay_settings":                  # what the box applied last, whatever its seq
+            old = self.offered_settings.get(set_seq)
+            return {"body": old[0], "sig": old[1], "seq": set_seq} if old else None
+        if mode == "stale_settings":
+            seq = max(1, set_seq - 1)
+            body = join_kv(["seq", *(k for k, _ in SETTINGS_DEFAULTS)], {"seq": seq, **self.settings})
+            return {"body": body, "sig": sig_hex_for(self.settings_key, body.encode()), "seq": seq}
         if set_seq >= self.settings_seq:
             return None
         body = join_kv(["seq", *(k for k, _ in SETTINGS_DEFAULTS)], {"seq": self.settings_seq, **self.settings})
         sig = sig_hex_for(self.settings_key, body.encode())
+        self.offered_settings[self.settings_seq] = (body, sig)
         if mode == "badsig_settings":
             sig = flip_last_nibble(sig)
         return {"body": body, "sig": sig, "seq": self.settings_seq}
 
-    def manifest_for(self):
+    def manifest_for(self, running=()):
         """(body, sig) as the current fault wants it, or None if there is no release."""
         rel = self.release
         if rel is None:
             return None
         body, sig = rel.body, rel.sig
         mode = self.fault
-        if mode in ("stale_manifest", "wrong_hw", "replay_manifest") and self.release_key is not None:
+        if mode == "downgrade_manifest" and self.release_key is not None and len(running) == 3:
+            f = dict(rel.fields)
+            f["fw"] = f"{running[0]}.{running[1]}.{max(0, running[2] - 1)}"
+            body = join_kv(MANIFEST_ORDER, f)
+            sig = sig_hex_for(self.release_key, body.encode())
+        elif mode in ("stale_manifest", "wrong_hw", "replay_manifest") and self.release_key is not None:
             f = dict(rel.fields)
             if mode == "stale_manifest":
                 f["exp"] = str(self.now() - 3600)
@@ -349,12 +411,17 @@ class State:
         return body, sig
 
     def ota_block(self, newest):
-        mf = self.manifest_for()
-        if mf is None:
+        if self.release is None:
             return None
         running = _version((newest or {}).get("firmware", ""))
-        if not running or running >= _version(self.release.fields.get("fw", "")):
+        if not running:
             return None
+        if self.fault == "downgrade_manifest":
+            if self.release_key is None:
+                return None
+        elif running >= _version(self.release.fields.get("fw", "")):
+            return None
+        mf = self.manifest_for(running)
         return {"body": mf[0], "sig": mf[1], "key": self.release.key_id}
 
     def batch_reply(self, device, newest, base):
@@ -380,8 +447,14 @@ class State:
             out[dev] = {"ack_through": d["ack"], "high_water": d["hw"], "stored": len(d["readings"]),
                         "stored_seqs": list(d["sseq"]), "quarantined": len(d["quarantine_log"]),
                         "lost": [list(r) for r in d["lost"]], "lost_count": self.lost_count(d),
-                        "missing": self.missing(d)}
-        return {"fault": self.fault if self.fault != "resend_from" else f"resend_from={self.resend_n}",
+                        "missing": self.missing(d), "ota_log": [list(x) for x in d["ota_log"]],
+                        "chunk_gets": {**d["chunks"], "versions": dict(d["chunks"]["versions"])}}
+            if d["sseq"]:
+                r = d["readings"][d["sseq"][-1]]
+                out[dev]["last"] = {k: r[k] for k in LAST_FIELDS if k in r}
+        rel = self.release
+        return {"release": {"fw": rel.fields.get("fw"), "seq": rel.summary()["seq"]} if rel else None,
+                "fault": self.fault if self.fault != "resend_from" else f"resend_from={self.resend_n}",
                 "now": self.now(), "settings_seq": self.settings_seq, "devices": out,
                 "photos": len(self.photos), "requests": self.requests}
 
@@ -390,8 +463,27 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AgriSyncMock/1.7"
     protocol_version = "HTTP/1.0"                      # one request per connection
 
+    _status = None
+    _device = None
+
     def log_message(self, *a):
         pass
+
+    def logged(self, fn):
+        """Run a request handler; with --log print one line afterwards (never X-Sig or a body)."""
+        try:
+            fn()
+        finally:
+            if getattr(self.server, "log_requests", False):
+                url = urlsplit(self.path)
+                path = url.path
+                if path == "/api/v1/firmware/chunk":
+                    q = parse_qs(url.query)
+                    kept = [f"{k}={q[k][0]}" for k in ("v", "off") if k in q]
+                    path += ("?" + "&".join(kept)) if kept else ""
+                print(f"{datetime.datetime.now().isoformat(timespec='seconds')} {self.client_address[0]} "
+                      f"{self.command} {path} {self._status if self._status is not None else '-'} "
+                      f"{self._device or '-'}", flush=True)
 
     @property
     def st(self) -> State:
@@ -403,6 +495,7 @@ class Handler(BaseHTTPRequestHandler):
         return formatdate(self.st.now(), usegmt=True)
 
     def reply(self, status, obj=None, text=None, headers=None):
+        self._status = status
         raw = text.encode() if text is not None else json.dumps(obj).encode()
         ctype = "text/plain" if text is not None else "application/json"
         self.send_response(status)
@@ -490,6 +583,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routes ----------------------------------------------------------------------------
     def do_GET(self):
+        self.logged(self._get)
+
+    def do_POST(self):
+        self.logged(self._post)
+
+    def _get(self):
         with self.st.lock:
             self.st.requests += 1
         url = urlsplit(self.path)
@@ -501,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.chunk(url)
         self.reply(404, {"error": "not_found"})
 
-    def do_POST(self):
+    def _post(self):
         with self.st.lock:
             self.st.requests += 1
         url = urlsplit(self.path)
@@ -546,6 +645,21 @@ class Handler(BaseHTTPRequestHandler):
                     st.settings[k] = v[0]
                 st.settings_seq += 1
                 return self.reply(200, {"seq": st.settings_seq})
+            if url.path == "/_release":
+                v = (q.get("v") or [""])[0]
+                if st.dist is None:
+                    return self.reply(400, {"error": "no_dist"})
+                if v == "none":
+                    st.release = None
+                    return self.reply(200, {"release": None, "seq": None, "sha256": None})
+                if not _RELEASE_V.fullmatch(v):
+                    return self.reply(400, {"error": "bad_version"})
+                try:
+                    rel = Release.from_dist(st.dist, v, st.ota_key_id)
+                except (OSError, IndexError, ValueError):
+                    return self.reply(400, {"error": "release_unreadable"})
+                st.release = rel
+                return self.reply(200, rel.summary())
             if url.path == "/_state":
                 return self.reply(200, st.snapshot())
             if url.path == "/_reset":
@@ -569,6 +683,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.unauthorized()
         if not isinstance(device, str) or not readings and isinstance(doc, list):
             return self.unauthorized()                 # empty array: 401 too
+        self._device = device
         ts = self.check_sig(device, raw, self.headers.get("X-Sig"))
         if ts is None:
             return self.unauthorized()
@@ -617,6 +732,7 @@ class Handler(BaseHTTPRequestHandler):
         if not parts or not parts[-1].startswith("device="):
             return self.unauthorized()
         device = unquote(parts[-1][len("device="):])
+        self._device = device
         ts = self.check_sig(device, self.path.encode(), self.headers.get("X-Sig"))
         if ts is None:
             return self.unauthorized()
@@ -633,6 +749,11 @@ class Handler(BaseHTTPRequestHandler):
         if off < 0 or ln < 1 or off >= len(rel.image):
             return self.reply(400, {"error": "bad_range"})
         piece = bytearray(rel.image[off:off + ln])
+        with self.st.lock:
+            g = self.st.dev(device)["chunks"]
+            g["count"] += 1
+            g["last_off"] = off
+            g["versions"][rel.fields.get("fw")] = g["versions"].get(rel.fields.get("fw"), 0) + 1
         if self.st.fault == "bad_image":
             piece[0] ^= 0xFF
         self.reply(200, text=base64.b64encode(bytes(piece)).decode())
@@ -640,6 +761,7 @@ class Handler(BaseHTTPRequestHandler):
     def photo(self, url):
         q = parse_qs(url.query, keep_blank_values=True)
         device = (q.get("device") or [""])[0]
+        self._device = device
         raw = self.read_body()
         if self.check_sig(device, raw, self.headers.get("X-Sig")) is None:
             return self.unauthorized()
@@ -671,9 +793,10 @@ class Handler(BaseHTTPRequestHandler):
 class MockServer:
     """Start and stop the mock on an ephemeral port (port=0) for tests and the simulator."""
 
-    def __init__(self, device_keys, host="127.0.0.1", port=0, **state_kw):
+    def __init__(self, device_keys, host="127.0.0.1", port=0, log=False, **state_kw):
         self.state = State(device_keys, **state_kw)
         self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.httpd.log_requests = log
         self.httpd.daemon_threads = True
         self.httpd.state = self.state
         self.thread = None
@@ -719,6 +842,9 @@ def main(argv=None):
     ap.add_argument("--manifest", type=Path, help="manifest-<ver>.txt from sign_release.py")
     ap.add_argument("--image", type=Path, help="firmware-<ver>.signed.bin from sign_release.py")
     ap.add_argument("--ota-key", default="k1", choices=("k1", "k2"))
+    ap.add_argument("--dist", type=Path, help="dir of manifest-X.Y.Z.txt / firmware-X.Y.Z.signed.bin; "
+                    "pick the release with GET /_release?v=X.Y.Z")
+    ap.add_argument("--log", action="store_true", help="print one line per request to stdout")
     ap.add_argument("--now", type=int, help="freeze the mock clock at this epoch")
     ap.add_argument("--slow-seconds", type=float, default=30.0)
     a = ap.parse_args(argv)
@@ -733,7 +859,8 @@ def main(argv=None):
     if bool(a.manifest) != bool(a.image):
         ap.error("--manifest and --image go together")
     srv = MockServer(
-        keys, host=a.host, port=a.port, now=a.now, slow_seconds=a.slow_seconds,
+        keys, host=a.host, port=a.port, now=a.now, slow_seconds=a.slow_seconds, log=a.log,
+        dist=a.dist, ota_key_id=a.ota_key,
         settings_key=_load_key(a.settings_key) if a.settings_key else None,
         release_key=_load_key(a.release_key) if a.release_key else None,
         release=Release.from_files(a.manifest, a.image, a.ota_key) if a.manifest else None)
