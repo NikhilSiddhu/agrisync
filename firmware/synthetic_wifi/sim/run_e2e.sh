@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Local end-to-end harness for the 1.7 firmware logic. See LOCAL.md at the worktree root.
+#
+#   run_e2e.sh mock                  every scenario against tools/mock_server.py
+#   run_e2e.sh rootstock <base-url>  PENDING: Rootstock's stack does not exist yet
+#   run_e2e.sh vectors <protocol-dir> the real headers against Rootstock's 1.7 vectors
+#
+# Env: E2E_PY (python with `cryptography`, default python3), E2E_SCRATCH (work dir, default a
+# fresh mktemp dir), E2E_SCENARIOS (space list to run a subset), CURL_PREFIX (libcurl prefix
+# override), CXX. Generated keys are TEST keys and live only in the scratch dir.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+TOOLS=$ROOT/tools
+PY=${E2E_PY:-python3}
+CXX=${CXX:-c++}
+SCRATCH=${E2E_SCRATCH:-$(mktemp -d "${TMPDIR:-/tmp}/e2e.XXXXXX")}
+mkdir -p "$SCRATCH"
+SERVER_PID=""
+cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true; }
+trap cleanup EXIT
+
+die() { echo "run_e2e: $*" >&2; exit 2; }
+
+build() {
+  local AJ=$ROOT/.pio/libdeps/esp32dev/ArduinoJson/src
+  [ -d "$AJ" ] || die "ArduinoJson not found at $AJ (run 'pio run -e esp32dev' once, see LOCAL.md)"
+  local MBED SSL CURLP
+  MBED=$(brew --prefix mbedtls@3 2>/dev/null) || die "brew mbedtls@3 missing"
+  SSL=$(brew --prefix openssl@3 2>/dev/null) || die "brew openssl@3 missing"
+  local curl_inc="" curl_lib=""
+  if [ -n "${CURL_PREFIX:-}" ]; then curl_inc="-I $CURL_PREFIX/include"; curl_lib="-L $CURL_PREFIX/lib"; fi
+  echo "== building box_sim (ASan + UBSan)"
+  $CXX -std=c++17 -O1 -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -g \
+    -I "$ROOT/sim" -I "$ROOT/src" -I "$ROOT/test" -isystem "$AJ" -I "$MBED/include" -I "$SSL/include" $curl_inc \
+    "$ROOT/sim/box_sim.cpp" -o "$SCRATCH/box_sim" \
+    -L "$MBED/lib" -L "$SSL/lib" $curl_lib -lmbedcrypto -lmbedtls -lmbedx509 -lcrypto -lcurl
+  if [ "$(uname)" = Darwin ]; then
+    $CXX -std=c++17 -O1 -Wall -fsanitize=undefined -fno-sanitize-recover=undefined -g \
+      -I "$ROOT/sim" -I "$ROOT/src" -I "$ROOT/test" -isystem "$AJ" -I "$MBED/include" -I "$SSL/include" $curl_inc \
+      "$ROOT/sim/box_sim.cpp" -o "$SCRATCH/box_sim_leaks" \
+      -L "$MBED/lib" -L "$SSL/lib" $curl_lib -lmbedcrypto -lmbedtls -lmbedx509 -lcrypto -lcurl
+  fi
+}
+
+freeport() { "$PY" -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
+
+# Run box_sim under ASan+UBSan. Where LSan is unsupported (macOS) the same scenario is run again
+# from a non-ASan build under leaks(1), which is the leak check there.
+runbox() {
+  local log=$1; shift
+  local rc=0
+  ASAN_OPTIONS=detect_leaks=1 "$SCRATCH/box_sim" "$@" >"$log" 2>&1 || rc=$?
+  if [ $rc -ne 0 ] && grep -q "detect_leaks is not supported" "$log"; then
+    rc=0
+    ASAN_OPTIONS=detect_leaks=0 "$SCRATCH/box_sim" "$@" >"$log" 2>&1 || rc=$?
+    [ $rc -eq 0 ] || return $rc
+    if [ "$(uname)" = Darwin ] && [ -x "$SCRATCH/box_sim_leaks" ] && [ -z "${E2E_NO_LEAKS:-}" ]; then
+      leaks --atExit -- "$SCRATCH/box_sim_leaks" "$@" >"$log.leaks" 2>&1 || true
+      if grep -Eq "[1-9][0-9]* leaks for" "$log.leaks"; then echo "LEAKS found, see $log.leaks" >>"$log"; return 1; fi
+      grep -Eq "0 leaks for" "$log.leaks" || { echo "leaks(1) gave no verdict, see $log.leaks" >>"$log"; return 1; }
+      echo "leaks(1): 0 leaks (LSan unsupported on this platform)" >>"$log"
+    fi
+    return 0
+  fi
+  return $rc
+}
+
+case "${1:-}" in
+mock)
+  build
+  K=$SCRATCH/keys; mkdir -p "$K" "$SCRATCH/dist"
+  if [ ! -f "$K/settings_priv.pem" ]; then
+    "$PY" -I "$TOOLS/keys.py" gen --out "$K" --settings >/dev/null
+    for k in release_k1 release_k2; do openssl ec -in "$K/$k.pem" -pubout -out "$K/$k.pub.pem" 2>/dev/null; done
+    openssl rand -hex 32 | tr -d '\n' >"$K/hmac.txt"
+    "$PY" -I -c 'import os,sys;open(sys.argv[1],"wb").write(b"\xe9"+os.urandom(9000))' "$SCRATCH/fw.bin"
+    "$PY" -I "$TOOLS/sign_release.py" "$SCRATCH/fw.bin" --version 1.7.1 --min 1.7.0 --seq 1 \
+      --expires-days 400 --key "$K/release_k1.pem" --out "$SCRATCH/dist" --no-env-check --now 1794974400 >/dev/null
+  fi
+  DEV=esp32-smoke-01
+  SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad resend crash soak"}
+  fails=0
+  for scn in $SCN; do
+    PORT=$(freeport)
+    # A loaded release makes the mock offer OTA at seq 1, so only the OTA scenarios get one.
+    otaargs=()
+    case "$scn" in
+      ota|ota_bad) otaargs=(--manifest "$SCRATCH/dist/manifest-1.7.1.txt" --image "$SCRATCH/dist/firmware-1.7.1.signed.bin" --ota-key k1) ;;
+    esac
+    "$PY" -I "$TOOLS/mock_server.py" --port "$PORT" --device "$DEV=$(cat "$K/hmac.txt")" \
+      --settings-key "$K/settings_priv.pem" --release-key "$K/release_k1.pem" \
+      ${otaargs[@]+"${otaargs[@]}"} --now 1794974400 >"$SCRATCH/mock-$scn.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$PORT/_state" >/dev/null 2>&1 && break; sleep 0.1; done
+    rm -rf "$SCRATCH/state-$scn"; mkdir -p "$SCRATCH/state-$scn"
+    t0=$(date +%s)
+    set +e
+    runbox "$SCRATCH/scn-$scn.log" --base "http://127.0.0.1:$PORT" --key-file "$K/hmac.txt" \
+      --settings-pub "$K/settings_pub.pem" --release-pub "$K/release_k1.pub.pem" \
+      --state-dir "$SCRATCH/state-$scn" --scenario "$scn"
+    rc=$?
+    set -e
+    kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
+    t1=$(date +%s)
+    if [ $rc -eq 0 ]; then echo "PASS $scn ($((t1 - t0)) s)"; else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
+    tail -n 6 "$SCRATCH/scn-$scn.log" | sed 's/^/    /'
+  done
+  echo "scratch: $SCRATCH"
+  [ $fails -eq 0 ] || { echo "$fails scenario(s) failed"; exit 1; }
+  echo "ALL PASS"
+  ;;
+rootstock)
+  base=${2:-}
+  [ -n "$base" ] || die "usage: run_e2e.sh rootstock <base-url>   (PENDING, see LOCAL.md)"
+  if ! curl -s -o /dev/null --max-time 5 "$base/"; then
+    echo "run_e2e rootstock: $base is unreachable. Rootstock's stack is not up; this mode is PENDING." >&2
+    exit 3
+  fi
+  build
+  K=${ROOTSTOCK_KEY_DIR:-}
+  [ -n "$K" ] && [ -f "$K/hmac.txt" ] && [ -f "$K/settings_pub.pem" ] && [ -f "$K/release_pub.pem" ] \
+    || die "set ROOTSTOCK_KEY_DIR to a dir with hmac.txt, settings_pub.pem, release_pub.pem (a registered test device)"
+  fails=0
+  for scn in steady outage; do
+    rm -rf "$SCRATCH/state-rs-$scn"; mkdir -p "$SCRATCH/state-rs-$scn"
+    set +e
+    runbox "$SCRATCH/scn-rs-$scn.log" --base "$base" --key-file "$K/hmac.txt" --settings-pub "$K/settings_pub.pem" \
+      --release-pub "$K/release_pub.pem" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn" --no-ctl
+    rc=$?
+    set -e
+    if [ $rc -eq 0 ]; then echo "PASS $scn"; else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
+    tail -n 4 "$SCRATCH/scn-rs-$scn.log" | sed 's/^/    /'
+  done
+  [ $fails -eq 0 ] || exit 1
+  ;;
+vectors)
+  pd=${2:-}
+  [ -d "$pd/protocol/1.7" ] || [ -d "$pd/1.7" ] || die "usage: run_e2e.sh vectors <protocol-dir>  (the dir holding protocol/1.7, or protocol itself)"
+  [ -d "$pd/protocol/1.7" ] && pd=$pd/protocol
+  build
+  set +e
+  PROTOCOL_DIR="$pd/1.7" ASAN_OPTIONS=detect_leaks=0 "$SCRATCH/box_sim" --vectors "$pd/1.7"
+  rc=$?
+  set -e
+  exit $rc
+  ;;
+*)
+  echo "usage: run_e2e.sh mock | rootstock <base-url> | vectors <protocol-dir>" >&2
+  exit 2
+  ;;
+esac
