@@ -19,6 +19,7 @@ The repo is public. This sheet holds no keys, no passwords, no tokens and no sit
    - 6D. Read PROV_SEQ0
    - 6E. The safe flash order (Board A, then Board B)
    - 6F. The release gate R1 to R10
+   - 6F2. The bench OTA rehearsal (mandatory)
    - 6G. Retire the bench keys and the bench checkout
    - 6H. The pre-install checklist
 7. [Field mount](#7-field-mount)
@@ -63,25 +64,48 @@ For Tasks 0, 17 and 18 the full sheets already exist. This file gives the key co
 
 **Expected output.** Under each step, "Success" gives the exact line to look for. If your screen shows something else, go to section 9 (Troubleshooting). Do not go on.
 
-**The checker script `tools/mac_check.sh`.** It prints one PASS or FAIL line for each check. Run it at two points:
+**The checker scripts.** Two scripts print one `PASS`, `FAIL`, `SKIP` or `INFO` line per check and end with `RESULT PASS` or `RESULT FAIL n_fail=<n>`. `tools/mac_check.sh` runs on the Mac and `tools/pi_check.sh` runs on the Pi (it lives in the Rootstock install, see its `PI_INSTALL.md`, "Final step: pi_check"). They never print a secret, only fingerprints (the first 16 hex characters of a sha256). Run the pair at two points:
 
-1. Before the flash (section 6E, step 19.20a).
-2. After the install (section 8, first contact).
+1. Before the flash (section 6E, step 19.20a): `mac_check.sh pre`.
+2. After the install (section 8, first contact): `mac_check.sh post`.
+
+**The exchange between the two machines.** The Pi's state travels to the Mac as one line of text:
+
+1. On the Pi: `cd "$APP" && bash tools/pi_check.sh --device "$D"`. It ends with a `PI_STATE ...` line, then `RESULT PASS`. Copy the whole `PI_STATE` line.
+2. On the Mac: paste that line, in single quotes, after `--pi-state`:
 
 ```bash
-bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh pre --key-file ~/.agrisync/provision/esp32-smoke-01.hex --device esp32-smoke-01 --fw 1.7.0 --seq0 <N> --keys-dir ~/agrisync-keys --pi-state '<the PI_STATE line>'
 ```
 
-Read the top of the script for its arguments, if any. Another script, `pi_check.sh`, does the matching checks on the Pi. The two are cross-checked. These four values must be identical in the Mac output and the Pi output:
+```bash
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh post --key-file ~/.agrisync/provision/esp32-smoke-01.hex --device esp32-smoke-01 --fw 1.7.0 --pi http://<pi-lan-ip>:5000 --pi-state '<the PI_STATE line>'
+```
 
-| Value | Meaning |
+`<N>` is your PROV_SEQ0 (19.17). `<pi-lan-ip>` is the Pi's address on your home network. **The Pi's address is `http://<pi-lan-ip>:5000`, with no `:5001` and no `/v1`.** (`:5001` and `/v1` exist only on the Mac's local test stack.) The same options can be set as environment variables (`DEVICE_ID`, `FIRMWARE_VERSION`, `PROV_SEQ0`, `AGRISYNC_KEYS_DIR`, `AGRISYNC_PI_STATE`, `AGRISYNC_PI`); run the script with `--help` to see the list. The script reads only the public `*.pub.pem` files in the keys folder. It never reads a private key.
+
+The Mac script prints a `BOX_STATE` line (`BOX_STATE device=... fw=... seq0=... keyfp=... setfp=... k1fp=... k2fp=...`, with `-` for an unknown value). It compares it with the `PI_STATE` line for you. Compare them by eye as well: `DEV`, `KEYFP`, `SETFP` and `SEQ0` must be identical on both (`K1FP` and `K2FP` are held on the Mac only; the Pi shows `-`).
+
+The checks you will see:
+
+| ID | PASS means |
 |---|---|
-| `KEYFP` | fingerprint of the device key (a hash, not the key) |
-| `SETFP` | fingerprint of the settings key |
-| `SEQ0` | PROV_SEQ0 |
-| `DEV` | the device ID, `esp32-smoke-01` |
+| `DEV` | the device id is well formed and the same as the Pi's |
+| `KEYFP` | the key file is 64 hex characters (prints the fingerprint) and equals the Pi's |
+| `SETFP`, `K1FP`, `K2FP` | fingerprints of the settings key and the two release keys, from `src/keys_pub.h` |
+| `SEQ0` | PROV_SEQ0 is a whole number and equals the Pi's `next_seq` |
+| `KEYS-FIELD` | `keys_pub.h` is marked as field keys and holds no known test key |
+| `KEYS-DIFF` | release K1 and K2 are different keys |
+| `KEYS-MATCH` | `keys_pub.h` equals the `*.pub.pem` files in the keys folder (SKIP if you gave no `--keys-dir`) |
+| `LAST` (post only) | the box contacted the Pi recently |
+| `OTA` (post only) | `ota_enabled=0` on the Pi |
+| `PIHEALTH` (post only) | the Pi's `/health` gives 200 |
+| `PIDB` (post only) | the Pi's `/health/db` gives 200 |
+| `SIGGET` (post only) | a signed GET of `/api/v1/firmware/manifest` is accepted: 200, or 404 (nothing on offer, which is a PASS because the signature was good). A `401` is a FAIL: `clock_skew` means this Mac's clock is off, `unauthorized` means the key differs from the Pi's |
 
-If any one differs between the two machines, STOP. Do not flash and do not install. Any FAIL line is a stop.
+There are more lines (for example `BENCH`, `KEYBANNER`, `PISTATE`, `PIFW`); each says what is wrong and how to fix it.
+
+**Success is the last line `RESULT PASS`** (the script exits 0). If any line is `FAIL`, or any value differs between the two machines, STOP. Do not flash and do not install.
 
 The source of truth for the gate rows and the checklist is `~/Project/potato-plan-2026/01-firmware-1.7/plan.md` (Task 19, "Season-final release gate", "Pre-install checklist").
 
@@ -476,25 +500,37 @@ ls -d ~/agrisync-keys 2>&1
 - Success: `No such file or directory`.
 - Rollback: if it exists, STOP. Do not overwrite it. Someone made keys already. Check that they match the header in 19.4 with `keys.py check` before using them.
 
-**19.3 [MAC] Generate the keys.**
+**Steps 19.3 to 19.5 are yours alone.** You type them yourself, in your own Terminal. No AI assistant creates, reads or pastes a private key, now or later. If a chatbot is helping you, never give it the contents of anything in `~/agrisync-keys/`.
+
+**19.3 [USER] Generate the keys.**
 
 ```bash
 python tools/keys.py gen --out ~/agrisync-keys --settings
 ```
 
-- Success: it writes `release_k1.pem`, `release_k2.pem`, `settings_priv.pem` and `settings_pub.pem` under `~/agrisync-keys/`. It refuses if K1 equals K2.
+- Success: it writes `release_k1.pem`, `release_k2.pem`, `settings_priv.pem` and `settings_pub.pem` under `~/agrisync-keys/`, and also the public files `release_k1.pub.pem` and `release_k2.pub.pem`. It refuses if K1 equals K2.
 - Rollback: if it fails midway, check the folder has no partial set. Move nothing out of it by hand. Remove the empty or partial folder and run it again.
 
 **19.4 [USER] Back up `~/agrisync-keys/` offline now** (an encrypted drive that is not the Mac). The private keys exist nowhere else. Without them there is no emergency OTA.
 
-**19.5 [MAC] Regenerate the public header with a RELEASE banner.**
+**19.5 [USER] Write the public header, marked as FIELD keys.**
 
 ```bash
-python tools/keys.py header --k1 ~/agrisync-keys/release_k1.pem --k2 ~/agrisync-keys/release_k2.pem --settings-pub ~/agrisync-keys/settings_pub.pem --out src/keys_pub.h --banner "// RELEASE KEYS: field season 2026-27"
+python tools/keys.py header --k1 ~/agrisync-keys/release_k1.pem --k2 ~/agrisync-keys/release_k2.pem --settings-pub ~/agrisync-keys/settings_pub.pem --field --out src/keys_pub.h --banner "// RELEASE KEYS: field season 2026-27"
 ```
 
-- Success: `src/keys_pub.h` starts with the RELEASE banner and not the TEST KEYS banner.
+<!-- verify flag after tripwire commit -->
+
+- Success: `src/keys_pub.h` starts with the RELEASE banner, not the TEST KEYS banner, and contains the line `#define AGRISYNC_KEYS_FIELD 1`.
 - Rollback: `git checkout -- src/keys_pub.h` restores the committed header. Then re-run.
+
+**Before every field build, in the field shell, set the keys folder:**
+
+```bash
+export AGRISYNC_KEYS_DIR=~/agrisync-keys
+```
+
+The `esp32dev` build refuses to run if the header lacks the FIELD marker, holds a TEST key, or does not match the public keys in that folder. A refusal is the safety working: fix the header (19.5), never the check. Add this export to the field shell (19.20) and to every new Terminal you use for a field build.
 
 **19.6 [MAC] Check the header matches the private keys, three times.**
 
@@ -737,14 +773,14 @@ The four steps are, in order:
 3. `provision.py build`, then `write_flash`, then `check`, then `clean`.
 4. `pio run -e esp32dev -t upload`.
 
-**19.20a [MAC] Pre-flash check with `tools/mac_check.sh`.** Do this after 19.19 and before 19.20. Run it in the field shell.
+**19.20a [MAC] Pre-flash check with `tools/mac_check.sh pre`.** Do this after 19.19 and before 19.20. Run it in the field shell. First run `pi_check.sh` on the Pi (section 2) and copy its `PI_STATE` line.
 
 ```bash
-bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh pre --key-file ~/.agrisync/provision/esp32-smoke-01.hex --device esp32-smoke-01 --fw 1.7.0 --seq0 <N> --keys-dir ~/agrisync-keys --pi-state '<the PI_STATE line>'
 ```
 
-- Success: every line says `PASS`. It prints `KEYFP`, `SETFP`, `SEQ0` and `DEV`. On the Pi, run `pi_check.sh` the same way (it lives with the Rootstock install on the Pi; see `PI_INSTALL.md`). The four values must be identical on both.
-- Rollback: any `FAIL` or any mismatch is a STOP. Fix the cause (keys: 6A and 6B; seq: 6D; Pi entries: 6C) and run both again. Do not flash.
+- Success: the last line is `RESULT PASS`. `DEV`, `KEYFP`, `SETFP` and `SEQ0` are `PASS` and equal the Pi's values, and `KEYS-FIELD`, `KEYS-DIFF` and `KEYS-MATCH` are `PASS`. The `BOX_STATE` line matches the `PI_STATE` line.
+- Rollback: any `FAIL` or any mismatch is a STOP. Fix the cause (keys: 6A and 6B; seq: 6D; Pi entries: 6C) and run both scripts again. Do not flash.
 
 **19.20 [MAC] Open a fresh Terminal and clear the bench variables.** This is the field shell. The bench shell would leak bench settings into a field build.
 
@@ -757,10 +793,10 @@ cd ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi && source ~/agrisync
 ```
 
 ```bash
-export PROV_SEQ0=N CELL_APN=jionet FW_VERSION=1.7.0 DEVICE_ID=esp32-smoke-01
+export PROV_SEQ0=N CELL_APN=jionet FW_VERSION=1.7.0 DEVICE_ID=esp32-smoke-01 AGRISYNC_KEYS_DIR=~/agrisync-keys
 ```
 
-Use your real PROV_SEQ0 from 19.17 for `N`, and the APN of the season SIM.
+Use your real PROV_SEQ0 from 19.17 for `N`, and the APN of the season SIM. `AGRISYNC_KEYS_DIR` is the field-key check from 19.5.
 
 **19.21 [USER] Connect only Board A to the Mac by USB.** Close any open serial monitor. Find the port:
 
@@ -1059,6 +1095,155 @@ Also set the global switch back: `OTA_ENABLED=0` in `$APP/.env` (edit by hand, n
 
 Record the SHA-256 of the image that passed R1 to R10 (1.7.1, or 1.7.4 if R7 ended there) in `bench-results.md`.
 
+### 6F2. The bench OTA rehearsal (MANDATORY)
+
+**This step is mandatory.** The emergency OTA is the only way to fix the box once it is on the pole, and it has never been tried on this box with the real keys. Do it here at the desk, on the same box, while the USB cable is still available. **If any part fails, do not mount the box.** Fix the cause, then redo the failed part.
+
+It follows the Rootstock sheet `PI_INSTALL.md`, section "10. Emergency OTA procedure". Do it after R10 and before 6G. The box must end on a good field image with `ota_enabled=0`.
+
+**Rules for this rehearsal.**
+
+- Every push needs a higher `fw` version and a higher manifest `seq` than anything the Pi or the box has seen. A downgrade and a replay are refused. The gate used 1.7.1 to 1.7.5 (seq 1 to 5). Use **1.7.6 with seq 6** for the good image and **1.7.7 with seq 7** for the rollback image. If you already used those, take the next unused numbers.
+- Set the version with `FW_VERSION` at build time. `sign_release.py` refuses a `--version` the image was not built with.
+- An offer is made only when all of these hold: the time is **09:00 to 16:00 IST**; the battery is **12.4 V or more** (the bench supply must give that); the signal is **-93 dBm or better**; the box sent a reading **within the last hour**; `OTA_ENABLED=1` is in the Pi `.env` and the API was restarted; and the per-device `ota_enabled` is 1. Do the rehearsal inside the window.
+- The box has the USB lead on. Never send `C` or `c`.
+
+**Part 1: the good push (the success path).**
+
+**R11.1 [MAC] Build the good image in the field shell** (19.20 in effect, `AGRISYNC_KEYS_DIR` set, no `***` in the banner).
+
+```bash
+FW_VERSION=1.7.6 pio run -e esp32dev
+```
+
+- Success: banner `build_env.py: esp32dev FIRMWARE_VERSION=1.7.6 DEVICE_ID=esp32-smoke-01`.
+- Rollback: a refusal about the keys means 19.5 or `AGRISYNC_KEYS_DIR` is wrong. Fix it and rebuild.
+
+**R11.2 [MAC] Sign it, then build the release folder** (the same two steps as G.2 and G.3, with `--header` added on the Rootstock tool).
+
+```bash
+python tools/sign_release.py .pio/build/esp32dev/firmware.bin --version 1.7.6 --min 1.7.0 --seq 6 --expires-days 30 --key ~/agrisync-keys/release_k1.pem --out ~/agrisync-dist-1.7.6 --env <path to the main AgriSync .env>
+```
+
+```bash
+python ~/Project/worktrees/rootstock-2/scripts/sign_release.py --image ~/agrisync-dist-1.7.6/firmware-1.7.6.signed.bin --elf .pio/build/esp32dev/firmware.elf --fw 1.7.6 --min 1.7.0 --seq 6 --expires-days 30 --key ~/agrisync-keys/release_k1.pem --header ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/src/keys_pub.h --out ~/agrisync-rel-1.7.6
+```
+
+- Success: `signed 1.7.6: sha256 <16 hex>... -> <folder>`. The Rootstock tool refuses the key unless it matches the header the box was flashed with.
+- Rollback: `--out` must not exist. Remove it and run again.
+
+Copy it to the Pi (`scp -r ~/agrisync-rel-1.7.6 <user>@<pi>:agrisync-rel-1.7.6`), then on the Pi:
+
+**R11.3 [PI] Publish and stage.**
+
+```bash
+cd "$APP" && $PY -m scripts.publish_firmware --release ~/agrisync-rel-1.7.6
+```
+
+```bash
+cd "$APP" && $PY -m scripts.release stage <full sha256> field --why "bench rehearsal"
+```
+
+- Success: `installed 1.7.6 ... at stage bench`, then `1.7.6 -> field`.
+- Rollback: `release stage <sha> halted` stops it being offered.
+
+**R11.4 [PI] Switch OTA on, in this order.** Global first, then per device.
+
+Edit `$APP/.env` by hand to `OTA_ENABLED=1` (never print the file), then:
+
+```bash
+sudo systemctl restart agrisync-api
+```
+
+```bash
+cd "$APP" && $PY -m scripts.settings --device $D set ota_enabled=1 --why "bench rehearsal"
+```
+
+Repeat every few minutes until the box has applied it:
+
+```bash
+cd "$APP" && $PY -m scripts.settings --device $D show
+```
+
+- Success: `ota_enabled override: 1 (set)`, `global OTA_ENABLED: 1`, and `signed seq` equal to `applied seq`.
+- Rollback: if it never applies, the box is not sending batches. Check the link first (section 9).
+
+**R11.5 [PI] Watch the box take it.**
+
+```bash
+cd "$APP" && $PY -m scripts.box_status --device $D
+```
+
+```bash
+cd "$APP" && bash tools/pi_check.sh --device "$D"
+```
+
+- Success: the `PI_STATE` line shows `ota_state=ok:1.7.6`, and `box_status` shows `firmware` 1.7.6. On the serial monitor the box reports the new version.
+- Rollback: no offer means a gate above is not met (time, battery, signal, a reading in the last hour, the switches, an open P1 alert from `scripts.release alerts --device $D`). Do not touch the box. Wait for a fresh reading in the window. If `ota_state` is `fail:sig` or `fail:sha`, STOP: the signing chain is wrong. Do not mount.
+
+**Part 2: the rollback check (the failure path).**
+
+The aim is to prove the box returns to a good image when a new image fails its trial. Prefer a bench fault image:
+
+**R11.6 [MAC] Build a bench fault image from the same code** (a bench env, in a separate shell, with the version bumped).
+
+```bash
+BENCH_FAULT=ctor_abort FW_VERSION=1.7.7 pio run -e cell_bench
+```
+
+Sign it as in R11.2 with `--version 1.7.7 --seq 7`, adding `--allow-bench-fault-image` to `tools/sign_release.py` (it refuses a bench image without that flag). Publish it as in R11.3. **Stage it to `field` only for this bench test, and retire it right after (R11.8).**
+
+- Success: the sign step prints the fingerprint and the release folder builds. The image carries BENCH strings, so the main tool would normally refuse it. That is why the flag exists, and why it must never be staged anywhere but here.
+- Rollback: if the bench build or the signing refuses, use the fallback below instead of forcing it.
+
+Force the offer once (it skips only the per-device and 24 hour gates; the window, battery, signal and reading-age gates still apply):
+
+```bash
+cd "$APP" && $PY -m scripts.release force-offer <full sha256 of 1.7.7> --device $D --once
+```
+
+- Success: the box downloads 1.7.7, boots it in trial, the fault fires, and the bootloader returns to 1.7.6. The next `PI_STATE` shows `ota_state=rolled_back:1.7.7` and the box runs 1.7.6 again. The Pi halts that release by itself.
+- Rollback: if `ota_state` is `fail:fetch:1.7.7`, the trial was not proven either way (a link problem). Retire it, wait, and redo this part with a new version and seq (1.7.8, seq 8). Never stage the same image twice.
+
+*Fallback if there is no usable bench fault:* push a release whose image sha does not match its manifest (a corrupted copy of the 1.7.7 image with a new seq), force-offer it, and expect `ota_state=fail:sha:<ver>` with the old firmware (1.7.6) still running. This proves a bad download is refused, but not a bad boot.
+
+The full trial rollback (the boot that fails to confirm) is also proven on the host by the simulator's `ota_rollback` scenario in `test/run_all.sh`. This bench part proves it on the real box.
+
+**Part 3: put everything back.**
+
+**R11.7 [PI] Switch OTA off, in the reverse order.**
+
+```bash
+cd "$APP" && $PY -m scripts.settings --device $D set ota_enabled=0 --why "rehearsal over"
+```
+
+Wait until `settings show` reports `signed seq` equal to `applied seq`. Then edit `$APP/.env` back to `OTA_ENABLED=0` and restart:
+
+```bash
+sudo systemctl restart agrisync-api
+```
+
+**R11.8 [PI] Retire the bench image, and pin the season image.**
+
+```bash
+cd "$APP" && $PY -m scripts.release stage <full sha256 of 1.7.7> retired --why "rehearsal done"
+```
+
+```bash
+cd "$APP" && $PY -m scripts.release pin <full sha256 of 1.7.6>
+```
+
+**R11.9 [PI] Prove the end state.**
+
+```bash
+cd "$APP" && bash tools/pi_check.sh --device "$D"
+```
+
+- Success: `RESULT PASS`, the `PI_STATE` line shows `ota_enabled=0` and `fw=1.7.6`, and `OTA_ENABLED=0` is back in `.env`. No release is staged to `field` apart from the pinned season image. The box runs 1.7.6, a good field image (the same code as the gate image, version bumped, as in R7). Record its sha256 in `bench-results.md`: it is the season image from here, so use its sha when you tick 6H.
+- Rollback: if the box is not on 1.7.6, or `ota_enabled` is not 0, you are not done. Do not mount the box.
+
+**Do not mount the box until all of Part 1, Part 2 and Part 3 pass.**
+
 ### 6G. Retire the bench keys and the bench checkout
 
 Do this after the gate passes and before the box leaves the desk.
@@ -1095,6 +1280,7 @@ Every line must be ticked before the box leaves the desk. This is the checklist 
 - [ ] `test/run_all.sh` passes (run it from `~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi`; see `LOCAL.md`). `pio run` passes for both boards. The image is at most 90% of the slot. The ELF is archived on the Mac and uploaded to Rootstock for crash symbolisation (G.3 keeps it).
 - [ ] B1 to B16 and R1 to R10 all pass, recorded in `bench-results.md` with the SHA-256 of the image that passed R1 to R10. The image running on the box is that one.
 - [ ] `ota_enabled=0` is applied and acked. The season image stays published and pinned on the Pi.
+- [ ] The bench OTA rehearsal (6F2) passed: a good push ended on `ota_state=ok:<ver>`, the rollback check ended on `rolled_back:<ver>` (or `fail:sha:<ver>` for the fallback), and the box ends on a good field image with `ota_enabled=0` and `OTA_ENABLED=0` in the Pi `.env`.
 - [ ] Chip revision recorded (`espefuse summary`). **No eFuses burned.**
 - [ ] NVS holds the new HMAC key and the CF token. The old key is rejected by the server (the 401 test after R1).
 - [ ] The release private keys are in `~/agrisync-keys/` plus an offline backup. They are not in git. `keys_pub.h` matches them (the three `keys.py check` runs in 19.6).
@@ -1173,14 +1359,14 @@ cd "$APP" && $PY -m scripts.release alerts --device $D
 
 It must list no open P1.
 
-Run the checker once more, now that the box is installed:
+Run the checker pair once more, now that the box is installed. On the Pi, run `cd "$APP" && bash tools/pi_check.sh --device "$D"` and copy its `PI_STATE` line. On the Mac:
 
 ```bash
-bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh post --key-file ~/.agrisync/provision/esp32-smoke-01.hex --device esp32-smoke-01 --fw <season fw> --pi http://<pi-lan-ip>:5000 --pi-state '<the PI_STATE line>'
 ```
 
-- Success: every line `PASS`, and `KEYFP`, `SETFP`, `SEQ0` and `DEV` still match the Pi's `pi_check.sh` output.
-- Rollback: a FAIL or a mismatch means the Pi and the box disagree. See section 9.
+- Success: the last line is `RESULT PASS`. `LAST` shows a recent contact, `OTA` shows `ota_enabled=0`, `PIHEALTH` and `PIDB` pass, and `SIGGET` passes (`200`, or `404` meaning nothing on offer). `DEV`, `KEYFP`, `SETFP` and `SEQ0` match the Pi's `PI_STATE` line.
+- Rollback: a FAIL or a mismatch means the Pi and the box disagree. A `SIGGET` `401` with `clock_skew` means this Mac's clock is off; with `unauthorized` it means a wrong key. See section 9.
 
 Check the dashboard: the live reading shows every sensor field, `sens` is all `ok` or `absent`, and the battery and `power_state` look right.
 
@@ -1195,7 +1381,7 @@ Find the symptom. Try the fix. If it is not on the list, stop and do not improvi
 | The build banner shows `***` | A BENCH build. `BENCH_FAULT`, `BENCH_CELL_HOST` or the WiFi variables are set in this shell, or you built a bench env. | Open a fresh Terminal. Run `unset BENCH_FAULT BENCH_CELL_HOST WIFI_SSID WIFI_PASSWORD PI_HOST`. Build `-e esp32dev`. The field banner must have no `***`. |
 | The build stops and says `PROV_SEQ0` is missing (or `CELL_APN`) | The variable is not set in this shell. | `export PROV_SEQ0=<N> CELL_APN=<apn>` (N from 19.17), then build again. Every new Terminal needs it again. |
 | The build refuses `FW_VERSION` | The version is not `1.7.x` with up to 3 digits. | Use for example `FW_VERSION=1.7.1`. |
-| `keys.py check` does not print `MATCH` | `src/keys_pub.h` does not match the private key you passed, or it is still the TEST or BENCH header. | Redo 19.5 with the real keys in `~/agrisync-keys/`. Run all three checks again. Do not flash until all match. |
+| `keys.py check` does not print `MATCH` | `src/keys_pub.h` does not match the private key you passed, or it is still the TEST or BENCH header. | Redo 19.5 (with `--field`) using the real keys in `~/agrisync-keys/`. Run all three checks again. Do not flash until all match. |
 | `keys.py gen` refuses | The output folder already has keys, or K1 equals K2. | Do not overwrite. Use the existing set only if all three checks match. |
 | `sign_release.py` refuses | One of: an `.env` secret is inside the image; the image has BENCH strings; the embedded version differs from `--version`; the image is over the slot; the file is not an ESP image. | Read the message. Rebuild from a clean field shell with the same `FW_VERSION` you pass to `--version`. Never bypass with `--no-env-check` in Task 19. For the R6 bench images, see R6. |
 | `esptool` cannot connect (`Failed to connect`, `No serial data received`) | Wrong port, a charge-only cable, a serial monitor still open, or the other board is plugged in. | Close any monitor (`Ctrl-C`). Use a data cable. Plug in only one board. Re-run `ls /dev/cu.usbserial* /dev/cu.SLAB* /dev/cu.wchusb*`. Hold the BOOT button on the board while it says `Connecting...`. |
@@ -1207,6 +1393,9 @@ Find the symptom. Try the fix. If it is not on the list, stop and do not improvi
 | A duplicate-seq warning, or `ack_through` stalls, or `missing` shows a permanent range | Either the key image was written after the app booted (the same seqs were issued twice), or `seq_base` on the Pi does not equal PROV_SEQ0 minus 1. | If the first seq was not PROV_SEQ0: `erase_flash` and redo 6E in order. If `seq_base` is wrong: fix it with the 19.18 command, then watch `box_status`. |
 | Low `rssi` (below -93) | The antenna is loose or badly placed, or coverage is poor. | Check the antenna is tight and the SIM is seated. Move the mount if you can. OTA offers need -93 or better, so the box simply will not get an offer. |
 | Low battery (below 12.4 V, or `power_state` not 0) | The panel is off or shaded, the battery is flat, or a lead is loose. | Check the panel lead, the fuse and the controller. The load-shedding steps will cut the modem and photos until it recovers. Do not cable the box. |
+| `mac_check.sh` cannot reach the Pi (`PIHEALTH` or `PIDB` FAIL) | A wrong `--pi` address, the Pi is off, or you are not on its network. | Use `http://<pi-lan-ip>:5000` exactly: no `:5001`, no `/v1`. On the Pi: `systemctl status agrisync-api`. |
+| `SIGGET` FAIL with `401` | `clock_skew`: this Mac's clock is off. `unauthorized`: the key file on the Mac is not the key in the Pi's `device-keys.json`. | Fix the Mac clock, or compare `KEYFP` with the Pi's (section 2). A `404` is a PASS: nothing is on offer. |
+| The build refuses the keys (FIELD marker, TEST key, or no match with `AGRISYNC_KEYS_DIR`) | `src/keys_pub.h` is a test or bench header, or the shell has no `AGRISYNC_KEYS_DIR`. | `export AGRISYNC_KEYS_DIR=~/agrisync-keys`, redo 19.5 with `--field`, then run the three checks in 19.6. |
 | The Pi returns 200 to the old key | The device record or `device-keys.json` still holds the old key. | STOP. Redo 19.15 and 19.18. Do not install. |
 | A bench entry on the Pi fails the fingerprint match | The Pi holds something that is not the bench key. | STOP. Do not replace it. |
 | The dump's expected and received differ | An interrupted dump. | Run 0.3 again. Do not reflash. |
