@@ -19,7 +19,7 @@ Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix round 3 and 1 the field-key tripwire, all committed and in final review; 6 are the OTA and key-trust proof and Rootstock e2e, in progress).
+Rows in section 2: PROVEN-HOST 128, HARDWARE-PENDING 31, OPEN 0. Final Opus review of main.cpp and the sim: SHIP. Nothing is DEFERRED-OTA.
 
 ## 2. Tables
 
@@ -33,14 +33,14 @@ Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix roun
 | T1 public key header matches PEM | tool test [a] | `tools/keys.py check`; `test_tools.py` key tests | 46c7399 | PROVEN-HOST |
 | T1 build env rules (faults only in bench envs, bench image only in cell-bench) | tool test | `test_build_env.py::test_faults_in_bench_envs`, `test_field_envs_refuse_any_fault`, `test_bench_image_only_in_cell_bench`, `test_host_regex`, `test_each_fault_defines_exactly_its_macro` | 0935ff3, 54004d3 | PROVEN-HOST |
 | T13 field builds carry no BENCH_FAULT / BENCH_IMAGE / BENCH_CELL_HOST code | static check | `test/fault_guard_check.py` | 54004d3 | PROVEN-HOST |
-| fault_guard recursive scan (rglob) | static check | fault_guard rglob | | OPEN (fix round 3 in progress) |
-| LINK_HOST tripwire | static check | | | OPEN (fix round 3 in progress) |
+| fault_guard recursive scan (rglob) | static check | `test/fault_guard_check.py` scans `src/` recursively; run_all fault_guard suite | 54004d3 | PROVEN-HOST |
+| LINK_HOST tripwire | static check | `test/glue_check.py` LINK_CASES, incl. the BENCH_CELL_HOST case; mutants killed by `run_checks` | 9bd422b, f63416c | PROVEN-HOST |
 | PROV_SEQ0 required at build (`#error`) | static check | `main.cpp` `#error` present | 6397849 | PROVEN-HOST |
-| PROV_SEQ0 digit check | static check | | | OPEN (fix round 3 in progress) |
+| PROV_SEQ0 digit check | static check | `tools/test_build_env.py` rejects a non-digit PROV_SEQ0 | a17cb80 | PROVEN-HOST |
 | TRANSPORT must be 1 or 2 | static check | `main.cpp` `#error` for unset/invalid | 6397849 | PROVEN-HOST |
-| TRANSPORT==2 `#error` | static check | | | OPEN (fix round 3 in progress) |
-| main.cpp: trialTick before the commsCycle early returns | host test | | | OPEN (fix round 3 in progress) |
-| photo-glue tests | host test | | | OPEN (fix round 3 in progress) |
+| TRANSPORT==2 `#error` | static check | `test/fault_guard_check.py` requires the `#error` for TEST keys in a non-bench cellular build; mutant killed | 2cfd7ad | PROVEN-HOST |
+| main.cpp: trialTick before the commsCycle early returns | host test | `test/glue_check.py` pins trialTick before the early returns and `trialLinkUp(false)` in the `!up` branch; `test/trial_host.cpp` `registration_lost_is_not_link_time` | 9bd422b, 25b8f79 | PROVEN-HOST |
+| photo-glue tests | host test | `test/glue_check.py` photo glue cases | 9bd422b | PROVEN-HOST |
 | Bluetooth memory released, CPU 80 MHz | static check | `main.cpp` `esp_bt_controller_mem_release`, `setCpuFrequencyMhz(80)`; runtime effect on bench | 61002f8 | HARDWARE-PENDING |
 | Board B build and fits huge_app | static check | `pio run -e esp32cam` from a clean `git archive` of 835e216, scratch PlatformIO core: 513299 of 3145728 bytes (16.3%), huge_app.csv | 95742af | PROVEN-HOST |
 | Board B cannot be updated over the air (no OTA code; huge_app.csv has one app slot) | static check | `firmware/esp32cam_capture/src` has no OTA path; its image must be final at install and is changed only by hand with a cable | 95742af | PROVEN-HOST (by design) |
@@ -75,17 +75,17 @@ Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix roun
 | T13 PROV_SEQ0 seeds first seq | host test | `mainlogic_host_test::prov_seq0_seeds_first_seq` | 39aee68 | PROVEN-HOST |
 | Cross-check against Rootstock protocol vectors (152) | sim scenario [a] | `sim/run_e2e.sh vectors` | 069c83b | PROVEN-HOST |
 | Rootstock live stack end-to-end | sim scenario | `run_e2e.sh rootstock` (Rootstock's real `create_app` via `sim/rs_stack.py`, fake clock, with controls): steady outage crash ota_* all PASS; live 5001 (real clock) steady outage crash PASS; mock 14 scenarios PASS, vectors 145 agree 0 disagree 7 n/a | abeea40 | PROVEN-HOST |
-| OTA enabled only by signed settings; offer ignored while ota_enabled=0 | sim scenario | `run_e2e.sh` `ota_enable` (mock and rootstock) | abeea40 | PROVEN-HOST |
+| OTA enabled only by signed settings; offer ignored while ota_enabled=0 | sim scenario | `run_e2e.sh` `ota_enable`: the box's own refusal while ota_enabled=0 is exercised on the mock; on Rootstock the server withholds the offer (real gate), and the enabled path runs to `ok:<ver>` | abeea40 | PROVEN-HOST |
 | OTA happy path: manifest, chunks, image sig+sha, install, trial, markValid, `ok:<ver>` acked | sim scenario | `run_e2e.sh` `ota` (mock) and `ota_enable` (rootstock) run to `ok:1.7.1` seen by the server | abeea40 | PROVEN-HOST |
 | OTA trial failure rolls back to the old slot and reports `rolled_back:<ver>` | sim scenario | `run_e2e.sh` `ota_rollback` (mock and rootstock) | abeea40 | PROVEN-HOST |
-| Bad image (sha, sig, truncated chunk) gives `fail:<stage>:<ver>`, nothing installed | sim scenario | `run_e2e.sh` `ota_bad_image` (mock and rootstock) | abeea40 | PROVEN-HOST |
+| Bad image (sha, sig, truncated chunk) gives `fail:<stage>:<ver>`, nothing installed | sim scenario | `run_e2e.sh` `ota_bad_image` (mock and rootstock; the truncated chunk is injected box-side, the sha fault is a byte flipped by the control route) | abeea40 | PROVEN-HOST |
 | Bad manifests refused (sig, expired, wrong hw, downgrade, replay) | sim scenario | `run_e2e.sh` `ota_bad` (mock) | 069c83b | PROVEN-HOST [a] |
 
 ### 2.3 Auth and keys (T1, T4, T16)
 
 | Requirement | Proof type | Proof | Commit | Status |
 |---|---|---|---|---|
-| Field build refuses TEST, bench or mismatched release/settings keys (FIELD marker, denylist, AGRISYNC_KEYS_DIR match) | tool test | `tools/test_build_env.py`, in progress | | OPEN |
+| Field build refuses TEST, bench or mismatched release/settings keys (FIELD marker, denylist, AGRISYNC_KEYS_DIR match) | tool test | `tools/test_build_env.py` (45 tests: FIELD marker, denylist, AGRISYNC_KEYS_DIR match, bench envs, CELL_APN, `$PROJECT_SRC_DIR`, comments) and `tools/test_mac_check.py` KEYS-* checks; real pio build refusal shown on the scratch tree | f7c364f, 2129a1a, 2cfd7ad, a45559c, dad7c76 | PROVEN-HOST |
 | Box accepts a release and settings signed with its own key, and refuses one signed with a TEST key | sim scenario | `run_e2e.sh` `ota_trust_field`, `ota_trust_release`, `ota_trust_settings` (mock and rootstock) | abeea40 | PROVEN-HOST |
 | Real release and settings keys generated, backed up offline, public header committed with the FIELD marker | field step | INSTALL.md 19.3-19.5 (user step; `~/agrisync-keys` does not exist yet) | | HARDWARE-PENDING |
 | Telemetry POST signs the send time | host test | `modem_host_test::post_signs_send_time` | 392c3cd | PROVEN-HOST |
@@ -182,12 +182,12 @@ Rows in section 2: PROVEN-HOST 113, HARDWARE-PENDING 31, OPEN 15 (8 are fix roun
 | Board A camctl: power hook and modem interlock | host test | `cam_power_hook_and_modem_interlock` | eed7961 | PROVEN-HOST |
 | Board A camera slot in main | host test | `mainlogic_host_test::camera_*` | b2865e8 | PROVEN-HOST |
 | Photo failure counted | host test | `mainlogic_host_test::photo_*` | 54004d3 | PROVEN-HOST |
-| A failed photo charge skips the POST | host test | | | OPEN (fix round 3 in progress) |
+| A failed photo charge skips the POST | host test | `test/glue_check.py` and mainlogic host test: a failed photo charge skips the POST | 9bd422b | PROVEN-HOST |
 | Board B capture: exposure settles; gives up at max frames | host test [a] | `capture_host_test::stable_after_settling`, `gives_up_at_max_frames` | 7e4b51f | PROVEN-HOST |
 | Board B capture: retry when too bright or too dark; no retry in range; manual fallback | host test [a] | `retry_when_too_bright`, `retry_when_too_dark`, `no_retry_in_range`, `manual_fallback_after_failed_retry_bright`, `manual_fallback_after_failed_retry_dark` | 0c2f98c | PROVEN-HOST |
 | Board B flash LED held low; camera config | host test [a] | `flash_led_held_low`, `camcfg_*` | 6af3aed | PROVEN-HOST |
 | Board B releases GPIO holds first in setup | static check [a] | `esp32cam_capture/test/run_tests.sh` (`setup_releases_gpio_holds_first`) | 6af3aed | PROVEN-HOST |
-| Photo-glue tests | host test | | | OPEN (fix round 3 in progress) |
+| Photo-glue tests | host test | `test/glue_check.py` photo glue cases | 9bd422b | PROVEN-HOST |
 | Photo done pulse seen on Board B LED | bench step | bench-steps.md camera part (DONE pulse question) | | HARDWARE-PENDING |
 | Camera mount, aim, no sky in frame | field step | task-17-desk-build.md F19 | | HARDWARE-PENDING |
 
