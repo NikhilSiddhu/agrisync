@@ -62,9 +62,10 @@ static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq 
 
 /*
  * Bench fault images (T18 bench, T19 R5-R7 gate). tools/build_env.py defines at most one
- * BENCH_FAULT_<NAME> from BENCH_FAULT=...; a default build defines none, so none of the fault code
- * below is compiled into a field image (test/fault_guard_check.py proves every use sits inside a
- * positive #if BENCH_FAULT_ guard). A fault image says so loudly in the boot banner and in `?`.
+ * BENCH_FAULT_<NAME> from BENCH_FAULT=..., and only for env bench_wifi or cell_bench; a field env
+ * refuses it, so none of the fault code below is compiled into a field image
+ * (test/fault_guard_check.py proves every use sits inside a positive #if defined(BENCH_...) guard
+ * with no #else / #elif). A fault image says so loudly in the boot banner and in `?`.
  *   ctor_abort  a global constructor calls abort() before setup() (B2)
  *   setup_hang  setup() hangs before the tasks start; the task watchdog resets it (B3)
  *   bad_host    every link call goes to invalid.invalid, a reserved name that never resolves (B4)
@@ -75,17 +76,29 @@ static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq 
      defined(BENCH_FAULT_BAD_CHUNK)) > 1
 #error "at most one bench fault per image (build_env.py sets one)"
 #endif
+// One positive #if per name, no #elif / #else (fault_guard_check.py refuses them in a bench group).
 #if defined(BENCH_FAULT_CTOR_ABORT)
 #define BENCH_FAULT_NAME "ctor_abort"
-#elif defined(BENCH_FAULT_SETUP_HANG)
+#endif
+#if defined(BENCH_FAULT_SETUP_HANG)
 #define BENCH_FAULT_NAME "setup_hang"
-#elif defined(BENCH_FAULT_BAD_HOST)
+#endif
+#if defined(BENCH_FAULT_BAD_HOST)
 #define BENCH_FAULT_NAME "bad_host"
-#elif defined(BENCH_FAULT_BAD_CHUNK)
+#endif
+#if defined(BENCH_FAULT_BAD_CHUNK)
 #define BENCH_FAULT_NAME "bad_chunk"
 #endif
 #if defined(BENCH_FAULT_NAME)
 #define BENCH_FAULT_BANNER "*** BENCH FAULT " BENCH_FAULT_NAME ": bench test image, never for the field ***"
+#endif
+// env cell_bench (build_env.py): always BENCH_IMAGE; BENCH_CELL_HOST (also CELL_HOST) when a bench
+// host is named. Both say so in the boot banner and in `?`, as the faults do.
+#if defined(BENCH_IMAGE)
+#define BENCH_IMAGE_BANNER "*** BENCH IMAGE cell_bench: bench test image, never for the field ***"
+#endif
+#if defined(BENCH_CELL_HOST)
+#define BENCH_CELL_HOST_BANNER "*** BENCH HOST " BENCH_CELL_HOST ": bench test image, never for the field ***"
 #endif
 
 #if defined(BENCH_FAULT_CTOR_ABORT)
@@ -838,14 +851,16 @@ static void doCameraSlot() {
 }
 
 // One stored photo per cycle: /photo/<name>.b64 with its meta in /photo/<name>.m.
-// The tries of the photo at the head of /photo (local, and Pi failures counted while the readings
-// are acked: mlPhotoNext), kept in /photo/<name>.n as two bytes so they count across slots and
-// reboots; a RAM copy covers a failed write. Called under fsLock.
+// The tries of the photo at the head of /photo (local, charged before each POST: mlPhotoCharge,
+// and Pi 5xx counted while the readings are acked: mlPhotoSettle), kept in /photo/<name>.n as two
+// bytes so they count across slots, crashes and reboots; a RAM copy covers a failed write and is
+// the latest value while it names this photo. Called under fsLock.
 static uint32_t g_photoBad = 0;   // photos set aside this boot (logged; shown by '?')
 static char s_ptName[48] = "";
 static PhotoTries s_ptRam;
 
 static PhotoTries photoTriesGet(const char *pN, const char *name) {
+  if (!strcmp(s_ptName, name)) return s_ptRam;
   uint8_t b[2];
   size_t n = 0;
   if (LittleFS.exists(pN)) {
@@ -855,12 +870,7 @@ static PhotoTries photoTriesGet(const char *pN, const char *name) {
       f.close();
     }
   }
-  PhotoTries t = mlPhotoTriesUnpack(b, n);
-  if (!strcmp(s_ptName, name)) {
-    if (s_ptRam.local > t.local) t.local = s_ptRam.local;
-    if (s_ptRam.pi > t.pi) t.pi = s_ptRam.pi;
-  }
-  return t;
+  return mlPhotoTriesUnpack(b, n);
 }
 
 static void photoTriesPut(const char *pN, const char *name, const PhotoTries &t) {
@@ -871,6 +881,27 @@ static void photoTriesPut(const char *pN, const char *name, const PhotoTries &t)
   File f = LittleFS.open(pN, "w");
   if (!f || f.write(b, n) != (size_t)n) Serial.printf("[photo] %s: try count kept in RAM only\n", name);
   if (f) f.close();
+}
+
+// The head photo is done (PHN_DELETE) or set aside (PHN_QUARANTINE). Called under fsLock.
+static void photoFinish(PhotoNext nx, const char *name, const char *pB64, const char *pMeta, const char *pN,
+                        const PhotoTries &t) {
+  if (nx == PHN_QUARANTINE) {
+    // Only the latest one is kept, as /photo/bad.q (+ bad.qm), for the desk; it is not a .b64
+    // so the queue never picks it again.
+    g_photoBad++;
+    LittleFS.remove("/photo/bad.q");
+    LittleFS.remove("/photo/bad.qm");
+    if (!LittleFS.rename(pB64, "/photo/bad.q")) LittleFS.remove(pB64);
+    if (!LittleFS.rename(pMeta, "/photo/bad.qm")) LittleFS.remove(pMeta);
+    Serial.printf("[photo] %s set aside after %u local tries, %u Pi failures (%lu this boot)\n", name,
+                  (unsigned)t.local, (unsigned)t.pi, (unsigned long)g_photoBad);
+  } else {
+    LittleFS.remove(pB64);
+    LittleFS.remove(pMeta);
+  }
+  if (LittleFS.exists(pN)) LittleFS.remove(pN);
+  if (!strcmp(s_ptName, name)) s_ptName[0] = 0;
 }
 
 static void photoService(bool readingsAcked) {
@@ -895,7 +926,17 @@ static void photoService(bool readingsAcked) {
   snprintf(pB64, sizeof pB64, "/photo/%s.b64", name);
   snprintf(pMeta, sizeof pMeta, "/photo/%s.m", name);
   snprintf(pN, sizeof pN, "/photo/%s.n", name);
-  PhotoTries tries = photoTriesGet(pN, name);
+  // Charge this attempt and persist it before the POST: a body that crashes or browns the box
+  // out during the POST still uses up a try, and is set aside after ML_PHOTO_TRIES of them.
+  PhotoTries charged = photoTriesGet(pN, name);
+  if (mlPhotoCharge(charged) == PHN_QUARANTINE) {
+    Serial.printf("[photo] %s: %u local tries used (a local failure, or a crash during its POST)\n", name,
+                  (unsigned)charged.local);
+    photoFinish(PHN_QUARANTINE, name, pB64, pMeta, pN, charged);
+    fsUnlock();
+    return;
+  }
+  photoTriesPut(pN, name, charged);
   File m = LittleFS.open(pMeta, "r");
   if (m) {
     size_t n = m.readBytes(meta, sizeof meta - 1);
@@ -913,7 +954,7 @@ static void photoService(bool readingsAcked) {
   int st;
   char q[256];
   if (!readOk || mlPhotoQuery(DEVICE_ID, name, meta, q, sizeof q) < 0) {
-    st = ML_EARG;   // a local failure: counted, kept for a later slot (mlPhotoNext)
+    st = ML_EARG;   // a local failure: the charge stands, kept for a later slot (mlPhotoSettle)
   } else {
     static char rep[256];
     crumb(STG_POST);
@@ -921,35 +962,20 @@ static void photoService(bool readingsAcked) {
     noteLink(st);
   }
   free(body);
-  PhotoTries after = tries;
+  PhotoTries after = charged;
   PhotoTry pt;
   pt.status = st;
   pt.readingsAcked = readingsAcked;
-  PhotoNext nx = mlPhotoNext(pt, after);
+  PhotoNext nx = mlPhotoSettle(pt, after);
   static const char *const what[] = {"done", "kept", "set aside"};
   Serial.printf("[photo] %s: %d, %s (local tries %u/%u, Pi failures %u/%u%s)\n", name, st, what[nx],
                 (unsigned)after.local, (unsigned)ML_PHOTO_TRIES, (unsigned)after.pi, (unsigned)ML_PHOTO_PI_TRIES,
                 readingsAcked ? "" : ", readings not acked: not counted");
   fsLock();
   if (nx == PHN_KEEP) {
-    if (after.local != tries.local || after.pi != tries.pi) photoTriesPut(pN, name, after);
+    if (after.local != charged.local || after.pi != charged.pi) photoTriesPut(pN, name, after);
   } else {
-    if (nx == PHN_QUARANTINE) {
-      // Only the latest one is kept, as /photo/bad.q (+ bad.qm), for the desk; it is not a .b64
-      // so the queue never picks it again.
-      g_photoBad++;
-      LittleFS.remove("/photo/bad.q");
-      LittleFS.remove("/photo/bad.qm");
-      if (!LittleFS.rename(pB64, "/photo/bad.q")) LittleFS.remove(pB64);
-      if (!LittleFS.rename(pMeta, "/photo/bad.qm")) LittleFS.remove(pMeta);
-      Serial.printf("[photo] %s set aside after %u local failures, %u Pi failures (%lu this boot)\n", name,
-                    (unsigned)after.local, (unsigned)after.pi, (unsigned long)g_photoBad);
-    } else {
-      LittleFS.remove(pB64);
-      LittleFS.remove(pMeta);
-    }
-    if (LittleFS.exists(pN)) LittleFS.remove(pN);
-    if (!strcmp(s_ptName, name)) s_ptName[0] = 0;
+    photoFinish(nx, name, pB64, pMeta, pN, after);
   }
   fsUnlock();
 }
@@ -962,7 +988,7 @@ static char s_date[48];
 static Reply s_R;
 
 // Builds, posts and handles one batch. sentOk: acked, or nothing to send. acked: a POST was
-// answered with an ack (the link and the Pi are proven healthy this cycle: mlPhotoNext).
+// answered with an ack (the link and the Pi are proven healthy this cycle: mlPhotoSettle).
 static void batchCycle(const BoxSettings &eff, bool &sentOk, bool &acked) {
   sentOk = false;
   acked = false;
@@ -1224,6 +1250,12 @@ static void cmdStatus() {
   const SensorsRaw &raw = sensorsRaw();
   Serial.printf("%s  fw %s  core %s  idf %s  boot %lu  up_s %lu  reset %s\n", DEVICE_ID, FIRMWARE_VERSION, g_core,
                 g_idf, (unsigned long)g_boots, (unsigned long)upS(), crashReason());
+#if defined(BENCH_IMAGE)
+  Serial.println(BENCH_IMAGE_BANNER);
+#endif
+#if defined(BENCH_CELL_HOST)
+  Serial.println(BENCH_CELL_HOST_BANNER);
+#endif
 #if defined(BENCH_FAULT_NAME)
   Serial.println(BENCH_FAULT_BANNER);
 #endif
@@ -1302,14 +1334,21 @@ static void cmdModemSwitch() {
 }
 
 static void cmdCamSwitch() {
+  // Off: the supply pin goes low before Loads.cam is cleared, so the modem (G3) can never be let
+  // on while B is still powered. On: Loads.cam is published first (refused with the modem on).
   bool on;
   {
     Sh l;
     on = g_loads.cam;
-    if (on) loadsCamOff(g_loads);
-    else if (!loadsCamOn(g_loads)) { Serial.println("B: refused, the modem is on (G3)"); return; }
+    if (on) {
+      digitalWrite(PIN_CAM_EN, !CAM_EN_ON);
+      loadsCamOff(g_loads);
+    } else if (!loadsCamOn(g_loads)) {
+      Serial.println("B: refused, the modem is on (G3)");
+      return;
+    }
   }
-  digitalWrite(PIN_CAM_EN, on ? !CAM_EN_ON : CAM_EN_ON);
+  if (!on) digitalWrite(PIN_CAM_EN, CAM_EN_ON);
   g_deskHoldMs = millis();
   g_deskHold = true;
   Serial.printf("B: Board B supply %s (comms held 10 min)\n", on ? "OFF" : "ON");
@@ -1516,6 +1555,12 @@ void setup() {
   bool brown = !strcmp(crashReason(), "brownout");
   g_gate = bootGateBegin(g_brown, brown, prevUp, power_detail::thr(3, g_set));
 
+#if defined(BENCH_IMAGE)
+  Serial.println("[boot] " BENCH_IMAGE_BANNER);
+#endif
+#if defined(BENCH_CELL_HOST)
+  Serial.println("[boot] " BENCH_CELL_HOST_BANNER);
+#endif
 #if defined(BENCH_FAULT_NAME)
   Serial.println("[boot] " BENCH_FAULT_BANNER);
 #endif

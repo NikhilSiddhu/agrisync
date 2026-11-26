@@ -17,8 +17,9 @@
  *   mlGetPath        the signed GET path: &device=<id> appended last, inside the signed bytes
  *   mlPhotoQuery     the photo POST query; mlGetRetry: one retry after a dated 401
  *   mlLinkVerdict    what an HTTP result says about the link (trialLinkUp feed)
- *   mlPhotoNext      a photo POST's result: delete, keep, or set aside after 3 local failures
- *                    or 10 Pi failures counted only while the readings are acked
+ *   mlPhotoCharge    charge a photo's local try before its POST (set aside after 3)
+ *   mlPhotoSettle    a photo POST's result: delete, keep, or set aside; refunds uncounted tries
+ *                    (10 Pi 5xx counted only while the readings are acked)
  *   mlMarkCarried    the seq that carries a crash report / ota_state, set only after its append
  *   mlOkPend*        ok:<ver> kept in NVS (ps17/okpend) until acked; templated on Preferences so
  *                    this header still needs no Arduino
@@ -387,13 +388,17 @@ template <class P> bool mlOkPendLoad(P &p, const char *running) {
 
 // ------------------------------------------------------------------ photos
 // What to do with a queued photo after one attempt (one slot). Only the Pi's answer is final:
-// 200/201 sent, 400/413/507 refused for good. A local failure (malloc, file read, query build:
-// ML_EARG; the modem refusing the size: ML_ETOOBIG/ML_ELONG) may be transient, so the photo is
-// kept and a local try counted; after ML_PHOTO_TRIES it is set aside so it cannot block the queue.
-// A 5xx or transport failure counts against this photo only when a readings POST of the same
-// upload cycle was acked (the link and the Pi are proven healthy, so the failure is the photo's);
-// after ML_PHOTO_PI_TRIES of those it is set aside too. A whole-Pi outage acks no readings, so it
-// never counts. 401, 404 and the rest keep the photo without spending anything.
+// 200/201 sent, 400/413/507 refused for good. Each attempt is charged to the photo's local count
+// before its POST (mlPhotoCharge; the caller persists it), so a body that crashes or browns the
+// box out during the POST uses up its tries too. mlPhotoSettle then keeps the charge for a local
+// failure (malloc, file read, query build: ML_EARG; the modem refusing the size: ML_ETOOBIG/
+// ML_ELONG) and gives it back for anything else. After ML_PHOTO_TRIES charges the photo is set
+// aside, before a further POST, so it cannot block the queue.
+// A Pi 5xx counts against this photo only when a readings POST of the same upload cycle was acked
+// (the link and the Pi are proven healthy, so the failure is the photo's); after
+// ML_PHOTO_PI_TRIES of those it is set aside too. A whole-Pi outage acks no readings, so it never
+// counts; nor does a transport or modem-side failure (no reply, 6xx/7xx), since the Pi never
+// answered. 401, 404, 302 and the rest keep the photo without spending anything.
 static const uint8_t ML_PHOTO_TRIES = 3;
 static const uint8_t ML_PHOTO_PI_TRIES = 10;
 enum PhotoNext : uint8_t { PHN_DELETE, PHN_KEEP, PHN_QUARANTINE };
@@ -401,21 +406,33 @@ struct PhotoTries { uint8_t local = 0, pi = 0; };            // kept in /photo/<
 struct PhotoTry { int status = 0; bool readingsAcked = false; };
 
 inline bool mlPhotoLocalFail(int st) { return st == ML_EARG || st == ML_ELONG || st == ML_ETOOBIG; }
-// 5xx, no reply (<= 0, not a local code) or a modem-side 6xx/7xx code.
-inline bool mlPhotoPiFail(int st) { return !mlPhotoLocalFail(st) && (st <= 0 || st >= 500); }
+// The Pi itself answered 5xx.
+inline bool mlPhotoPiFail(int st) { return st >= 500 && st <= 599; }
 
-inline PhotoNext mlPhotoNext(const PhotoTry &t, PhotoTries &n) {
+// Before the POST: QUARANTINE (no POST) once the local tries are used up, else charge one.
+inline PhotoNext mlPhotoCharge(PhotoTries &n) {
+  if (n.local >= ML_PHOTO_TRIES) return PHN_QUARANTINE;
+  n.local++;
+  return PHN_KEEP;
+}
+
+// After the POST, on the charged count.
+inline PhotoNext mlPhotoSettle(const PhotoTry &t, PhotoTries &n) {
   const int st = t.status;
+  if (mlPhotoLocalFail(st)) return n.local >= ML_PHOTO_TRIES ? PHN_QUARANTINE : PHN_KEEP;
+  if (n.local) n.local--;
   if (st == 200 || st == 201 || st == 400 || st == 413 || st == 507) return PHN_DELETE;
-  if (mlPhotoLocalFail(st)) {
-    if (n.local < 255) n.local++;
-    return n.local >= ML_PHOTO_TRIES ? PHN_QUARANTINE : PHN_KEEP;
-  }
   if (mlPhotoPiFail(st) && t.readingsAcked) {
     if (n.pi < 255) n.pi++;
     return n.pi >= ML_PHOTO_PI_TRIES ? PHN_QUARANTINE : PHN_KEEP;
   }
   return PHN_KEEP;
+}
+
+// One whole attempt with nothing persisted in between (host tests).
+inline PhotoNext mlPhotoNext(const PhotoTry &t, PhotoTries &n) {
+  PhotoNext c = mlPhotoCharge(n);
+  return c == PHN_KEEP ? mlPhotoSettle(t, n) : c;
 }
 
 inline int mlPhotoTriesPack(const PhotoTries &n, uint8_t out[2]) {

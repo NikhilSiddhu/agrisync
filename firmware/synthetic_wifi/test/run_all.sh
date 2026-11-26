@@ -6,6 +6,10 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
+# No stale bytecode: python never writes it here (-B, and the variable for anything it starts),
+# and any left from an older run is cleared so a deleted .py cannot be served from its .pyc.
+export PYTHONDONTWRITEBYTECODE=1
+find "$root/tools" "$here" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
 MBED="$(brew --prefix mbedtls@3)"
 SSL="$(brew --prefix openssl@3)"
 [ -d "$MBED/include" ] || { echo "mbedtls@3 not found: brew install mbedtls@3" >&2; exit 2; }
@@ -48,11 +52,11 @@ done
 # Build-time settings and bench fault images (tools/build_env.py): its unit tests, and the static
 # proof that a default build carries no fault code. Skipped by a name filter, like the suites.
 if [ -z "$filter" ] || [[ "build_env fault_guard" == *"$filter"* ]]; then
-  echo "=== build_env (python -I)"
-  if python3 -I "$root/tools/test_build_env.py"; then pass=$((pass+1)); else
+  echo "=== build_env (python -I -B)"
+  if python3 -I -B "$root/tools/test_build_env.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: build_env"; fail=$((fail+1)); failed+=("build_env"); fi
-  echo "=== fault_guard (python -I)"
-  if python3 -I "$here/fault_guard_check.py"; then pass=$((pass+1)); else
+  echo "=== fault_guard (python -I -B)"
+  if python3 -I -B "$here/fault_guard_check.py"; then pass=$((pass+1)); else
     echo "TEST FAILED: fault_guard"; fail=$((fail+1)); failed+=("fault_guard"); fi
 fi
 

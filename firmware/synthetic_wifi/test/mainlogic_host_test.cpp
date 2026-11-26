@@ -514,19 +514,22 @@ int main() {
       CHECK(run(st, false, n) == PHN_KEEP);
       CHECK(n.local == 2 && n.pi == 3);
     }
-    // 401 and 404 never count, even with the readings acked (the key or the route, not this photo).
-    for (int st : {401, 404, 302}) {
+    // 401, 404 and 302 never count, even with the readings acked (the key or the route, not this
+    // photo); nor does a transport or modem-side failure (no reply, 6xx/7xx): the Pi never answered.
+    for (int st : {401, 404, 302, -1, -5, -6, -9, 0, 600, 601, 699, 700, 714}) {
       PhotoTries n;
       for (int i = 0; i < 50; i++) CHECK(run(st, true, n) == PHN_KEEP);
       CHECK(n.local == 0 && n.pi == 0);
     }
-    // 5xx and transport failures with the readings acked: this photo's fault, counted.
-    for (int st : {-1, -5, -6, -9, 0, 500, 502, 503, 599, 600, 714}) {
+    // The Pi answered 5xx while the readings were acked: this photo's fault, counted.
+    for (int st : {500, 502, 503, 599}) {
       PhotoTries n;
       CHECK(run(st, true, n) == PHN_KEEP && n.pi == 1 && n.local == 0);
     }
-    CHECK(mlPhotoPiFail(500) && mlPhotoPiFail(599) && mlPhotoPiFail(0) && mlPhotoPiFail(-1) && mlPhotoPiFail(700));
+    CHECK(mlPhotoPiFail(500) && mlPhotoPiFail(503) && mlPhotoPiFail(599));
     CHECK(!mlPhotoPiFail(499) && !mlPhotoPiFail(401) && !mlPhotoPiFail(200));
+    CHECK(!mlPhotoPiFail(0) && !mlPhotoPiFail(-1) && !mlPhotoPiFail(600) && !mlPhotoPiFail(700) &&
+          !mlPhotoPiFail(714));
     CHECK(!mlPhotoPiFail(ML_EARG) && !mlPhotoPiFail(ML_ELONG) && !mlPhotoPiFail(ML_ETOOBIG));
     // A local failure (malloc, read, query, the modem refusing the size) is never final at once:
     // kept and retried in later slots, set aside after ML_PHOTO_TRIES, acked or not.
@@ -546,34 +549,46 @@ int main() {
     run(ML_EARG, false, n);
     run(-1, false, n);
     CHECK(n.local == 1 && n.pi == 0);
-    // Saturates; a stored count already past the limit quarantines at once.
+    // A stored local count already at or past the limit quarantines at once, before any POST.
     n = PhotoTries(); n.local = 255;
     CHECK(run(ML_EARG, false, n) == PHN_QUARANTINE && n.local == 255);
     n = PhotoTries(); n.local = 7;
-    CHECK(run(ML_EARG, false, n) == PHN_QUARANTINE && n.local == 8);
+    CHECK(run(201, true, n) == PHN_QUARANTINE && n.local == 7);
+    n = PhotoTries(); n.local = ML_PHOTO_TRIES;
+    CHECK(run(201, true, n) == PHN_QUARANTINE && n.local == ML_PHOTO_TRIES);
     n = PhotoTries(); n.pi = 255;
     CHECK(run(500, true, n) == PHN_QUARANTINE && n.pi == 255);
     n = PhotoTries(); n.pi = 30;                           // stored past the limit, nothing new counted
     CHECK(run(500, false, n) == PHN_KEEP && n.pi == 30);
   }
 
-  // A minimal /photo queue run on mlPhotoNext, one head photo per upload cycle as photoService.
+  // A minimal /photo queue run as photoService does, one head photo per upload cycle: charge a
+  // local try (persisted) before the POST, settle it after. crash(): the box dies during the POST.
   struct PhotoSim {
     struct P { int id; PhotoTries n; };
     P q[8];
-    int len = 0, sent[8], nSent = 0, bad[8], nBad = 0;
+    int len = 0, sent[8], nSent = 0, bad[8], nBad = 0, posts = 0;
     void add(int id) { q[len].id = id; q[len].n = PhotoTries(); len++; }
-    void cycle(int st, bool readingsAcked) {
-      if (!len) return;
-      PhotoTry t;
-      t.status = st;
-      t.readingsAcked = readingsAcked;
-      PhotoNext nx = mlPhotoNext(t, q[0].n);
-      if (nx == PHN_KEEP) return;
+    void pop(PhotoNext nx) {
       if (nx == PHN_DELETE) sent[nSent++] = q[0].id;
       else bad[nBad++] = q[0].id;
       for (int i = 1; i < len; i++) q[i - 1] = q[i];
       len--;
+    }
+    bool charge() {   // false: set aside before the POST
+      if (!len) return false;
+      if (mlPhotoCharge(q[0].n) == PHN_QUARANTINE) { pop(PHN_QUARANTINE); return false; }
+      posts++;
+      return true;
+    }
+    void crash() { charge(); }
+    void cycle(int st, bool readingsAcked) {
+      if (!charge()) return;
+      PhotoTry t;
+      t.status = st;
+      t.readingsAcked = readingsAcked;
+      PhotoNext nx = mlPhotoSettle(t, q[0].n);
+      if (nx != PHN_KEEP) pop(nx);
     }
   };
 
@@ -592,15 +607,21 @@ int main() {
     CHECK(s.nBad == 1 && s.bad[0] == 1);
     CHECK(s.nSent == 5 && s.sent[0] == 2 && s.sent[4] == 6);
     CHECK(cycles == (int)ML_PHOTO_PI_TRIES + 5);
-    // The same with a transport failure (the link drops on the photo every time).
+    // A transport or modem-side failure on the photo is never counted, even right after an acked
+    // readings POST: the Pi never answered, so nothing says the photo is at fault.
     PhotoSim t;
     t.add(7); t.add(8);
-    for (int i = 0; i < (int)ML_PHOTO_PI_TRIES - 1; i++) t.cycle(-5, true);
-    CHECK(t.len == 2 && t.nBad == 0);
-    t.cycle(-5, true);
-    CHECK(t.len == 1 && t.nBad == 1 && t.bad[0] == 7 && t.q[0].id == 8);
+    t.cycle(500, true);
+    CHECK(t.q[0].n.pi == 1 && t.q[0].n.local == 0);
+    for (int st : {-5, -1, 0, 600, 714}) {
+      t.cycle(st, true);
+      CHECK(t.len == 2 && t.q[0].n.pi == 1 && t.q[0].n.local == 0);
+    }
+    for (int i = 0; i < 200; i++) t.cycle(i % 2 ? -5 : 714, true);
+    CHECK(t.len == 2 && t.nBad == 0 && t.q[0].n.pi == 1 && t.q[0].n.local == 0);
     t.cycle(200, true);
-    CHECK(t.len == 0 && t.nSent == 1 && t.sent[0] == 8);
+    t.cycle(200, true);
+    CHECK(t.len == 0 && t.nSent == 2 && t.sent[0] == 7 && t.sent[1] == 8);
     // Counted failures only on cycles with acked readings: interleaved outages do not count.
     PhotoSim u;
     u.add(9);
@@ -621,6 +642,56 @@ int main() {
     // The Pi comes back: everything goes, in order.
     for (int i = 0; i < 6; i++) s.cycle(201, true);
     CHECK(s.len == 0 && s.nSent == 6 && s.nBad == 0 && s.sent[0] == 1 && s.sent[5] == 6);
+  }
+
+  beginCase("photo_crash_during_post_set_aside_after_3");
+  {
+    // The charge is taken (and persisted) before the POST, so a body that takes the box down
+    // during the POST each time (crash, brownout) uses up its local tries: after ML_PHOTO_TRIES
+    // such POSTs it is set aside before a fourth, and the queue moves on.
+    PhotoSim s;
+    s.add(1); s.add(2);
+    s.crash();
+    CHECK(s.len == 2 && s.q[0].n.local == 1);
+    s.crash();
+    CHECK(s.len == 2 && s.q[0].n.local == 2);
+    s.crash();
+    CHECK(s.len == 2 && s.q[0].n.local == 3 && s.posts == 3);
+    s.cycle(201, true);                                    // never POSTed a fourth time
+    CHECK(s.posts == 3 && s.nBad == 1 && s.bad[0] == 1 && s.len == 1 && s.q[0].id == 2);
+    s.cycle(201, true);
+    CHECK(s.len == 0 && s.nSent == 1 && s.sent[0] == 2);
+    // Results that must not count give the charge back: the next crash still has its tries.
+    for (int st : {401, 404, 302, -1, -5, 0, 600, 714, 500}) {
+      PhotoSim u;
+      u.add(3);
+      u.crash();
+      CHECK(u.q[0].n.local == 1);
+      for (int i = 0; i < 20; i++) u.cycle(st, false);
+      CHECK(u.len == 1 && u.q[0].n.local == 1 && u.q[0].n.pi == 0);
+      u.crash();
+      u.crash();
+      CHECK(u.len == 1 && u.q[0].n.local == 3);
+      u.cycle(st, false);
+      CHECK(u.len == 0 && u.nBad == 1);
+    }
+    // A counted Pi 5xx gives the local charge back and counts a Pi failure instead.
+    PhotoTries n;
+    CHECK(mlPhotoCharge(n) == PHN_KEEP && n.local == 1 && n.pi == 0);
+    PhotoTry t;
+    t.status = 503;
+    t.readingsAcked = true;
+    CHECK(mlPhotoSettle(t, n) == PHN_KEEP && n.local == 0 && n.pi == 1);
+    // A local failure keeps its charge: that is the try.
+    t.status = ML_EARG;
+    CHECK(mlPhotoCharge(n) == PHN_KEEP && mlPhotoSettle(t, n) == PHN_KEEP && n.local == 1);
+    // Sent: deleted, the counts no longer matter.
+    t.status = 201;
+    CHECK(mlPhotoCharge(n) == PHN_KEEP && mlPhotoSettle(t, n) == PHN_DELETE);
+    // Settling an uncharged count never underflows.
+    n = PhotoTries();
+    t.status = 401;
+    CHECK(mlPhotoSettle(t, n) == PHN_KEEP && n.local == 0);
   }
 
   beginCase("photo_tries_file_bytes");
