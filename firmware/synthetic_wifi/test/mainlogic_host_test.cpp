@@ -431,20 +431,30 @@ int main() {
 
   beginCase("carrier_seq_marked_only_after_append");
   {
-    uint32_t cs = 0, os = 0;
-    mlMarkCarried(cs, os, 10, false, true, true, true);   // append failed: nothing carries them
-    CHECK(cs == 0 && os == 0);
-    mlMarkCarried(cs, os, 11, true, true, true, true);
-    CHECK(cs == 11 && os == 11);
-    mlMarkCarried(cs, os, 12, true, true, true, true);    // the first carrier stays
-    CHECK(cs == 11 && os == 11);
-    cs = os = 0;
-    mlMarkCarried(cs, os, 13, true, false, true, false);  // ota string changed meanwhile: not carried
-    CHECK(cs == 0 && os == 0);
-    mlMarkCarried(cs, os, 14, true, true, false, true);   // carried only the crash
-    CHECK(cs == 14 && os == 0);
-    mlMarkCarried(cs, os, 15, true, false, true, true);
-    CHECK(cs == 14 && os == 15);
+    auto rec = [](uint32_t seq, bool appended, bool crash, bool ota, bool otaSame) {
+      CarrierRecord r;
+      r.seq = seq; r.appended = appended; r.crash = crash; r.ota = ota; r.otaSame = otaSame;
+      return r;
+    };
+    Carriers c;
+    mlMarkCarried(c, rec(10, false, true, true, true));   // append failed: nothing carries them
+    CHECK(c.crashSeq == 0 && c.otaSeq == 0);
+    mlMarkCarried(c, rec(11, true, true, true, true));
+    CHECK(c.crashSeq == 11 && c.otaSeq == 11);
+    mlMarkCarried(c, rec(12, true, true, true, true));    // the first carrier stays
+    CHECK(c.crashSeq == 11 && c.otaSeq == 11);
+    c = Carriers();
+    mlMarkCarried(c, rec(13, true, false, true, false));  // ota string changed meanwhile: not carried
+    CHECK(c.crashSeq == 0 && c.otaSeq == 0);
+    mlMarkCarried(c, rec(14, true, true, false, true));   // carried only the crash
+    CHECK(c.crashSeq == 14 && c.otaSeq == 0);
+    mlMarkCarried(c, rec(15, true, false, true, true));   // only the ota_state: it lands in otaSeq
+    CHECK(c.crashSeq == 14 && c.otaSeq == 15);
+    c = Carriers();
+    mlMarkCarried(c, rec(16, true, false, true, true));   // the ota_state alone never touches crashSeq
+    CHECK(c.crashSeq == 0 && c.otaSeq == 16);
+    mlMarkCarried(c, rec(17, true, true, true, false));   // otaSame gates only the ota mark
+    CHECK(c.crashSeq == 17 && c.otaSeq == 16);
   }
 
   beginCase("ok_pending_survives_reboot_until_acked");
@@ -484,35 +494,180 @@ int main() {
 
   beginCase("photo_failure_paths");
   {
-    uint8_t t = 9;
+    auto run = [](int st, bool acked, PhotoTries &n) {
+      PhotoTry t;
+      t.status = st;
+      t.readingsAcked = acked;
+      return mlPhotoNext(t, n);
+    };
     // Sent, or refused for good by the Pi: the files go.
     for (int st : {200, 201, 400, 413, 507}) {
-      CHECK(mlPhotoNext(st, 1, t) == PHN_DELETE);
-      CHECK(t == 1);
+      for (bool acked : {false, true}) {
+        PhotoTries n; n.local = 1; n.pi = 4;
+        CHECK(run(st, acked, n) == PHN_DELETE);
+        CHECK(n.local == 1 && n.pi == 4);
+      }
     }
-    // Transport, 401, 5xx, a modem with no reply: kept, and no local try is spent.
-    for (int st : {-1, -5, -6, -9, 0, 401, 404, 500, 503}) {
-      CHECK(mlPhotoNext(st, 2, t) == PHN_KEEP);
-      CHECK(t == 2);
+    // Transport, 401, 404, 5xx with no readings acked this cycle: kept, nothing spent.
+    for (int st : {-1, -5, -6, -9, 0, 401, 404, 500, 503, 599, 600, 714}) {
+      PhotoTries n; n.local = 2; n.pi = 3;
+      CHECK(run(st, false, n) == PHN_KEEP);
+      CHECK(n.local == 2 && n.pi == 3);
     }
+    // 401 and 404 never count, even with the readings acked (the key or the route, not this photo).
+    for (int st : {401, 404, 302}) {
+      PhotoTries n;
+      for (int i = 0; i < 50; i++) CHECK(run(st, true, n) == PHN_KEEP);
+      CHECK(n.local == 0 && n.pi == 0);
+    }
+    // 5xx and transport failures with the readings acked: this photo's fault, counted.
+    for (int st : {-1, -5, -6, -9, 0, 500, 502, 503, 599, 600, 714}) {
+      PhotoTries n;
+      CHECK(run(st, true, n) == PHN_KEEP && n.pi == 1 && n.local == 0);
+    }
+    CHECK(mlPhotoPiFail(500) && mlPhotoPiFail(599) && mlPhotoPiFail(0) && mlPhotoPiFail(-1) && mlPhotoPiFail(700));
+    CHECK(!mlPhotoPiFail(499) && !mlPhotoPiFail(401) && !mlPhotoPiFail(200));
+    CHECK(!mlPhotoPiFail(ML_EARG) && !mlPhotoPiFail(ML_ELONG) && !mlPhotoPiFail(ML_ETOOBIG));
     // A local failure (malloc, read, query, the modem refusing the size) is never final at once:
-    // kept and retried in later slots, set aside after ML_PHOTO_TRIES.
+    // kept and retried in later slots, set aside after ML_PHOTO_TRIES, acked or not.
     for (int st : {ML_EARG, ML_ELONG, ML_ETOOBIG}) {
-      uint8_t n = 0;
-      CHECK(mlPhotoNext(st, n, n) == PHN_KEEP && n == 1);
-      CHECK(mlPhotoNext(st, n, n) == PHN_KEEP && n == 2);
-      CHECK(mlPhotoNext(st, n, n) == PHN_QUARANTINE && n == 3);
+      for (bool acked : {false, true}) {
+        PhotoTries n;
+        CHECK(run(st, acked, n) == PHN_KEEP && n.local == 1);
+        CHECK(run(st, acked, n) == PHN_KEEP && n.local == 2);
+        CHECK(run(st, acked, n) == PHN_QUARANTINE && n.local == 3);
+        CHECK(n.pi == 0);
+      }
     }
     CHECK(ML_PHOTO_TRIES == 3);
-    CHECK(mlPhotoNext(ML_EARG, 0, t) == PHN_KEEP && t == 1);
+    CHECK(ML_PHOTO_PI_TRIES == 10);
     // A transient failure between local ones does not reset or spend the count.
-    uint8_t n = 0;
-    mlPhotoNext(ML_EARG, n, n);
-    mlPhotoNext(-1, n, n);
-    CHECK(n == 1);
+    PhotoTries n;
+    run(ML_EARG, false, n);
+    run(-1, false, n);
+    CHECK(n.local == 1 && n.pi == 0);
     // Saturates; a stored count already past the limit quarantines at once.
-    CHECK(mlPhotoNext(ML_EARG, 255, t) == PHN_QUARANTINE && t == 255);
-    CHECK(mlPhotoNext(ML_EARG, 7, t) == PHN_QUARANTINE && t == 8);
+    n = PhotoTries(); n.local = 255;
+    CHECK(run(ML_EARG, false, n) == PHN_QUARANTINE && n.local == 255);
+    n = PhotoTries(); n.local = 7;
+    CHECK(run(ML_EARG, false, n) == PHN_QUARANTINE && n.local == 8);
+    n = PhotoTries(); n.pi = 255;
+    CHECK(run(500, true, n) == PHN_QUARANTINE && n.pi == 255);
+    n = PhotoTries(); n.pi = 30;                           // stored past the limit, nothing new counted
+    CHECK(run(500, false, n) == PHN_KEEP && n.pi == 30);
+  }
+
+  // A minimal /photo queue run on mlPhotoNext, one head photo per upload cycle as photoService.
+  struct PhotoSim {
+    struct P { int id; PhotoTries n; };
+    P q[8];
+    int len = 0, sent[8], nSent = 0, bad[8], nBad = 0;
+    void add(int id) { q[len].id = id; q[len].n = PhotoTries(); len++; }
+    void cycle(int st, bool readingsAcked) {
+      if (!len) return;
+      PhotoTry t;
+      t.status = st;
+      t.readingsAcked = readingsAcked;
+      PhotoNext nx = mlPhotoNext(t, q[0].n);
+      if (nx == PHN_KEEP) return;
+      if (nx == PHN_DELETE) sent[nSent++] = q[0].id;
+      else bad[nBad++] = q[0].id;
+      for (int i = 1; i < len; i++) q[i - 1] = q[i];
+      len--;
+    }
+  };
+
+  beginCase("photo_pi_rejects_one_body_queue_moves_on");
+  {
+    // Photo 1's body always gets a 500, while the readings POST of the same cycle is acked: after
+    // ML_PHOTO_PI_TRIES counted failures it is set aside and the photos behind it go.
+    PhotoSim s;
+    for (int id = 1; id <= 6; id++) s.add(id);
+    int cycles = 0;
+    while (s.len && cycles < 100) {
+      s.cycle(s.q[0].id == 1 ? 500 : 201, true);
+      cycles++;
+      if (cycles < (int)ML_PHOTO_PI_TRIES) CHECK(s.len == 6 && s.q[0].n.pi == cycles);
+    }
+    CHECK(s.nBad == 1 && s.bad[0] == 1);
+    CHECK(s.nSent == 5 && s.sent[0] == 2 && s.sent[4] == 6);
+    CHECK(cycles == (int)ML_PHOTO_PI_TRIES + 5);
+    // The same with a transport failure (the link drops on the photo every time).
+    PhotoSim t;
+    t.add(7); t.add(8);
+    for (int i = 0; i < (int)ML_PHOTO_PI_TRIES - 1; i++) t.cycle(-5, true);
+    CHECK(t.len == 2 && t.nBad == 0);
+    t.cycle(-5, true);
+    CHECK(t.len == 1 && t.nBad == 1 && t.bad[0] == 7 && t.q[0].id == 8);
+    t.cycle(200, true);
+    CHECK(t.len == 0 && t.nSent == 1 && t.sent[0] == 8);
+    // Counted failures only on cycles with acked readings: interleaved outages do not count.
+    PhotoSim u;
+    u.add(9);
+    for (int i = 0; i < 40; i++) u.cycle(500, i % 4 == 0);   // 10 acked cycles out of 40
+    CHECK(u.nBad == 1 && u.len == 0);
+  }
+
+  beginCase("photo_pi_outage_quarantines_nothing");
+  {
+    // The whole Pi answers 500 for 48 simulated hours (uploads every 15 min, plus the 2 min
+    // backoff cadence): no readings POST is acked, so no photo is ever counted or set aside.
+    PhotoSim s;
+    for (int id = 1; id <= 6; id++) s.add(id);
+    const int cycles = 48 * 60 / 2;                        // the fastest cadence, 1440 cycles
+    for (int i = 0; i < cycles; i++) s.cycle(i % 3 ? 500 : (i % 2 ? 503 : -1), false);
+    CHECK(s.len == 6 && s.nBad == 0 && s.nSent == 0);
+    for (int i = 0; i < s.len; i++) CHECK(s.q[i].n.pi == 0 && s.q[i].n.local == 0);
+    // The Pi comes back: everything goes, in order.
+    for (int i = 0; i < 6; i++) s.cycle(201, true);
+    CHECK(s.len == 0 && s.nSent == 6 && s.nBad == 0 && s.sent[0] == 1 && s.sent[5] == 6);
+  }
+
+  beginCase("photo_tries_file_bytes");
+  {
+    // /photo/<name>.n: [local, pi]. A 1.7.0-era one-byte file reads as local only.
+    uint8_t b[2];
+    PhotoTries n; n.local = 2; n.pi = 7;
+    CHECK(mlPhotoTriesPack(n, b) == 2 && b[0] == 2 && b[1] == 7);
+    PhotoTries r = mlPhotoTriesUnpack(b, 2);
+    CHECK(r.local == 2 && r.pi == 7);
+    r = mlPhotoTriesUnpack(b, 1);
+    CHECK(r.local == 2 && r.pi == 0);
+    r = mlPhotoTriesUnpack(b, 0);
+    CHECK(r.local == 0 && r.pi == 0);
+    r = mlPhotoTriesUnpack(nullptr, 2);
+    CHECK(r.local == 0 && r.pi == 0);
+  }
+
+  beginCase("camera_gpio_needs_loads_cam");
+  {
+    // PIN_CAM_EN may go on only while Loads.cam is published (camPower's loadsCamOn succeeded).
+    Loads l;
+    CHECK(!mlCamGpioAllowed(16, true, 16, l));
+    CHECK(mlCamGpioAllowed(16, false, 16, l));             // off is always allowed
+    CHECK(mlCamGpioAllowed(17, true, 16, l));              // IO0 is not the supply
+    l.modem = true;
+    CHECK(!loadsCamOn(l) && !mlCamGpioAllowed(16, true, 16, l));
+    l.modem = false;
+    CHECK(loadsCamOn(l) && mlCamGpioAllowed(16, true, 16, l));
+  }
+
+  beginCase("camera_due_args_by_name");
+  {
+    // mlCamDue hands camDue each named field in its own place.
+    struct Probe { static bool due(const int &s, int localMinutes, uint8_t powerState, uint32_t lastShotMin,
+                                   bool timeKnown, int16_t panelMv) {
+      return s == 77 && localMinutes == 123456 && powerState == 2 && lastShotMin == 98765u && timeKnown &&
+             panelMv == 6543;
+    } };
+    CamDueIn in;
+    in.localMin = 123456; in.powerState = 2; in.lastShotMin = 98765u; in.timeKnown = true; in.panelMv = 6543;
+    int s = 77;
+    CHECK(mlCamDue(Probe::due, s, in));
+    in.timeKnown = false;
+    CHECK(!mlCamDue(Probe::due, s, in));
+    CamDueIn d;
+    CHECK(d.localMin == -1 && d.powerState == 0 && d.lastShotMin == ML_CAM_NEVER && !d.timeKnown && d.panelMv == -1);
   }
 
   beginCase("camera_slot_local_minutes");

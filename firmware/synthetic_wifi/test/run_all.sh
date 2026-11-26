@@ -45,6 +45,17 @@ for src in "$here"/*_host_test.cpp; do
     echo "TEST FAILED: $name"; fail=$((fail+1)); failed+=("$name"); fi
 done
 
+# Build-time settings and bench fault images (tools/build_env.py): its unit tests, and the static
+# proof that a default build carries no fault code. Skipped by a name filter, like the suites.
+if [ -z "$filter" ] || [[ "build_env fault_guard" == *"$filter"* ]]; then
+  echo "=== build_env (python -I)"
+  if python3 -I "$root/tools/test_build_env.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: build_env"; fail=$((fail+1)); failed+=("build_env"); fi
+  echo "=== fault_guard (python -I)"
+  if python3 -I "$here/fault_guard_check.py"; then pass=$((pass+1)); else
+    echo "TEST FAILED: fault_guard"; fail=$((fail+1)); failed+=("fault_guard"); fi
+fi
+
 echo
 [ "$drift" -eq 0 ] || { fail=$((fail+1)); failed+=("drift check"); }
 echo "suites passed: $pass, failed: $fail"

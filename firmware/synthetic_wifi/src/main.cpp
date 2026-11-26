@@ -60,6 +60,46 @@
 #endif
 static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq (>= 1)");
 
+/*
+ * Bench fault images (T18 bench, T19 R5-R7 gate). tools/build_env.py defines at most one
+ * BENCH_FAULT_<NAME> from BENCH_FAULT=...; a default build defines none, so none of the fault code
+ * below is compiled into a field image (test/fault_guard_check.py proves every use sits inside a
+ * positive #if BENCH_FAULT_ guard). A fault image says so loudly in the boot banner and in `?`.
+ *   ctor_abort  a global constructor calls abort() before setup() (B2)
+ *   setup_hang  setup() hangs before the tasks start; the task watchdog resets it (B3)
+ *   bad_host    every link call goes to invalid.invalid, a reserved name that never resolves (B4)
+ *   bad_chunk   every OTA chunk GET path is mangled, so each fetch fails and the trial's path check
+ *               (TRIAL_OTA_PATH_OK) is never met (B5)
+ */
+#if (defined(BENCH_FAULT_CTOR_ABORT) + defined(BENCH_FAULT_SETUP_HANG) + defined(BENCH_FAULT_BAD_HOST) + \
+     defined(BENCH_FAULT_BAD_CHUNK)) > 1
+#error "at most one bench fault per image (build_env.py sets one)"
+#endif
+#if defined(BENCH_FAULT_CTOR_ABORT)
+#define BENCH_FAULT_NAME "ctor_abort"
+#elif defined(BENCH_FAULT_SETUP_HANG)
+#define BENCH_FAULT_NAME "setup_hang"
+#elif defined(BENCH_FAULT_BAD_HOST)
+#define BENCH_FAULT_NAME "bad_host"
+#elif defined(BENCH_FAULT_BAD_CHUNK)
+#define BENCH_FAULT_NAME "bad_chunk"
+#endif
+#if defined(BENCH_FAULT_NAME)
+#define BENCH_FAULT_BANNER "*** BENCH FAULT " BENCH_FAULT_NAME ": bench test image, never for the field ***"
+#endif
+
+#if defined(BENCH_FAULT_CTOR_ABORT)
+#include <esp_rom_sys.h>
+// Runs during C++ static init, before setup() and before Serial: the ROM printf still reaches UART0.
+struct BenchFaultCtorAbort {
+  BenchFaultCtorAbort() {
+    esp_rom_printf("\n" BENCH_FAULT_BANNER "\nabort() in a global constructor\n");
+    abort();
+  }
+};
+static BenchFaultCtorAbort s_benchFaultCtorAbort;
+#endif
+
 #if !defined(TRANSPORT) || (TRANSPORT != 1 && TRANSPORT != 2)
 #error "TRANSPORT must be 2 (the field, cellular) or 1 (bench WiFi, env bench_wifi)"
 #endif
@@ -137,6 +177,10 @@ static Modem g_modem(Serial2, PIN_MODEM_RX, PIN_MODEM_TX, CELL_APN);
 static GuardedOps g_ops(g_modem);
 #define LINK_HOST CELL_HOST
 #endif
+#if defined(BENCH_FAULT_BAD_HOST)
+#undef LINK_HOST
+#define LINK_HOST "invalid.invalid"   // RFC 6761: .invalid never resolves
+#endif
 RTC_NOINIT_ATTR static ModemCtl g_mctl;
 RTC_NOINIT_ATTR static BrownoutRtc g_brown;
 RTC_NOINIT_ATTR static HeartbeatRtc g_hb;
@@ -151,8 +195,7 @@ static Loads g_loads;                    // sh
 static char g_steps[MODEM_STEPS_JSON_MAX] = "{}";   // sh
 static char g_otaPub[48] = "";           // sh: the ota_state to report ("" = null)
 static uint8_t g_otaKind = 0;            // sh: 1 trial report, 2 otaReport, 3 ok after trial
-static uint32_t g_otaSeq = 0;            // sh: first seq that carried g_otaPub
-static uint32_t g_crashSeq = 0;          // sh: first seq that carried the pending crash
+static Carriers g_carry;                 // sh: first seqs that carried g_otaPub / the pending crash
 
 static SeqAllocator g_seq;
 static volatile uint32_t g_lastSeq = 0;
@@ -345,7 +388,13 @@ static void sampleOnce() {
   if (!appended) Serial.printf("[queue] append failed, seq %lu\n", (unsigned long)seq);
   else g_healthy = true;
   Sh l;   // the crash / ota_state is carried only once this record is in the queue
-  mlMarkCarried(g_crashSeq, g_otaSeq, seq, appended, carriedCrash, carriedOta, !strcmp(otaSnap, g_otaPub));
+  CarrierRecord cr;
+  cr.seq = seq;
+  cr.appended = appended;
+  cr.crash = carriedCrash;
+  cr.ota = carriedOta;
+  cr.otaSame = !strcmp(otaSnap, g_otaPub);
+  mlMarkCarried(g_carry, cr);
 }
 
 static void samplerTask(void *) {
@@ -486,7 +535,17 @@ int otaFetch(const String &path, String &out) {
   static char buf[4608];
   out = String();
   char pq[256];
-  if (mlGetPath(path.c_str(), DEVICE_ID, pq, sizeof pq) < 0) return -1;
+  const char *get = path.c_str();
+#if defined(BENCH_FAULT_BAD_CHUNK)
+  static const char kChunk[] = "/api/v1/firmware/chunk?";
+  String bad;
+  if (path.startsWith(kChunk)) {   // the Pi answers 404, so every chunk and the trial path check fail
+    bad = String("/api/v1/firmware/chunk-bench-fault?") + path.substring(sizeof kChunk - 1);
+    get = bad.c_str();
+    Serial.println("[ota] BENCH FAULT bad_chunk: chunk path mangled");
+  }
+#endif
+  if (mlGetPath(get, DEVICE_ID, pq, sizeof pq) < 0) return -1;
   crumb(STG_OTA);
   int st = mlGetRetry([&] { return g_modem.getSigned17(pq, buf, sizeof buf); },
                       [&] { return g_modem.lastDate()[0] != 0; });
@@ -501,14 +560,14 @@ static void onAcked(uint32_t a) {
   uint8_t kind = 0;
   {
     Sh l;
-    if (g_crashSeq && a >= g_crashSeq) {
+    if (g_carry.crashSeq && a >= g_carry.crashSeq) {
       if (crashPending()) crashAcked();
-      g_crashSeq = 0;
+      g_carry.crashSeq = 0;
     }
-    if (g_otaSeq && a >= g_otaSeq) {
+    if (g_carry.otaSeq && a >= g_carry.otaSeq) {
       kind = g_otaKind;
       g_otaPub[0] = 0;
-      g_otaSeq = 0;
+      g_carry.otaSeq = 0;
       g_otaKind = 0;
     }
   }
@@ -529,7 +588,7 @@ static void refreshOtaPub() {
   else if (g_okPending && otaStateFormat(s, sizeof s, OTA_ST_OK, OTA_STG_FETCH, FIRMWARE_VERSION)) kind = 3;
   if (!kind) s[0] = 0;
   Sh l;
-  if (strcmp(s, g_otaPub)) { strlcpy(g_otaPub, s, sizeof g_otaPub); g_otaSeq = 0; }
+  if (strcmp(s, g_otaPub)) { strlcpy(g_otaPub, s, sizeof g_otaPub); g_carry.otaSeq = 0; }
   g_otaKind = kind;
 }
 
@@ -636,8 +695,20 @@ static bool camModemOn(void *) {
 // Published before B's supply goes on and after it goes off: modemUp and desk M refuse meanwhile.
 static void camPowerHook(void *, bool on) {
   Sh l;
-  if (on) loadsCamOn(g_loads);
-  else loadsCamOff(g_loads);
+  if (!on) loadsCamOff(g_loads);
+  else if (!loadsCamOn(g_loads)) Serial.println("[cam] power-on refused: the modem is on (G3)");
+}
+// The supply pin itself refuses to go on unless Loads.cam was published: camPower(true) above is
+// refused with the modem on, and camctl must never power B past that (mlCamGpioAllowed).
+static void (*s_camGpioReal)(void *, int, bool) = nullptr;
+static void camGpio(void *ctx, int pin, bool on) {
+  bool ok;
+  {
+    Sh l;
+    ok = mlCamGpioAllowed(pin, on, PIN_CAM_EN, g_loads);
+  }
+  if (!ok) { Serial.println("[cam] PIN_CAM_EN on refused: Loads.cam is not set (G3)"); return; }
+  s_camGpioReal(ctx, pin, on);
 }
 static void camLog(void *, const char *s) { Serial.printf("[cam] %s\n", s); }
 
@@ -712,6 +783,8 @@ static bool camStore(void *, const CamShot &s) {
 static void camSetup() {
   photoReceiverBegin();
   s_camHw = camHwDefault();
+  s_camGpioReal = s_camHw.gpio;
+  s_camHw.gpio = camGpio;
   s_camHw.modemOn = camModemOn;
   s_camHw.store = camStore;
   s_camHw.log = camLog;
@@ -740,7 +813,13 @@ static void doCameraSlot() {
     known = g_tq.src != TS_NONE;
   }
   int localMin = mlLocalMinutes(nowE, known);
-  if (!camDue(s_camSet, localMin, g_pstate, s_lastShotMin, known, g_panelMv)) return;
+  CamDueIn in;
+  in.localMin = localMin;
+  in.powerState = g_pstate;
+  in.lastShotMin = s_lastShotMin;
+  in.timeKnown = known;
+  in.panelMv = g_panelMv;
+  if (!mlCamDue(camDue, s_camSet, in)) return;
   CamResult r;
   if (camDeadHold(now)) {
     r = CAM_NO_REPLY;               // dead: no power-up, and the modem stays as it is
@@ -759,35 +838,42 @@ static void doCameraSlot() {
 }
 
 // One stored photo per cycle: /photo/<name>.b64 with its meta in /photo/<name>.m.
-// Local tries of the photo at the head of /photo, kept in /photo/<name>.n (one byte) so they
-// count across slots and reboots; a RAM copy covers a failed write. Called under fsLock.
+// The tries of the photo at the head of /photo (local, and Pi failures counted while the readings
+// are acked: mlPhotoNext), kept in /photo/<name>.n as two bytes so they count across slots and
+// reboots; a RAM copy covers a failed write. Called under fsLock.
 static uint32_t g_photoBad = 0;   // photos set aside this boot (logged; shown by '?')
 static char s_ptName[48] = "";
-static uint8_t s_ptRam = 0;
+static PhotoTries s_ptRam;
 
-static uint8_t photoTriesGet(const char *pN, const char *name) {
-  uint8_t t = 0;
+static PhotoTries photoTriesGet(const char *pN, const char *name) {
+  uint8_t b[2];
+  size_t n = 0;
   if (LittleFS.exists(pN)) {
     File f = LittleFS.open(pN, "r");
     if (f) {
-      int c = f.read();
-      if (c >= 0) t = (uint8_t)c;
+      n = f.read(b, sizeof b);
       f.close();
     }
   }
-  if (!strcmp(s_ptName, name) && s_ptRam > t) t = s_ptRam;
+  PhotoTries t = mlPhotoTriesUnpack(b, n);
+  if (!strcmp(s_ptName, name)) {
+    if (s_ptRam.local > t.local) t.local = s_ptRam.local;
+    if (s_ptRam.pi > t.pi) t.pi = s_ptRam.pi;
+  }
   return t;
 }
 
-static void photoTriesPut(const char *pN, const char *name, uint8_t t) {
+static void photoTriesPut(const char *pN, const char *name, const PhotoTries &t) {
   strlcpy(s_ptName, name, sizeof s_ptName);
   s_ptRam = t;
+  uint8_t b[2];
+  int n = mlPhotoTriesPack(t, b);
   File f = LittleFS.open(pN, "w");
-  if (!f || f.write(&t, 1) != 1) Serial.printf("[photo] %s: try count kept in RAM only\n", name);
+  if (!f || f.write(b, n) != (size_t)n) Serial.printf("[photo] %s: try count kept in RAM only\n", name);
   if (f) f.close();
 }
 
-static void photoService() {
+static void photoService(bool readingsAcked) {
   char name[48] = "";
   fsLock();
   File d = LittleFS.open("/photo");
@@ -809,7 +895,7 @@ static void photoService() {
   snprintf(pB64, sizeof pB64, "/photo/%s.b64", name);
   snprintf(pMeta, sizeof pMeta, "/photo/%s.m", name);
   snprintf(pN, sizeof pN, "/photo/%s.n", name);
-  uint8_t tries = photoTriesGet(pN, name);
+  PhotoTries tries = photoTriesGet(pN, name);
   File m = LittleFS.open(pMeta, "r");
   if (m) {
     size_t n = m.readBytes(meta, sizeof meta - 1);
@@ -835,14 +921,18 @@ static void photoService() {
     noteLink(st);
   }
   free(body);
-  uint8_t after = tries;
-  PhotoNext nx = mlPhotoNext(st, tries, after);
+  PhotoTries after = tries;
+  PhotoTry pt;
+  pt.status = st;
+  pt.readingsAcked = readingsAcked;
+  PhotoNext nx = mlPhotoNext(pt, after);
   static const char *const what[] = {"done", "kept", "set aside"};
-  Serial.printf("[photo] %s: %d, %s (local tries %u/%u)\n", name, st, what[nx], (unsigned)after,
-                (unsigned)ML_PHOTO_TRIES);
+  Serial.printf("[photo] %s: %d, %s (local tries %u/%u, Pi failures %u/%u%s)\n", name, st, what[nx],
+                (unsigned)after.local, (unsigned)ML_PHOTO_TRIES, (unsigned)after.pi, (unsigned)ML_PHOTO_PI_TRIES,
+                readingsAcked ? "" : ", readings not acked: not counted");
   fsLock();
   if (nx == PHN_KEEP) {
-    if (after != tries) photoTriesPut(pN, name, after);
+    if (after.local != tries.local || after.pi != tries.pi) photoTriesPut(pN, name, after);
   } else {
     if (nx == PHN_QUARANTINE) {
       // Only the latest one is kept, as /photo/bad.q (+ bad.qm), for the desk; it is not a .b64
@@ -852,8 +942,8 @@ static void photoService() {
       LittleFS.remove("/photo/bad.qm");
       if (!LittleFS.rename(pB64, "/photo/bad.q")) LittleFS.remove(pB64);
       if (!LittleFS.rename(pMeta, "/photo/bad.qm")) LittleFS.remove(pMeta);
-      Serial.printf("[photo] %s set aside after %u local failures (%lu this boot)\n", name, (unsigned)after,
-                    (unsigned long)g_photoBad);
+      Serial.printf("[photo] %s set aside after %u local failures, %u Pi failures (%lu this boot)\n", name,
+                    (unsigned)after.local, (unsigned)after.pi, (unsigned long)g_photoBad);
     } else {
       LittleFS.remove(pB64);
       LittleFS.remove(pMeta);
@@ -871,9 +961,11 @@ static char s_reply[REPLY_MAX_INPUT + 512];
 static char s_date[48];
 static Reply s_R;
 
-// Builds, posts and handles one batch. sentOk: acked. Returns false when nothing was queued.
-static void batchCycle(const BoxSettings &eff, bool &sentOk) {
+// Builds, posts and handles one batch. sentOk: acked, or nothing to send. acked: a POST was
+// answered with an ack (the link and the Pi are proven healthy this cycle: mlPhotoNext).
+static void batchCycle(const BoxSettings &eff, bool &sentOk, bool &acked) {
   sentOk = false;
+  acked = false;
   uint32_t first = 0, last = 0;
   int n = queueBuildBatch(s_arr, sizeof s_arr, eff.batch, &first, &last);
   if (n < 0) n = 0;
@@ -926,6 +1018,7 @@ static void batchCycle(const BoxSettings &eff, bool &sentOk) {
       g_lastAckMs = millis() | 1u;
       trialNote(TRIAL_ACKED_UPLOAD, millis());
       sentOk = true;
+      acked = true;
     }
     if (s_R.resendFrom >= 1) queueResendFrom((uint32_t)s_R.resendFrom);
     if (s_R.setBody[0]) applySettings(s_R);
@@ -976,8 +1069,8 @@ static uint32_t commsCycle() {
   g_rssi = (csq >= 0 && csq <= 31) ? -113 + 2 * csq : READING_NO_INT;
 
   saveSettingsIfDirty();
-  bool sentOk = false;
-  batchCycle(eff, sentOk);
+  bool sentOk = false, acked = false;
+  batchCycle(eff, sentOk, acked);
   otaService();
 
   if (g_healthy) trialNote(TRIAL_HEALTHY_SAMPLE, millis());
@@ -991,7 +1084,7 @@ static uint32_t commsCycle() {
   g_wasTrial = ta;
   refreshOtaPub();
 
-  photoService();
+  photoService(acked);
   publishSteps();
   g_modem.sleepAllowed(true);
   bool more = queueStats().unacked > 0;
@@ -1131,6 +1224,9 @@ static void cmdStatus() {
   const SensorsRaw &raw = sensorsRaw();
   Serial.printf("%s  fw %s  core %s  idf %s  boot %lu  up_s %lu  reset %s\n", DEVICE_ID, FIRMWARE_VERSION, g_core,
                 g_idf, (unsigned long)g_boots, (unsigned long)upS(), crashReason());
+#if defined(BENCH_FAULT_NAME)
+  Serial.println(BENCH_FAULT_BANNER);
+#endif
   Serial.printf("modem: %s  IMEI %s  ICCID %s  fw %s  rssi %ld  steps %s\n", g_modemOn ? "on" : "off",
                 g_imei[0] ? g_imei : "?", g_iccid[0] ? g_iccid : "?", g_mfw[0] ? g_mfw : "?", (long)g_rssi, steps);
   Serial.printf("time: tq %s  src %s  age %ld  epoch %lld  net %d\n", tq, src, age == TQ_NO_AGE ? -1L : (long)age,
@@ -1420,6 +1516,9 @@ void setup() {
   bool brown = !strcmp(crashReason(), "brownout");
   g_gate = bootGateBegin(g_brown, brown, prevUp, power_detail::thr(3, g_set));
 
+#if defined(BENCH_FAULT_NAME)
+  Serial.println("[boot] " BENCH_FAULT_BANNER);
+#endif
   Serial.printf("[boot] %s fw %s hw %s core %s idf %s boot %lu reset %s prev up_s %lu\n", DEVICE_ID, FIRMWARE_VERSION,
                 HW_ID, g_core, g_idf, (unsigned long)g_boots, crashReason(), (unsigned long)prevUp);
   Serial.printf("[boot] modem gate %u mV, hold %lu ms; trial %s; key %s; modem identity printed at first power-up\n",
@@ -1428,6 +1527,24 @@ void setup() {
 
   camSetup();                       // after settingsLoad, before the tasks
   supBegin();
+#if defined(BENCH_FAULT_SETUP_HANG)
+  // B3: hang here, before the tasks start, and end in a task watchdog reset well inside 60 s.
+  // supBegin() just armed the TWDT (panic on timeout, 60 s); shorten it to 20 s and subscribe this
+  // task (loopTask, which runs setup()) to it. The loop below never calls esp_task_wdt_reset(), so
+  // 20 s on the TWDT interrupt reports loopTask (and the not-yet-started sampler/comms users) as
+  // starved and, with trigger_panic, panics: the reset reason reads TASK_WDT. vTaskDelay keeps
+  // interrupts and the idle tasks running, so it is the TWDT (not the interrupt WDT) that fires.
+  {
+    esp_task_wdt_config_t c = {};
+    c.timeout_ms = 20000;
+    c.idle_core_mask = 0;
+    c.trigger_panic = true;
+    if (esp_task_wdt_reconfigure(&c) != ESP_OK) esp_task_wdt_init(&c);
+    esp_task_wdt_add(nullptr);
+    Serial.println("[boot] BENCH FAULT setup_hang: hanging before the tasks; TWDT reset in 20 s");
+    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+#endif
   modemSetFeedHook([] { supCheckIn(T_COMMS); });
   xTaskCreatePinnedToCore(samplerTask, "sampler", 8192, nullptr, 3, &g_samplerTask, 1);
   xTaskCreatePinnedToCore(commsTask, "comms", 12288, nullptr, 2, &g_commsTask, 0);

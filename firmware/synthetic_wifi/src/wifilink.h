@@ -13,6 +13,10 @@
  * The clock: SNTP stands in for the modem's AT+CNTP (one real sync per connect; forgetClock() on a
  * drop asks again), else a server Date adopted under the same rule, run on by millis().
  */
+#if !defined(TRANSPORT) || TRANSPORT != 1
+#error "wifilink.h is bench-only: it compiles only with TRANSPORT=1 (env bench_wifi), never the field build"
+#endif
+
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
@@ -140,6 +144,9 @@ private:
     WiFiClient client;
     HTTPClient http;
     http.setReuse(false);
+    // One call can block here up to 10 s (connect) + 30 s (read) with no watchdog check-in. That
+    // is bench-only (TRANSPORT=1, guarded above) and stays under the 60 s TWDT (SUP_TWDT_MS); the
+    // field modem path checks in through modemDelay instead.
     http.setConnectTimeout(10000);
     http.setTimeout(30000);
     if (!http.begin(client, url)) return MODEM_EFAIL;

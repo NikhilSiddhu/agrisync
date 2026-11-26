@@ -18,6 +18,7 @@
  *   mlPhotoQuery     the photo POST query; mlGetRetry: one retry after a dated 401
  *   mlLinkVerdict    what an HTTP result says about the link (trialLinkUp feed)
  *   mlPhotoNext      a photo POST's result: delete, keep, or set aside after 3 local failures
+ *                    or 10 Pi failures counted only while the readings are acked
  *   mlMarkCarried    the seq that carries a crash report / ota_state, set only after its append
  *   mlOkPend*        ok:<ver> kept in NVS (ps17/okpend) until acked; templated on Preferences so
  *                    this header still needs no Arduino
@@ -337,11 +338,16 @@ inline int mlDesyncBatch(char *buf, size_t len, size_t cap) {
 // The first record that carries the pending crash / the ota_state string is the one whose ack
 // clears it. Marked only once that record is in the queue (appended), and only if not already
 // marked. otaSame: g_otaPub still holds the string this record carried (a change resets the mark).
-inline void mlMarkCarried(uint32_t &crashSeq, uint32_t &otaSeq, uint32_t seq, bool appended,
-                          bool carriedCrash, bool carriedOta, bool otaSame) {
-  if (!appended) return;
-  if (carriedCrash && !crashSeq) crashSeq = seq;
-  if (carriedOta && otaSame && !otaSeq) otaSeq = seq;
+// Named fields, not a row of bools, so the glue cannot swap them.
+struct Carriers { uint32_t crashSeq = 0, otaSeq = 0; };
+struct CarrierRecord {
+  uint32_t seq = 0;
+  bool appended = false, crash = false, ota = false, otaSame = false;
+};
+inline void mlMarkCarried(Carriers &c, const CarrierRecord &r) {
+  if (!r.appended) return;
+  if (r.crash && !c.crashSeq) c.crashSeq = r.seq;
+  if (r.ota && r.otaSame && !c.otaSeq) c.otaSeq = r.seq;
 }
 
 // ------------------------------------------------------------------ ok:<ver>
@@ -383,19 +389,45 @@ template <class P> bool mlOkPendLoad(P &p, const char *running) {
 // What to do with a queued photo after one attempt (one slot). Only the Pi's answer is final:
 // 200/201 sent, 400/413/507 refused for good. A local failure (malloc, file read, query build:
 // ML_EARG; the modem refusing the size: ML_ETOOBIG/ML_ELONG) may be transient, so the photo is
-// kept and the try counted; after ML_PHOTO_TRIES it is set aside so it cannot block the queue.
-// Anything else (transport, 401, 5xx) keeps it without spending a try.
+// kept and a local try counted; after ML_PHOTO_TRIES it is set aside so it cannot block the queue.
+// A 5xx or transport failure counts against this photo only when a readings POST of the same
+// upload cycle was acked (the link and the Pi are proven healthy, so the failure is the photo's);
+// after ML_PHOTO_PI_TRIES of those it is set aside too. A whole-Pi outage acks no readings, so it
+// never counts. 401, 404 and the rest keep the photo without spending anything.
 static const uint8_t ML_PHOTO_TRIES = 3;
+static const uint8_t ML_PHOTO_PI_TRIES = 10;
 enum PhotoNext : uint8_t { PHN_DELETE, PHN_KEEP, PHN_QUARANTINE };
+struct PhotoTries { uint8_t local = 0, pi = 0; };            // kept in /photo/<name>.n as [local, pi]
+struct PhotoTry { int status = 0; bool readingsAcked = false; };
 
-inline PhotoNext mlPhotoNext(int st, uint8_t triesBefore, uint8_t &triesAfter) {
-  triesAfter = triesBefore;
+inline bool mlPhotoLocalFail(int st) { return st == ML_EARG || st == ML_ELONG || st == ML_ETOOBIG; }
+// 5xx, no reply (<= 0, not a local code) or a modem-side 6xx/7xx code.
+inline bool mlPhotoPiFail(int st) { return !mlPhotoLocalFail(st) && (st <= 0 || st >= 500); }
+
+inline PhotoNext mlPhotoNext(const PhotoTry &t, PhotoTries &n) {
+  const int st = t.status;
   if (st == 200 || st == 201 || st == 400 || st == 413 || st == 507) return PHN_DELETE;
-  if (st == ML_EARG || st == ML_ELONG || st == ML_ETOOBIG) {
-    if (triesAfter < 255) triesAfter++;
-    return triesAfter >= ML_PHOTO_TRIES ? PHN_QUARANTINE : PHN_KEEP;
+  if (mlPhotoLocalFail(st)) {
+    if (n.local < 255) n.local++;
+    return n.local >= ML_PHOTO_TRIES ? PHN_QUARANTINE : PHN_KEEP;
+  }
+  if (mlPhotoPiFail(st) && t.readingsAcked) {
+    if (n.pi < 255) n.pi++;
+    return n.pi >= ML_PHOTO_PI_TRIES ? PHN_QUARANTINE : PHN_KEEP;
   }
   return PHN_KEEP;
+}
+
+inline int mlPhotoTriesPack(const PhotoTries &n, uint8_t out[2]) {
+  out[0] = n.local;
+  out[1] = n.pi;
+  return 2;
+}
+inline PhotoTries mlPhotoTriesUnpack(const uint8_t *b, size_t len) {
+  PhotoTries n;
+  if (b && len >= 1) n.local = b[0];
+  if (b && len >= 2) n.pi = b[1];
+  return n;
 }
 
 // ------------------------------------------------------------------ camera slot (camctl.h)
@@ -455,4 +487,22 @@ inline bool mlCamStoreOk(uint32_t jpegLen, size_t fsFree, uint32_t pending) {
   if (!jpegLen || pending >= ML_CAM_MAX_PENDING) return false;
   uint64_t b = mlB64Len(jpegLen);
   return b <= ML_CAM_B64_MAX && (uint64_t)fsFree >= b + ML_CAM_FS_RESERVE;
+}
+
+// PIN_CAM_EN may be driven on only while Loads.cam is published: camctl's camPower(true) runs
+// first and is refused with the modem on, so the supply pin itself checks that it took.
+inline bool mlCamGpioAllowed(int pin, bool on, int camEnPin, const Loads &l) {
+  return !(pin == camEnPin && on && !l.cam);
+}
+
+// camDue's inputs by name, so the glue cannot swap two of its integer arguments.
+struct CamDueIn {
+  int localMin = -1;
+  uint8_t powerState = 0;
+  uint32_t lastShotMin = ML_CAM_NEVER;
+  bool timeKnown = false;
+  int16_t panelMv = -1;
+};
+template <class Due, class S> bool mlCamDue(Due due, const S &s, const CamDueIn &in) {
+  return due(s, in.localMin, in.powerState, in.lastShotMin, in.timeKnown, in.panelMv);
 }
