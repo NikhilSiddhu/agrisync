@@ -189,7 +189,77 @@ def test_set_resend_script_sets_and_logs(db, tmp_path, monkeypatch, capsys):
     from scripts import set_resend
     log = tmp_path / "acks.log"
     monkeypatch.setattr(set_resend, "_connect", lambda: db)
-    assert set_resend.main(["--device", DEV, "--from-seq", "41", "--log", str(log)]) == 0
+    assert set_resend.main(["--device", DEV, "--from-seq", "41", "--log", str(log), "--target", "48"]) == 0
+    assert db.devices.find_one({"_id": DEV})["resend_target"] == 48
     assert db.devices.find_one({"_id": DEV})["resend_from"] == 41
     assert json.loads(log.read_text().splitlines()[-1])["event"] == "set_resend"
-    assert set_resend.main(["--device", "NOPE", "--from-seq", "1", "--log", str(log)]) == 1
+    assert set_resend.main(["--device", "NOPE", "--from-seq", "1", "--log", str(log), "--target", "1"]) == 1
+
+
+class _StaleDevices:
+    """A devices collection whose first find_one answers with a doc read before another batch moved ack_through."""
+    def __init__(self, coll, stale):
+        self._c, self._stale = coll, stale
+
+    def find_one(self, *a, **k):
+        if self._stale is not None:
+            doc, self._stale = self._stale, None
+            return doc
+        return self._c.find_one(*a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+
+class _StaleDb:
+    def __init__(self, db, stale):
+        self._db, self.devices = db, _StaleDevices(db.devices, stale)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def test_advance_with_stale_read_keeps_stored_ack_and_returns_it(db):
+    store(db, *range(1, 21))
+    db.devices.update_one({"_id": DEV}, {"$set": {"ack_through": 50}})
+    stale = {"_id": DEV, "ack_through": 10, "seq_base": 0}
+    assert acks.advance(_StaleDb(db, stale), DEV) == 50          # the stored value, not the local walk (20)
+    assert ack(db) == 50
+
+
+def test_set_resend_script_zero_from_seq_is_usage_error(db, tmp_path, monkeypatch):
+    from scripts import set_resend
+    monkeypatch.setattr(set_resend, "_connect", lambda: db)
+    assert set_resend.main(["--device", DEV, "--from-seq", "0", "--log", str(tmp_path / "a.log"), "--target", "5"]) == 2
+    assert "resend_from" not in db.devices.find_one({"_id": DEV})
+
+
+@pytest.mark.parametrize("log", ["missing", "unset", "no_entry"])
+def test_set_resend_refuses_without_a_readable_log(db, tmp_path, monkeypatch, capsys, log):
+    from scripts import set_resend
+    monkeypatch.setattr(set_resend, "_connect", lambda: db)
+    path = {"missing": str(tmp_path / "nope.log"), "unset": "", "no_entry": str(tmp_path / "empty.log")}[log]
+    (tmp_path / "empty.log").write_text("")
+    argv = ["--device", DEV, "--from-seq", "41", "--log", path]
+    assert set_resend.main(argv) == 3
+    assert "--target" in capsys.readouterr().err
+    assert "resend_from" not in db.devices.find_one({"_id": DEV})
+    assert set_resend.main(argv + ["--target", "60"]) == 0
+    assert db.devices.find_one({"_id": DEV})["resend_target"] == 60
+
+
+def test_box_status_next_seq_includes_seq_base(db):
+    from scripts import box_status
+    db.devices.update_one({"_id": DEV}, {"$set": {"seq_base": 200}})
+    assert box_status.status(db, DEV, now=NOW)["next_seq"] == 201
+
+
+def test_box_status_q_unacked_comes_from_the_highest_seq_reading(db):
+    from scripts import box_status
+    from datetime import timedelta
+    db.readings.insert_one({"device_id": DEV, "seq": 5, "q_unacked": 9, "firmware": "1.7.0",
+                            "received_at": NOW - timedelta(seconds=300)})
+    db.readings.insert_one({"device_id": DEV, "seq": 3, "q_unacked": 1, "firmware": "1.6.0", "received_at": NOW})
+    s = box_status.status(db, DEV, now=NOW)
+    assert (s["q_unacked"], s["firmware"], s["q_unacked_age_s"]) == (9, "1.7.0", 300)
+    assert "300 s ago" in box_status.render(s)

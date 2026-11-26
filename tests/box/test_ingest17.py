@@ -570,3 +570,10 @@ def test_desynced_copy_with_a_changed_value_is_seq_conflict(box17):
 def test_desynced_copy_in_the_same_batch_is_a_duplicate(box17):
     j = send(box17, [rec(1), _desynced(1)]).get_json()
     assert (j["stored"], j["duplicate"], j["quarantined"]) == (1, 1, 0)
+
+
+def test_batch_path_writes_acks_log(box17):
+    path = box17.application.config["ACKS_LOG"]
+    assert post_batch(box17, [1, 2, 3]).status_code == 200
+    lines = [json.loads(x) for x in open(path).read().splitlines()]
+    assert [(r["event"], r["device"], r["ack_through"]) for r in lines] == [("ack", DEV, 3)]

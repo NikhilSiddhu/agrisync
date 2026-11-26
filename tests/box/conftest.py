@@ -35,6 +35,7 @@ def vector_env(monkeypatch, tmp_path):
             DEVICE_API_KEY = ""
             DEVICE_HMAC_SECRET = legacy_secret
             PHOTO_DIR = str(photo_dir)
+            ACKS_LOG = str(tmp_path / "acks.log")
             SITE_NAME = "Hapur"
             SITE_LAT = 28.7170
             SITE_LON = 77.7740

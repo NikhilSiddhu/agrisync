@@ -2,7 +2,8 @@
 
     python -m scripts.box_status --device TEST-BOX-1
 
-Reflash rule: let the box drain until q_unacked = 0, then set PROV_SEQ0 = next_seq. Never use
+Provisioning contract: devices.seq_base = PROV_SEQ0 - 1 when PROV_SEQ0 is the box's first seq (the server
+expects seq_base + 1 first). Reflash rule: let the box drain until q_unacked = 0, then set PROV_SEQ0 = next_seq. Never use
 ack_through + 1: a stored, quarantined or lost seq above ack_through would be reused.
 Writes nothing to any collection.
 """
@@ -25,7 +26,7 @@ def status(db, device_id, now=None) -> dict:
     top = db.lost.find_one({"device_id": device_id}, {"through": 1}, sort=[("through", -1)])
     lost_through = top["through"] if top else 0
     top_seq = acks.max_seq(db, device_id)
-    last = db.readings.find_one({"device_id": device_id}, sort=[("received_at", -1), ("seq", -1)]) or {}
+    last = db.readings.find_one({"device_id": device_id}, sort=[("seq", -1)]) or {}
     at = last.get("received_at")
     if at is not None and at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
@@ -34,7 +35,7 @@ def status(db, device_id, now=None) -> dict:
             "q_unacked_age_s": int((now - at).total_seconds()) if at else None,
             "firmware": last.get("firmware"), "settings_seq": dev.get("settings_seq"),
             "settings_applied_seq": dev.get("settings_applied_seq"), "resend_from": dev.get("resend_from"),
-            "next_seq": max(top_seq, ack, lost_through) + 1}
+            "next_seq": max(top_seq, ack, lost_through, dev.get("seq_base") or 0) + 1}
 
 
 def render(s: dict) -> str:

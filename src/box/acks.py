@@ -36,12 +36,20 @@ def _log(path, event, device_id, **fields):
         log.exception("acks.log: could not write")
 
 
+class LogUnavailable(Exception):
+    """acks.log is unset, missing or unreadable, so the resend target cannot be taken from it."""
+
+
 def last_logged_ack(path, device_id):
-    """The last ack_through the log holds for the device, or None."""
-    if not path or not Path(path).exists():
-        return None
+    """The last ack_through the log holds for the device, or None. LogUnavailable when the log cannot be read."""
+    if not path:
+        raise LogUnavailable("no acks.log path is configured")
     last = None
-    with open(path, encoding="utf-8") as fh:
+    try:
+        fh = open(path, encoding="utf-8")
+    except OSError as exc:
+        raise LogUnavailable(f"cannot read acks.log at {path}: {exc.strerror or exc}") from exc
+    with fh:
         for raw in fh:
             try:
                 rec = json.loads(raw)
@@ -129,12 +137,15 @@ def missing(db, device_id, limit_ranges=MISSING_RANGES, window=WINDOW) -> list:
 
 # ---------------------------------------------------------------- resend_from
 
-def set_resend(db, device_id, from_seq, log_path=None, now=None) -> int:
-    """Ask the box to resend from `from_seq`. The target that clears it is the last ack_through in acks.log
-    (what the box was told before a restore), else from_seq itself. Returns the target."""
-    now = now or datetime.now(timezone.utc)
-    target = last_logged_ack(log_path, device_id)
-    target = from_seq if target is None else max(target, from_seq)
+def set_resend(db, device_id, from_seq, log_path=None, now=None, target=None) -> int:
+    """Ask the box to resend from `from_seq`. The target that clears it is `target` when given, else the last
+    ack_through in acks.log (what the box was told before a restore). LogUnavailable when neither exists, so a
+    target is never silently taken from from_seq alone. Returns the target."""
+    if target is None:
+        target = last_logged_ack(log_path, device_id)
+        if target is None:
+            raise LogUnavailable(f"acks.log holds no ack for {device_id}; pass an explicit target")
+    target = max(target, from_seq)
     res = db.devices.update_one({"_id": device_id}, {"$set": {"resend_from": from_seq, "resend_target": target}})
     if not res.matched_count:
         raise KeyError(device_id)

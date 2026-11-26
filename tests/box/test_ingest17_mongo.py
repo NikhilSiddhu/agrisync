@@ -86,3 +86,22 @@ def test_acks_on_real_mongo_walk_lost_and_race_safe_max(real_db):
     assert results == [18] * 4
     assert acks.missing(real_db, DEV) == [[19, 19]]
     assert real_db.devices.find_one({"_id": DEV})["ack_through"] == 18
+
+
+def test_two_threads_advance_with_a_stale_read_never_lower_ack_through(real_db):
+    from src.box import acks
+    from tests.box.test_acks import _StaleDb
+    ingest.store_batch(real_db, DEV, [_rec(s) for s in range(1, 21)], datetime.now(timezone.utc))
+    real_db.devices.update_one({"_id": DEV}, {"$set": {"ack_through": 50}})
+    stale = {"_id": DEV, "ack_through": 10, "seq_base": 0}
+    barrier, results = threading.Barrier(2), []
+
+    def run(handle):
+        barrier.wait()
+        results.append(acks.advance(handle, DEV))
+
+    threads = [threading.Thread(target=run, args=(_StaleDb(real_db, stale),)), threading.Thread(target=run, args=(real_db,))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert results == [50, 50]
+    assert real_db.devices.find_one({"_id": DEV})["ack_through"] == 50
