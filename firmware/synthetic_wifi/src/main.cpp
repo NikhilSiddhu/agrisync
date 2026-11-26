@@ -1107,6 +1107,7 @@ static uint32_t commsCycle() {
   if (!up) {
     g_lastUp = false;
     g_failStreak++;
+    trialLinkUp(false, millis());         // no registration: no link time
     trialTick(millis());
     g_modem.sleepAllowed(true);
     return commsNextDelayMs(false, true, eff.upload_s, g_failStreak);

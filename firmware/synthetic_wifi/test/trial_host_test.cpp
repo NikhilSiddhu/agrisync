@@ -87,6 +87,9 @@ struct GateSim {
   void modemDown() { on = false; downs++; trialLinkUp(false, t); }
   bool modemUp() { ups++; if (upOk) on = true; return upOk; }
   CommsGate cycle(uint32_t ms) { t = ms; return mlCommsGate(*this, ms); }
+  // commsCycle's `if (!up)` branch after the gate (modemEnsureUp failed: no registration), as
+  // main.cpp has it (test/glue_check.py not_up pins it): the link is down, then the tick.
+  void notUp(uint32_t ms) { trialLinkUp(false, ms); ::trialTick(ms); }
 };
 
 int main() {
@@ -548,6 +551,20 @@ int main() {
     // (d) the gate passes only with comms wanted and the modem on; it powers the modem once
     toTrial(true, false);
     GateSim d; CHECK(d.cycle(M) == CG_GO && d.ups == 1 && d.cycle(2 * M) == CG_GO && d.ups == 1 && d.ticks == 2); }
+
+  beginCase("registration_lost_is_not_link_time");
+  { // round 4 fix 2: 5 min of link, then the modem stays on but loses registration for longer than
+    // the 30 min deadline; that is no coverage, so no PROVEN-BAD, only the unproven cap rollback
+    const uint32_t M = 60u * 1000u;
+    toTrial(true, true);                                                         // a Pi answer at 0
+    GateSim e; CHECK(e.cycle(0) == CG_GO && e.on);
+    for (uint32_t t = M; t <= 5 * M; t += M) CHECK(e.cycle(t) == CG_GO);
+    bool allGo = true;
+    for (uint32_t t = 5 * M + 1; t < 5 * M + 1 + 2 * MIN30; t += M) { allGo &= e.cycle(t) == CG_GO; e.notUp(t); }
+    CHECK(allGo && e.on && g_ota.rollbackCalls == 0 && trialActive());
+    CHECK(trial_detail::s.upAccumMs == 5 * M + 1);
+    e.cycle(CAP); e.notUp(CAP);
+    CHECK(g_ota.rollbackCalls == 1 && nvs("ota_bad") == "<none>" && nvs("rb_rep") == "u,1.7.1"); }
 
   if (getenv("TRIALTEST_CANARY")) { beginCase("canary: must fail"); CHECK(1 == 2); }
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);

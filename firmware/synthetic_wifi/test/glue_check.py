@@ -9,6 +9,7 @@ comment-stripped source:
 2. Call sites:
    comms_gate     commsCycle runs mlCommsGate (trial tick first) before any other return
    link_down      modemDown notes the link down to the trial (no link time while the modem is off)
+   not_up         commsCycle's `if (!up)` branch (no registration) notes the link down, then ticks
    photo_acked    commsCycle calls photoService(acked) and nothing else (M12)
    photo_attempt  photoService runs its attempt through mlPhotoAttempt (charge before POST: M11, fix 5)
    cam_gpio       camSetup wraps the camera supply pin: s_camHw.gpio = camGpio (M17)
@@ -111,6 +112,17 @@ def link_down(code):
     return None if re.search(r"\btrialLinkUp\(false, millis\(\)\);", b) else "modemDown does not note the link down"
 
 
+def not_up(code):
+    b = _need(body(code, "commsCycle"), "commsCycle")
+    m = re.search(r"\n  if \(!up\) \{(.*?)\n  \}", b, re.S)
+    if not m:
+        return "commsCycle has no `if (!up) {` branch"
+    br = m.group(1)
+    if not re.search(r"\btrialLinkUp\(false, millis\(\)\);[^{}]*?\btrialTick\(millis\(\)\);[^{}]*?\breturn\b", br):
+        return "commsCycle's !up branch does not run trialLinkUp(false, millis()) then trialTick(millis()) before it returns"
+    return None
+
+
 def photo_acked(code):
     calls = re.findall(r"\bphotoService\(([^)]*)\)", _need(body(code, "commsCycle"), "commsCycle"))
     return None if calls == ["acked"] else "commsCycle calls photoService(%s), not photoService(acked)" % calls
@@ -151,6 +163,13 @@ CHECKS = {   # name: (check, one mutant of the real source it must catch)
          "  if (!want) return 60000;\n  if (mlCommsGate(gh, now) != CG_GO) return 60000;"),
         ("void trialTick(uint32_t ms) { ::trialTick(ms); }", "void trialTick(uint32_t) {}")]),
     "link_down": (link_down, [("  trialLinkUp(false, millis());           // modem off", "  // modem off")]),
+    "not_up": (not_up, [
+        ("    trialLinkUp(false, millis());         // no registration: no link time\n", ""),
+        ("    g_failStreak++;\n    trialLinkUp(false, millis());         // no registration: no link time\n"
+         "    trialTick(millis());\n", "    g_failStreak++;\n    trialLinkUp(false, millis());         "
+         "// no registration: no link time\n"),
+        ("    trialLinkUp(false, millis());         // no registration: no link time\n    trialTick(millis());\n",
+         "    trialTick(millis());\n    trialLinkUp(false, millis());         // no registration: no link time\n")]),
     "photo_acked": (photo_acked, [("  photoService(acked);", "  photoService(true);")]),
     "photo_attempt": (photo_attempt, [
         ("  mlPhotoAttempt(h, readingsAcked);", "  mlPhotoAttempt(h, true);"),
