@@ -126,7 +126,8 @@ def sign(image: Path, elf: Path, fw: str, min_fw: str, seq: int, expires_days: i
         shutil.copyfile(elf, tmp / "firmware.elf")
         meta = {"fw": fw, "fw_num": ota.fw_num(fw), "sha256": sha, "stage": "bench", "key": key_id, "history": []}
         (tmp / "release.json").write_text(json.dumps(meta, indent=2, sort_keys=True))
-        os.chmod(tmp, 0o755)
+        # mkdtemp makes the folder 0700; the web server must be able to read it
+        os.chmod(tmp, 0o755)  # nosec B103
         if out.exists():
             out.rmdir()                                  # an empty --out is fine to replace
         os.replace(tmp, out)

@@ -250,7 +250,8 @@ def install_release(src_folder: Path, *, by: str, now: datetime) -> dict:
         rel["stage"], rel["history"] = "bench", []
         _history(rel, "bench", by, "published", now)
         _write_meta(rel)
-        os.chmod(tmp, 0o755)
+        # mkdtemp makes the folder 0700; the web server must be able to read it
+        os.chmod(tmp, 0o755)  # nosec B103
         if dest.exists():
             raise ReleaseExists(f"release {sha} already exists in the store")
         os.replace(tmp, dest)
