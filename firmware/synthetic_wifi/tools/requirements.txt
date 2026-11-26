@@ -1,2 +1,4 @@
 cryptography>=42
 pytest>=8
+esp-idf-nvs-partition-gen==0.3.0
+esptool==4.12.0
