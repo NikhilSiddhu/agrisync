@@ -19,7 +19,7 @@ Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 111, HARDWARE-PENDING 30, OPEN 18 (8 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 2 are docs; all in progress).
+Rows in section 2: PROVEN-HOST 111, HARDWARE-PENDING 31, OPEN 17 (8 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 1 is INSTALL.md waiting on the tripwire's final flag names; all in progress).
 
 ## 2. Tables
 
@@ -230,8 +230,8 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 | Desk build: idle and night current, feed choice | field step | task-17-desk-build.md E14-E16 | | HARDWARE-PENDING |
 | Mount sensors | field step | task-17-desk-build.md F18-F20 | | HARDWARE-PENDING |
 | Pre-install checklist (plan) | field step | plan.md "Pre-install checklist" | | HARDWARE-PENDING |
-| INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage and the bench OTA rehearsal still to be matched to the final scripts | 4eed8bc | OPEN |
-| Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md step to be added | | OPEN |
+| INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage matched to 4f55957; bench OTA rehearsal 6F2 added; keys 19.3 to 19.5 are a user step. Still open: confirm the `keys.py header --field` flag once the tripwire commits | 9626f0b | OPEN |
+| Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md 6F2 (R11.1 to R11.9, mandatory): good push 1.7.6 to `ota_state=ok`, rollback check with a `ctor_abort` bench image to `rolled_back` (fallback `fail:sha`), then OTA off and the bench image retired. Commands checked against Rootstock scripts/release.py and box_status.py; rollback relies on CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (trial.h) | 9626f0b | HARDWARE-PENDING |
 | tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | `tools/test_mac_check.py` 58 passed (adds KEYS-FIELD, KEYS-MATCH, KEYS-DIFF); live `post` run against Rootstock's local stack: right key RESULT PASS (SIGGET 404, nothing on offer), wrong key FAIL SIGGET 401 unauthorized with fix hint | 4f55957 | PROVEN-HOST |
 
 ## 3. Known deviations
@@ -246,7 +246,7 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 - Run `pio run` for Board A field env and Board B, and confirm the image is at most 90% of the slot.
 - Rootstock live-stack mode of the simulator (`run_e2e.sh rootstock`): fixes in progress.
 - OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
-- INSTALL.md: match mac_check usage (final at 4f55957), add the mandatory bench OTA rehearsal.
+- INSTALL.md: confirm the `--field` flag in 19.5 after the tripwire commit, then drop the verify comment.
 - Board B is hand-flash only: its firmware must be final at install.
 - Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build must refuse it (tripwire in progress), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
