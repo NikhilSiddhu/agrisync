@@ -8,13 +8,15 @@ signed seq on the box's next reply. Provisioning step for every real box: `set o
 (a device with no override signs ota_enabled=1 while the server's OTA_ENABLED is on).
 Emergency fix: set ota_enabled=1, wait for settings_applied_seq to reach the new seq, stage the release `field`,
 watch for ok:<ver>, then set ota_enabled=0.
-Exit codes: 0 ok, 1 no such device, 2 bad arguments.
+Exit codes: 0 ok, 1 no such device, 2 bad arguments, 3 the database could not be reached or failed.
 """
 import argparse
 import getpass
 import os
 import sys
 from pathlib import Path
+
+from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -37,7 +39,7 @@ def _show(db, device_id, dev):
     print(f"ota_enabled override: {override}")
     print(f"global OTA_ENABLED: {os.environ.get('OTA_ENABLED', '1')}")
     if dev.get("settings_force"):
-        print(f"pending new seq: {dev.get('settings_reason')}")
+        print(f"pending new seq: {'; '.join(dev.get('settings_reasons') or [])}")
     if last:
         print(f"last signed: seq {last['seq']} at {last['signed_at']} ({last.get('reason')})")
         print("values: " + ";".join(f"{k}={v}" for k, v in last["values"].items()))
@@ -62,17 +64,21 @@ def main(argv=None, db=None) -> int:
             print("--why must not be empty", file=sys.stderr)
             return 2
         value = int(raw)
-    db = db if db is not None else _connect()
-    dev = db.devices.find_one({"_id": args.device, "protocol": "1.7"})
-    if dev is None:
-        print(f"no such device: {args.device}", file=sys.stderr)
-        return 1
-    if args.cmd == "show":
-        _show(db, args.device, dev)
-        return 0
-    reason = f"cli: {getpass.getuser()} {args.why.strip()}"
-    db.devices.update_one({"_id": args.device}, {"$set": {key: value, "settings_force": True,
-                                                          "settings_reason": reason}})
+    try:
+        db = db if db is not None else _connect()
+        dev = db.devices.find_one({"_id": args.device, "protocol": "1.7"})
+        if dev is None:
+            print(f"no such device: {args.device}", file=sys.stderr)
+            return 1
+        if args.cmd == "show":
+            _show(db, args.device, dev)
+            return 0
+        reason = f"cli: {getpass.getuser()} {args.why.strip()}"
+        db.devices.update_one({"_id": args.device}, {"$set": {key: value, "settings_force": True},
+                                                     "$push": {"settings_reasons": reason}})
+    except PyMongoError as exc:
+        print(f"database error: {type(exc).__name__}: {exc}".splitlines()[0], file=sys.stderr)
+        return 3
     print(f"{args.device}: {key}={value}; a new signed seq goes out on the next reply ({reason})")
     return 0
 

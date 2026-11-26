@@ -39,10 +39,10 @@ WET_INTERVAL_S = 150
 WET_RH_PCT = 90.0
 WET_RAIN_WET = 0.5
 NIGHT_IST = (18, 10)           # wet nights run from 18:00 to 10:00 India time
-BUCKET_HOURS = 6
+MIN_DAILY_MEANS = 3
 KEY_LOG_EVERY = timedelta(hours=1)
 
-_last_key_log = None
+_last_logged = {}
 
 
 class SigningUnavailable(Exception):
@@ -61,9 +61,13 @@ def _private_key() -> bytes:
     if path is None:
         raise SigningUnavailable("no secrets directory is configured")
     try:
-        return path.read_bytes()
+        pem = path.read_bytes()
+        kv._load_p256_private(pem)
     except OSError as exc:
         raise SigningUnavailable(f"cannot read {path}: {exc.strerror or exc}") from exc
+    except (ValueError, TypeError) as exc:       # corrupt, encrypted or not a P-256 key
+        raise SigningUnavailable(f"{path} is not a usable P-256 private key: {exc}") from exc
+    return pem
 
 
 def _check(values: dict, seq, last_seq, spec: dict):
@@ -116,14 +120,13 @@ def _clamp(key, value, spec):
 
 
 def _slope_per_day(series):
-    """Least-squares slope of evenly spaced samples that cover three days, in V per day."""
-    n = len(series)
-    if n < 2:
+    """Least-squares slope, in V per day, of daily means (index = day, None = a day with no data) fitted at
+    their real positions. Fewer than MIN_DAILY_MEANS means is not a trend: 0.0."""
+    pts = [(i, y) for i, y in enumerate(series) if y is not None]
+    if len(pts) < MIN_DAILY_MEANS:
         return 0.0
-    step = 3.0 / n
-    mx, my = (n - 1) / 2.0, sum(series) / n
-    den = sum((i - mx) ** 2 for i in range(n))
-    return sum((i - mx) * (y - my) for i, y in enumerate(series)) / den / step
+    mx, my = sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts)
+    return sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
 
 
 def _wet_night(latest, now):
@@ -176,24 +179,26 @@ def _aware(t):
 
 
 def battery_series(db, device_id, now):
-    """Mean battery_v in six-hour buckets over the last three days, oldest first (empty buckets skipped)."""
+    """Mean battery_v of each of the last three 24 h windows ending at `now`, oldest first; None for a window
+    with no readings. Whole days average out the daily charge/discharge swing."""
     start = now - timedelta(days=3)
-    sums = {}
-    for d in db.readings.find({"device_id": device_id, "ts": {"$gte": start}, "battery_v": {"$ne": None}},
-                              {"ts": 1, "battery_v": 1}):
-        if isinstance(d.get("battery_v"), (int, float)) and d["battery_v"] > 0:
-            idx = int((_aware(d["ts"]) - start).total_seconds() // (BUCKET_HOURS * 3600))
-            s = sums.setdefault(min(idx, 71 // BUCKET_HOURS), [0.0, 0])
-            s[0] += d["battery_v"]
-            s[1] += 1
-    return [s[0] / s[1] for _, s in sorted(sums.items())]
+    sums = [[0.0, 0] for _ in range(3)]
+    for d in db.readings.find({"device_id": device_id, "ts": {"$gte": start, "$lte": now},
+                               "battery_v": {"$ne": None}}, {"ts": 1, "battery_v": 1}):
+        v = d.get("battery_v")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            idx = min(int((_aware(d["ts"]) - start).total_seconds() // 86400), 2)
+            sums[idx][0] += v
+            sums[idx][1] += 1
+    return [t / n if n else None for t, n in sums]
 
 
-def _note_key_problem(now, exc):
-    global _last_key_log
-    if _last_key_log is None or now - _last_key_log >= KEY_LOG_EVERY:
-        _last_key_log = now
-        log.error("settings: cannot sign, no settings in the reply: %s", exc)
+def _log_once_an_hour(now, key, message, *args):
+    """Log an error at most once an hour per `key`, so a broken key or set cannot flood the log."""
+    last = _last_logged.get(key)
+    if last is None or now - last >= KEY_LOG_EVERY:
+        _last_logged[key] = now
+        log.error(message, *args)
 
 
 def _sign(dev, device_id, values, seq):
@@ -209,7 +214,7 @@ def _offer(signed, seq):
 
 def _reason(prev, values, dev):
     if dev.get("settings_force"):
-        return dev.get("settings_reason") or "cli"
+        return "; ".join(dev.get("settings_reasons") or []) or "cli"
     if prev is None:
         return "first"
     changed = [k for k in values if prev.get("values", {}).get(k) != values[k]]
@@ -224,11 +229,12 @@ def reply(db, device_id, latest, now):
     if dev is None:
         return None
     reported = latest.get("set_seq")
+    current = dev.get("settings_seq") or 0
     if isinstance(reported, int) and not isinstance(reported, bool) and reported >= 0:
-        db.devices.update_one({"_id": device_id}, {"$max": {"settings_applied_seq": reported}})
+        # a box cannot have applied more than was signed: store at most the current seq, decide on the raw value
+        db.devices.update_one({"_id": device_id}, {"$max": {"settings_applied_seq": min(reported, current)}})
     else:
         reported = dev.get("settings_applied_seq") or 0
-    current = dev.get("settings_seq") or 0
     force = bool(dev.get("settings_force"))
     try:
         if current and reported < current and not force:
@@ -252,11 +258,14 @@ def reply(db, device_id, latest, now):
             db.devices.update_one({"_id": device_id}, {"$max": {"settings_seq": seq}})
             return _offer(_sign(dev, device_id, won["values"], seq), seq) if won else None
         db.devices.update_one({"_id": device_id}, {"$max": {"settings_seq": seq}})
-        if force:
-            db.devices.update_one({"_id": device_id}, {"$unset": {"settings_force": "", "settings_reason": ""}})
+        if force:                        # drop only the reasons this reply logged; a later `set` keeps its own
+            db.devices.update_one({"_id": device_id}, {"$pull": {"settings_reasons": {"$in": dev.get("settings_reasons") or []}}})
+            db.devices.update_one({"_id": device_id, "settings_reasons": {"$size": 0}},
+                                  {"$unset": {"settings_force": "", "settings_reasons": ""}})
         return _offer(signed, seq)
     except SigningUnavailable as exc:
-        _note_key_problem(now, exc)
-    except ValueError:
-        log.exception("settings: refused to sign for %s, no settings in the reply", device_id)
+        _log_once_an_hour(now, "key", "settings: cannot sign, no settings in the reply: %s", exc)
+    except ValueError as exc:
+        _log_once_an_hour(now, ("refused", device_id),
+                          "settings: refused to sign for %s, no settings in the reply: %s", device_id, exc)
     return None

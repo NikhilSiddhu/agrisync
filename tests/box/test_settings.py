@@ -1,9 +1,11 @@
 """Task 6: signed settings, the energy-aware policy, the signer guards and scripts/settings.py."""
 import logging
+import math
 import threading
 from datetime import datetime, timedelta, timezone
 
 import mongomock
+from pymongo.errors import ServerSelectionTimeoutError
 import pytest
 
 from scripts import settings as cli
@@ -20,7 +22,7 @@ WET = {"power_state": 0, "battery_v": 12.9, "humidity_pct": 95.0, "set_seq": 0}
 def env(monkeypatch):
     monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(harness.TEST_ONLY_DIR))
     monkeypatch.delenv("OTA_ENABLED", raising=False)
-    monkeypatch.setattr(settings, "_last_key_log", None)
+    monkeypatch.setattr(settings, "_last_logged", {})
 
 
 @pytest.fixture
@@ -53,7 +55,7 @@ def test_wet_night_shortens_interval_only_with_power_state_0():
 
 
 def test_falling_battery_lengthens_interval_and_max_batch():
-    out = settings.policy({"power_state": 0, "battery_v": 12.6}, [13.0, 12.9, 12.8, 12.7, 12.6], NOW,
+    out = settings.policy({"power_state": 0, "battery_v": 12.6}, [13.0, 12.8, 12.6], NOW,
                           {"b": 4})
     assert (out["i"], out["b"]) == (600, 12)
     flat = settings.policy({"power_state": 0, "battery_v": 12.9}, [12.9, 12.9, 12.88], NOW, {"b": 4})
@@ -211,3 +213,118 @@ def test_settings_cli_exit_codes(db, capsys):
         cli.main(["--device", "D", "set", "ota_enabled=1"], db=db)          # --why missing
     assert e.value.code == 2
     assert "ota_enabled" not in db.devices.find_one({"_id": "D"})
+
+
+# ---------------------------------------------------------------- review fixes
+
+def _seed_battery(db, now, slope_per_day=0.0, swing=0.5, phase=0.0):
+    t = now - timedelta(days=3) + timedelta(minutes=5)
+    while t < now:
+        days = (t - (now - timedelta(days=3))).total_seconds() / 86400
+        v = 12.8 + slope_per_day * days + swing * math.sin(2 * math.pi * (days + phase))
+        db.readings.insert_one({"device_id": "D", "ts": t, "battery_v": v})
+        t += timedelta(minutes=30)
+
+
+@pytest.mark.parametrize("phase", [0.0, 0.25, 0.5, 0.75])
+def test_daily_swing_alone_never_lengthens_the_interval(db, phase):
+    _seed_battery(db, NOW, 0.0, 0.5, phase)
+    series = settings.battery_series(db, "D", NOW)
+    assert len(series) == 3
+    assert settings.policy({"power_state": 0, "battery_v": 12.8}, series, DAY, {})["i"] == 300
+
+
+def test_real_decline_under_a_daily_swing_still_lengthens_the_interval(db):
+    _seed_battery(db, NOW, -0.1, 0.5, 0.3)
+    out = settings.policy({"power_state": 0, "battery_v": 12.5}, settings.battery_series(db, "D", NOW), DAY, {})
+    assert (out["i"], out["b"]) == (600, 12)
+
+
+def test_trend_uses_real_day_positions_and_needs_three_daily_means():
+    calm = {"power_state": 0, "battery_v": 12.5}
+    assert settings.policy(calm, [13.0, 12.9, 12.8], DAY, {})["i"] == 600       # -0.1 V/day over 3 daily means
+    assert settings.policy(calm, [13.0, 12.0], DAY, {})["i"] == 300              # two means: not falling
+    assert settings.policy(calm, [13.0, None, 12.0], DAY, {})["i"] == 300       # two means
+    assert settings.policy(calm, [], DAY, {})["i"] == 300
+
+
+def test_garbage_key_gives_no_settings_and_one_log_line_over_three_batches(db, monkeypatch, tmp_path, caplog):
+    (tmp_path / "settings-key.pem").write_text("-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n")
+    monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(tmp_path))
+    with caplog.at_level(logging.ERROR):
+        for n in range(3):
+            assert settings.reply(db, "D", WET, NOW + timedelta(minutes=n)) is None
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+    assert db.settings_log.count_documents({}) == 0
+
+
+def test_encrypted_key_is_contained_too(db, monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    k = ec.generate_private_key(ec.SECP256R1())
+    (tmp_path / "settings-key.pem").write_bytes(k.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(b"pw")))
+    monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(tmp_path))
+    assert settings.reply(db, "D", WET, NOW) is None
+
+
+def test_refusals_are_throttled_like_key_problems(db, caplog, monkeypatch):
+    base = vals()
+    monkeypatch.setattr(settings, "policy", lambda *a, **k: {**base, "s1": 11900, "s2": 11800})
+    with caplog.at_level(logging.ERROR):
+        for n in range(3):
+            assert settings.reply(db, "D", WET, NOW + timedelta(minutes=n)) is None
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+    assert not any(r.exc_info for r in caplog.records)
+
+
+def test_bogus_high_set_seq_is_clamped_to_the_signed_seq(db):
+    assert settings.reply(db, "D", WET, NOW)["seq"] == 1
+    settings.reply(db, "D", {**WET, "set_seq": 9999}, NOW + timedelta(minutes=5))
+    assert db.devices.find_one({"_id": "D"})["settings_applied_seq"] <= 1
+
+
+@pytest.mark.parametrize("age,expect", [(timedelta(hours=24), 2), (timedelta(hours=23, minutes=59), None)])
+def test_daily_refresh_boundary(db, age, expect):
+    assert settings.reply(db, "D", WET, NOW)["seq"] == 1
+    out = settings.reply(db, "D", {**WET, "set_seq": 1}, NOW + age)
+    assert (out["seq"] if out else None) == expect
+
+
+def test_two_cli_sets_before_one_reply_keep_both_reasons(db, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "alice")
+    assert settings.reply(db, "D", WET, NOW)["seq"] == 1
+    assert cli.main(["--device", "D", "set", "ota_enabled=1", "--why", "one"], db=db) == 0
+    assert cli.main(["--device", "D", "set", "ota_enabled=0", "--why", "two"], db=db) == 0
+    assert settings.reply(db, "D", {**WET, "set_seq": 1}, NOW + timedelta(minutes=5))["seq"] == 2
+    assert db.settings_log.find_one({"seq": 2})["reason"] == "cli: alice one; cli: alice two"
+    assert settings.reply(db, "D", {**WET, "set_seq": 2}, NOW + timedelta(minutes=10)) is None
+
+
+def test_a_set_arriving_after_the_reply_read_its_reasons_is_not_lost(db, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getuser", lambda: "alice")
+    cli.main(["--device", "D", "set", "ota_enabled=0", "--why", "one"], db=db)
+    real = settings.sign_settings
+
+    def racing(*a, **k):                       # another `set` lands while the reply is signing
+        cli.main(["--device", "D", "set", "ota_enabled=1", "--why", "late"], db=db)
+        return real(*a, **k)
+    monkeypatch.setattr(settings, "sign_settings", racing)
+    assert settings.reply(db, "D", WET, NOW)["seq"] == 1
+    dev = db.devices.find_one({"_id": "D"})
+    assert dev["settings_force"] is True and dev["settings_reasons"] == ["cli: alice late"]
+    monkeypatch.setattr(settings, "sign_settings", real)
+    assert settings.reply(db, "D", {**WET, "set_seq": 1}, NOW + timedelta(minutes=5))["seq"] == 2
+    assert db.settings_log.find_one({"seq": 2})["reason"] == "cli: alice late"
+
+
+def test_cli_mongo_errors_exit_3_with_one_line(capsys):
+    class Down:
+        class devices:
+            @staticmethod
+            def find_one(*a, **k):
+                raise ServerSelectionTimeoutError("no server")
+    assert cli.main(["--device", "D", "show"], db=Down) == 3
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "database" in err[0]
