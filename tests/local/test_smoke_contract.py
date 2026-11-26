@@ -1,10 +1,11 @@
 """The local stack's smoke checks, run in-process against the app factory on mongomock.
 
-The same checks (tools/local/smoke.py) run over HTTP against the real stack in
-`tools/local/smoke.py`. Checks for code that has not landed yet (settings, OTA, photos)
-report SKIP and do not fail the run."""
+The same checks (tools/local/smoke.py) run over HTTP against the real stack. Settings, OTA and photos
+all run here: a test release is signed with the local OTA k1 and staged canary, and the window gate is
+pinned open for the test (the real stack does the same through tools/local/wsgi.py)."""
 import json
 import stat
+from datetime import datetime, timezone
 
 import mongomock
 import pytest
@@ -23,6 +24,10 @@ def stack(monkeypatch, tmp_path):
     monkeypatch.setattr(db_module, "init_db", lambda app: None)
     secrets = tmp_path / "local" / "secrets"
     monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(secrets))
+    monkeypatch.setenv("OTA_ENABLED", "1")
+    monkeypatch.setenv("FIRMWARE_DIR", str(tmp_path / "firmware"))
+    from src.box import ota
+    monkeypatch.setattr(ota, "in_window", lambda now: True)
 
     from main.app import create_app
 
@@ -40,23 +45,45 @@ def stack(monkeypatch, tmp_path):
     return app.test_client(), fake_db, tmp_path
 
 
+def stage_release(root):
+    from scripts import sign_release
+    from src.box import ota
+    keys = local_keys.ensure(root / "local", ["sim-01"])
+    assert keys
+    image, elf = root / "image.bin", root / "fw.elf"
+    image.write_bytes(b"\xe9" + bytes(range(256)) * 20)
+    elf.write_bytes(b"elf")
+    sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, root / "local" / "secrets" / "ota-k1.pem", root / "signed")
+    now = datetime.now(timezone.utc)
+    rel = ota.install_release(root / "signed", by="test", now=now)
+    ota.set_stage(rel["sha256"], "canary", by="test", why="test", now=now, db=None)
+
+
 def test_smoke_passes_in_process(stack):
     client, db, root = stack
+    stage_release(root)
     lines = []
     code = smoke.run(smoke.FlaskTransport(client), db=db, root=root / "local", out=lines.append)
     assert code == 0, "\n".join(lines)
     assert lines[-1] == "SMOKE OK"
     text = "\n".join(lines)
-    for check in ("PASS health", "PASS batch accepted", "PASS replay stores nothing", "PASS lost range acks"):
+    for check in ("PASS health", "PASS batch accepted", "PASS replay stores nothing", "PASS lost range acks",
+                  "PASS settings signed and verified", "PASS ota offer, signature and image chunks",
+                  "PASS photo stored (201), same bytes again is a duplicate"):
         assert check in text
-    # Task 6/7/9 code is not on this branch: those checks skip, they do not fail.
-    for name, task in (("settings", 6), ("ota", 7), ("photos", 9)):
-        present = smoke.code_present(name)
-        assert (f"SKIP {name} (lands with Task {task})" in text) != present
+    assert "SKIP" not in text
+
+
+def test_smoke_ota_skips_without_a_staged_release(stack):
+    client, db, root = stack
+    lines = []
+    assert smoke.run(smoke.FlaskTransport(client), db=db, root=root / "local", out=lines.append) == 0
+    assert any(line.startswith("SKIP ota (no offer") for line in lines)
 
 
 def test_smoke_twice_in_a_row_is_fine(stack):
     client, db, root = stack
+    stage_release(root)
     for _ in range(2):
         assert smoke.run(smoke.FlaskTransport(client), db=db, root=root / "local", out=lambda _l: None) == 0
 
@@ -112,5 +139,5 @@ def test_register_devices_is_idempotent(tmp_path):
     local_keys.register(db, ["sim-01"])
     doc = db.devices.find_one({"_id": "sim-01"})
     assert doc["protocol"] == "1.7" and doc["status"] == "active" and doc["key_epoch"] == 1
-    assert doc["seq_base"] == 0 and doc["ota_enabled"] == 0
+    assert doc["seq_base"] == 0 and "ota_enabled" not in doc
     assert doc["ack_through"] == 9

@@ -4,11 +4,13 @@
     .venv/bin/python tools/local/smoke.py [--base http://127.0.0.1:5001]
 
 Each run provisions its own throw-away TEST device (smoke-<hex>), so it can be repeated against the
-same database. Checks for code that has not landed yet print `SKIP <check> (lands with Task N)` and
-do not fail the run. tests/local/test_smoke_contract.py runs the same checks in-process.
+same database. Run tools/local/publish_test_release.sh first or the ota check prints SKIP. Checks for code
+that is missing print `SKIP <check> (lands with Task N)` and do not fail the run. tests/local/test_smoke_contract.py runs the same checks in-process.
 """
 import argparse
 import base64
+import contextlib
+import io
 import hashlib
 import hmac
 import importlib.util
@@ -26,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.local import keys as local_keys  # noqa: E402
 
 LANDS_WITH = {"settings": 6, "ota": 7, "photos": 9}
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9"
+CHUNK = 3072     # src/api/firmware.MAX_CHUNK
 
 
 def code_present(name: str) -> bool:
@@ -70,9 +72,10 @@ class FlaskTransport:
 
 def _decode(raw: bytes):
     try:
-        return json.loads(raw)
+        data = json.loads(raw)
     except ValueError:
         return raw
+    return data if isinstance(data, dict) else raw      # a chunk is base64 text: never let digits parse as a number
 
 
 def xsig(key_hex: str, ts: int, payload: bytes) -> str:
@@ -101,6 +104,7 @@ class Smoke:
         self.t, self.key, self.device, self.root, self.out = transport, key_hex, device, Path(root), out
         self.failed = 0
         self.last_reply = {}
+        self.settings_offer = self.ota_offer = None
 
     def ok(self, name):
         self.out(f"PASS {name}")
@@ -118,6 +122,8 @@ class Smoke:
             "Content-Type": "application/json", "X-Sig": xsig(self.key, int(time.time()), data)})
         if isinstance(reply, dict):
             self.last_reply = reply
+            self.settings_offer = reply.get("settings") or self.settings_offer
+            self.ota_offer = reply.get("ota") or self.ota_offer
         return status, reply
 
     def expect(self, name, status, reply, **want):
@@ -157,43 +163,66 @@ class Smoke:
         if not code_present("settings"):
             return self.skip("settings")
         from src.box import kv
-        sig = (self.last_reply.get("settings") or {})
+        offer = self.settings_offer or {}
         pub = (self.root / "keys" / "settings.pub.pem").read_bytes()
-        if sig.get("body") and kv.verify_body(pub, sig["body"], sig.get("sig", "")):
-            self.ok("settings verify with the TEST key")
-        else:
-            self.fail("settings verify with the TEST key", f"reply carried {sig!r}")
+        if not (offer.get("body") and kv.verify_body(pub, offer["body"], offer.get("sig", ""))):
+            return self.fail("settings", f"no settings in a batch reply that verify with settings_pub.pem: {offer!r}")
+        values = kv.decode(offer["body"])
+        if str(values.get("seq")) != str(offer.get("seq")) or str(values.get("ota_enabled")) != "1":
+            return self.fail("settings", f"body {offer['body']!r} disagrees with seq {offer.get('seq')!r} or ota_enabled=1")
+        self.ok("settings signed and verified")
+
+    def _download(self, m):
+        """Every chunk of the image the manifest names, decoded."""
+        image = b""
+        while len(image) < int(m["size"]):
+            path = (f"/api/v1/firmware/chunk?v={m['fw']}&off={len(image)}"
+                    f"&len={min(CHUNK, int(m['size']) - len(image))}&device={self.device}")
+            status, data = self.t.get(path, {"X-Sig": xsig(self.key, int(time.time()), path.encode())})
+            if status != 200 or not isinstance(data, (bytes, bytearray)):
+                raise ValueError(f"chunk at {len(image)} gave {status}")
+            image += base64.b64decode(data, validate=True)
+        return image
 
     def ota(self):
         if not code_present("ota"):
             return self.skip("ota")
-        offer = self.last_reply.get("ota")
+        offer = self.ota_offer
         if not offer:
-            return self.out("SKIP ota (no test release staged for this device: tools/local/publish_test_release.sh)")
+            return self.out("SKIP ota (no offer: stage a test release first, tools/local/publish_test_release.sh)")
         from src.box import kv
         pub = (self.root / "keys" / f"ota-{offer.get('key', 'k1')}.pub.pem").read_bytes()
         if not kv.verify_body(pub, offer.get("body", ""), offer.get("sig", "")):
             return self.fail("ota offer", "manifest signature does not verify with the TEST key")
         m = kv.decode(offer["body"])
-        length = min(int(m["size"]), 1024)
-        path = f"/api/v1/firmware/chunk?v={m['fw']}&off=0&len={length}&device={self.device}"
-        status, data = self.t.get(path, {"X-Sig": xsig(self.key, int(time.time()), path.encode())})
-        if status == 200 and isinstance(data, (bytes, bytearray)) and len(data) == length:
-            self.ok("ota offer and chunk")
+        try:
+            image = self._download(m)
+        except ValueError as exc:
+            return self.fail("ota offer and chunks", str(exc))
+        if hashlib.sha256(image).hexdigest() == m["sha256"] and len(image) == int(m["size"]):
+            self.ok("ota offer, signature and image chunks")
         else:
-            self.fail("ota offer and chunk", f"chunk GET gave {status}")
+            self.fail("ota offer and chunks", "downloaded bytes do not match the manifest sha256")
 
     def photos(self):
         if not code_present("photos"):
             return self.skip("photos")
-        body = base64.b64encode(JPEG)
+        jpeg = b"\xff\xd8\xff\xe0" + secrets.token_bytes(48) + b"\xff\xd9"     # unique per run: a new sha
+        body = base64.b64encode(jpeg)
         path = f"/api/v1/photos?device={self.device}&name=img_00001_000001.jpg&enc=b64"
-        status, reply = self.t.post(path, body, {"Content-Type": "text/plain",
-                                                 "X-Sig": xsig(self.key, int(time.time()), body)})
-        if status in (200, 201):
-            self.ok("photo stored")
+
+        def post():
+            return self.t.post(path, body, {"Content-Type": "text/plain",
+                                            "X-Sig": xsig(self.key, int(time.time()), body)})
+        status, reply = post()
+        sha = hashlib.sha256(jpeg).hexdigest()
+        if status != 201 or not isinstance(reply, dict) or reply.get("sha256") != sha:
+            return self.fail("photo stored", f"{status} {reply!r}")
+        status, reply = post()
+        if status == 200 and isinstance(reply, dict) and reply.get("status") == "already_here":
+            self.ok("photo stored (201), same bytes again is a duplicate")
         else:
-            self.fail("photo stored", f"{status} {reply!r}")
+            self.fail("photo duplicate", f"{status} {reply!r}")
 
 
 def run(transport, db, root, out=print, device=None) -> int:
@@ -201,6 +230,10 @@ def run(transport, db, root, out=print, device=None) -> int:
     device = device or f"smoke-{secrets.token_hex(4)}"
     key_hex = local_keys.ensure(root, [device])[device]
     local_keys.register(db, [device])
+    if code_present("settings"):            # the real provisioning CLI, so the first signed settings say ota_enabled=1
+        from scripts import settings as settings_cli
+        with contextlib.redirect_stdout(io.StringIO()):
+            settings_cli.main(["--device", device, "set", "ota_enabled=1", "--why", "local smoke"], db=db)
     s = Smoke(transport, key_hex, device, root, out)
     s.health()
     s.batch()

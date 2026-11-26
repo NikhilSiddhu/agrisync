@@ -46,8 +46,9 @@ def main(argv=None, db=None, now=None, out=print):
     now = now or datetime.now(timezone.utc)
     by = getpass.getuser()
     if db is None and args.cmd != "list" and args.cmd not in ("pin", "unpin"):
-        from src.db import get_db
-        db = get_db()
+        from pymongo import MongoClient    # the CLI has no Flask app, so src.db.init_db was never called
+        from src.config import Config
+        db = MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=3000).get_default_database()
     try:
         if args.cmd == "list":
             for r in ota.list_releases():

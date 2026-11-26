@@ -101,11 +101,11 @@ def ensure(root, devices=DEFAULT_DEVICES) -> dict:
 
 
 def register(db, devices):
-    """Create the device documents. Counters of an existing device are kept."""
+    """Create the device documents. Counters and the ota_enabled override of an existing device are kept.
+    ota_enabled is not set here: provisioning goes through the settings CLI (up.sh, smoke.py)."""
     for dev in devices:
         db.devices.update_one({"_id": dev}, {"$set": {
-            "protocol": "1.7", "key_epoch": EPOCH, "status": "active", "seq_base": 0, "ota_enabled": 0}},
-            upsert=True)
+            "protocol": "1.7", "key_epoch": EPOCH, "status": "active", "seq_base": 0}}, upsert=True)
 
 
 def main(argv=None):

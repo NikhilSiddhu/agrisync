@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# Sign a TEST release with the local OTA k1 and stage it `canary` for the sim device.
-# Needs scripts/sign_release.py and scripts/release.py (Task 7); until then it exits 3.
+# Sign a TEST release with the local OTA k1, install it in the local firmware store and stage it canary.
+#   bash tools/local/publish_test_release.sh [fw-version]      (default 1.7.1; min 1.7.0, the smoke box runs 1.7.0)
+# Idempotent: the image is a fixed fake (0xE9 + filler), so a second run re-installs the same release.
+# TEST ONLY: the image is never flashed anywhere and the key lives in .local/secrets (git-ignored).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
-if [ ! -f scripts/sign_release.py ] || [ ! -f scripts/release.py ]; then
-  echo "publish_test_release: lands with Task 7 (scripts/sign_release.py and scripts/release.py are not here yet)" >&2
-  exit 3
-fi
 LOCAL=$ROOT/.local
-DEVICE=${1:-sim-01}
-OUT=$LOCAL/release
 PY=$ROOT/.venv/bin/python
-mkdir -p "$OUT"
-"$PY" tools/local/keys.py ensure --root "$LOCAL" --device "$DEVICE" >/dev/null
-# A fake ESP32 app image (0xE9 magic + filler): TEST ONLY, never flashed anywhere.
-"$PY" -I -c 'import os,sys;open(sys.argv[1],"wb").write(b"\xe9"+os.urandom(9000))' "$OUT/test-image.bin"
-# sign_release.py refuses a key inside the repo; .local/ is git-ignored but inside it, so say so explicitly
-# only if the script offers a test override (see its --help).
-"$PY" scripts/sign_release.py --image "$OUT/test-image.bin" --fw 1.7.1 --min 1.7.0 --seq 1 --expires-days 30 \
-  --key "$LOCAL/secrets/ota-k1.pem" --out "$OUT/signed"
-"$PY" scripts/release.py stage --stage canary --device "$DEVICE" "$OUT/signed"
-echo "staged a TEST release canary for $DEVICE (see scripts/release.py --help if the flags differ)"
+FW=${1:-1.7.1}
+OUT=$LOCAL/release
+export FIRMWARE_DIR=${FIRMWARE_DIR:-$LOCAL/firmware}      # the directory the local ingest serves from (up.sh)
+export MONGO_URI=${MONGO_URI:-mongodb://127.0.0.1:27018/agrisync_local}
+export OTA_ENABLED=1
+mkdir -p "$OUT" "$FIRMWARE_DIR"
+"$PY" tools/local/keys.py ensure --root "$LOCAL" >/dev/null
+"$PY" -I -c 'import sys;open(sys.argv[1],"wb").write(b"\xe9"+bytes((i*7+3)%256 for i in range(9000)));open(sys.argv[2],"wb").write(b"TEST-ONLY fake elf\n")' \
+  "$OUT/test-image.bin" "$OUT/test-firmware.elf"
+rm -rf "$OUT/signed"
+# sign_release refuses a key inside the repo; .local/ is inside it (git-ignored), so the override is set here only.
+SIGN_RELEASE_ALLOW_REPO_KEY=1 "$PY" scripts/sign_release.py --image "$OUT/test-image.bin" --elf "$OUT/test-firmware.elf" \
+  --fw "$FW" --min 1.7.0 --seq 1 --expires-days 30 --key "$LOCAL/secrets/ota-k1.pem" --key-id k1 --out "$OUT/signed"
+"$PY" scripts/publish_firmware.py --release "$OUT/signed"
+SHA=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$OUT/signed/release.json")
+"$PY" scripts/release.py stage "$SHA" canary --why "local test release"
+echo "staged TEST release $FW ($SHA) canary in $FIRMWARE_DIR"
