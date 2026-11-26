@@ -53,7 +53,8 @@ def stage_release(root):
     image, elf = root / "image.bin", root / "fw.elf"
     image.write_bytes(b"\xe9" + bytes(range(256)) * 20)
     elf.write_bytes(b"elf")
-    sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, root / "local" / "secrets" / "ota-k1.pem", root / "signed")
+    sign_release.sign(image, elf, "1.7.1", "1.7.0", 1, 30, root / "local" / "secrets" / "ota-k1.pem", root / "signed",
+                      pub=root / "local" / "keys" / "ota-k1.pub.pem")
     now = datetime.now(timezone.utc)
     rel = ota.install_release(root / "signed", by="test", now=now)
     ota.set_stage(rel["sha256"], "canary", by="test", why="test", now=now, db=None)

@@ -24,6 +24,7 @@ from pymongo import ASCENDING
 from pymongo.errors import DuplicateKeyError
 
 from src.box import kv, registry
+from src.config import ota_enabled_global
 
 log = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ def _wet_night(latest, now):
 
 
 def _global_ota():
-    return os.environ.get("OTA_ENABLED", "1") == "1"
+    return ota_enabled_global()
 
 
 def policy(latest: dict, battery_3d: list, now: datetime, overrides: dict) -> dict:
@@ -147,7 +148,7 @@ def policy(latest: dict, battery_3d: list, now: datetime, overrides: dict) -> di
     Wet-night interval only with power_state 0 and battery_v at or above WET_BATTERY_FLOOR_V. A falling 3-day
     battery trend (below -0.05 V/day) or power_state >= 1 doubles the interval and raises the batch to its max.
     `overrides` may name any settings key; ota_enabled is the device override and is ANDed with the global
-    OTA_ENABLED (read now, default on): either off makes the body say 0.
+    OTA_ENABLED (read now, default off): either off makes the body say 0.
     """
     spec = registry.settings_spec()
     latest, overrides = latest or {}, overrides or {}

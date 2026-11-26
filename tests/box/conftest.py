@@ -24,6 +24,7 @@ def vector_env(monkeypatch, tmp_path):
         monkeypatch.setattr(db_module, "init_db", lambda app: None)
 
         state = vec.get("state") or {}
+        monkeypatch.setenv("OTA_ENABLED", "1")      # the vectors assume the switch is on unless their env says 0
         for key, value in (state.get("env") or {}).items():
             monkeypatch.setenv(key, str(value))
         monkeypatch.setenv("ROOTSTOCK_SECRETS_DIR", str(harness.TEST_ONLY_DIR))

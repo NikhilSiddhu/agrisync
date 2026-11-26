@@ -17,9 +17,9 @@ import re
 import time
 from dataclasses import dataclass
 from functools import wraps
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote_plus
 
-from flask import current_app, jsonify, request
+from flask import current_app, g, jsonify, request
 
 from src import hmac_auth
 from src.box import devices
@@ -73,7 +73,7 @@ def _device_param(target: str):
     """The id when `device=` appears exactly once and is the last query parameter, else None."""
     _, _, query = target.partition("?")
     parts = query.split("&") if query else []
-    named = [p for p in parts if p.partition("=")[0] == "device"]
+    named = [p for p in parts if unquote_plus(p.partition("=")[0]) == "device"]
     if len(named) != 1 or parts[-1] is not named[0]:
         return None
     return named[0].partition("=")[2] or None
@@ -139,7 +139,7 @@ def _post_identity(body: bytes):
     import json
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):      # RecursionError: absurdly nested JSON, which no box sends
         return None
     if isinstance(data, list):
         ids = {_did(r.get("device_id")) for r in data if isinstance(r, dict)}
@@ -166,7 +166,7 @@ def _named_ids():
     import json
     try:
         data = json.loads(request.get_data())
-    except ValueError:
+    except (ValueError, RecursionError):
         return set()
     items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
     if isinstance(data, dict) and isinstance(data.get("readings"), list):
@@ -258,5 +258,6 @@ def require_box_get(fn):
         result = verify_get(target, request.headers.get("X-Sig", ""), int(time.time()))
         if not result.ok:
             return _reject(result.device_id, result.reason)
+        g.verified_device_id = result.device_id        # routes use this, never a re-read of the query
         return fn(*args, **kwargs)
     return wrapper

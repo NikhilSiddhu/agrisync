@@ -82,7 +82,7 @@ def parse_body(raw: bytes) -> Body:
     """The plain JSON array, or {device_id, readings, lost}. BodyError carries the HTTP status."""
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BodyError(400, "body must be JSON")
     if isinstance(data, list):
         ids = {str(r.get("device_id")) for r in data if isinstance(r, dict) and r.get("device_id")}

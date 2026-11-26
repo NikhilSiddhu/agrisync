@@ -4,6 +4,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# The one default for the global OTA switch: off (fail closed). src/box/ota.py, src/box/settings.py,
+# src/device_link.py and scripts/settings.py all read it through ota_enabled_global().
+OTA_ENABLED_DEFAULT = "0"
+
+
+def ota_enabled_global() -> bool:
+    return os.getenv("OTA_ENABLED", OTA_ENABLED_DEFAULT) == "1"
+
 
 class Config:
     MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/agrisync")

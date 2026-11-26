@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, current_app, jsonify, request
 
 from src.auth import require_read_key
+from src.box import devices
 from src.box.auth import require_box_post
 from src.hmac_auth import require_device_auth
 
@@ -68,12 +69,26 @@ TS_UPTIME = "device_uptime"     # queued before the clock was set, placed by up_
 TS_QUEUED = "server_queued"     # queued, and nothing to place it by: time unknown
 
 
+def _json_body():
+    """The JSON body, or None when it is missing, malformed or absurdly nested (RecursionError)."""
+    try:
+        return request.get_json(silent=True)
+    except RecursionError:
+        return None
+
+
 @bp.post("/readings")
 @require_device_auth
 def post_reading():
-    payload = request.get_json(silent=True)
+    payload = _json_body()
     if not isinstance(payload, dict):
         return jsonify({"error": "body must be a JSON object"}), 400
+    # A 1.7 box signs with its own key on the batch route and never with the shared secret or API key
+    # (design 7.3), so this legacy route refuses its id whatever credential came with it.
+    device_id = payload.get("device_id")
+    if device_id and devices.protocol_of(str(device_id)) == "1.7":
+        current_app.logger.warning("rejected single reading for 1.7 device %s: legacy credential", device_id)
+        return jsonify({"error": "unauthorized"}), 401
 
     db = get_db()
     doc, error = build_reading(payload, datetime.now(timezone.utc), db=db)
@@ -137,7 +152,7 @@ def post_batch():
         if ota_offer:
             out["ota"] = ota_offer
         return jsonify(out), 200
-    items = request.get_json(silent=True)
+    items = _json_body()
     if not isinstance(items, list) or not items:
         return jsonify({"error": "body must be a JSON array of readings"}), 400
     if len(items) > MAX_BATCH_READINGS:

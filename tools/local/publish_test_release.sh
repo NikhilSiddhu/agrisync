@@ -20,7 +20,7 @@ mkdir -p "$OUT" "$FIRMWARE_DIR"
 rm -rf "$OUT/signed"
 # sign_release refuses a key inside the repo; .local/ is inside it (git-ignored), so the override is set here only.
 SIGN_RELEASE_ALLOW_REPO_KEY=1 "$PY" scripts/sign_release.py --image "$OUT/test-image.bin" --elf "$OUT/test-firmware.elf" \
-  --fw "$FW" --min 1.7.0 --seq 1 --expires-days 30 --key "$LOCAL/secrets/ota-k1.pem" --key-id k1 --out "$OUT/signed"
+  --fw "$FW" --min 1.7.0 --seq 1 --expires-days 30 --key "$LOCAL/secrets/ota-k1.pem" --pub "$LOCAL/keys/ota-k1.pub.pem" --key-id k1 --out "$OUT/signed"
 "$PY" scripts/publish_firmware.py --release "$OUT/signed"
 SHA=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$OUT/signed/release.json")
 "$PY" scripts/release.py stage "$SHA" canary --why "local test release"

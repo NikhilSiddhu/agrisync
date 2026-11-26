@@ -97,6 +97,7 @@ def test_reoffer_same_body_until_applied_and_torn_nvs(db):
 
 
 def test_ota_kill_switch_reflected_in_body(db, monkeypatch, caplog):
+    monkeypatch.setenv("OTA_ENABLED", "1")
     with caplog.at_level(logging.WARNING):
         out = settings.reply(db, "D", WET, NOW)
     assert out["body"].endswith("ota_enabled=1")

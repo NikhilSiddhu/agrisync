@@ -379,7 +379,7 @@ What you should see: `acknowledged: true` with an `upsertedId` if it was created
 
 ## 7. OTA off for the season
 
-The season runs with OTA off; it is only switched on for an emergency (step 10). There are two switches and both matter, and the two sides read the global one with **different defaults**: the offer side (`src/box/ota.py`) treats a missing `OTA_ENABLED` as 0, the settings side (`src/box/settings.py`) treats it as 1.
+The season runs with OTA off; it is only switched on for an emergency (step 10). There are two switches and both matter. Both sides read the global one with the **same default, 0**: the offer side (`src/box/ota.py`) and the settings side (`src/box/settings.py`) each treat a missing `OTA_ENABLED` as 0, so OTA stays off if the line is lost.
 
 **7a. Global switch in the env file.** Edit `.env` yourself and make sure this line is there:
 
@@ -391,7 +391,7 @@ OTA_ENABLED=0
 grep -E '^OTA_ENABLED=' "$APP/.env"
 ```
 
-What you should see: `OTA_ENABLED=0`. Do not leave it out: with it unset, the offers stay off but the settings body the box receives says `ota_enabled=1`. Also note this turns the legacy 1.6 OTA off too, so a 1.x box on this Pi gets no update offers either. The setting takes effect at the restart in step 8.
+What you should see: `OTA_ENABLED=0`. Keep the line anyway, so the setting is visible: with it unset both sides still read 0 (offers off, and the settings body the box receives says `ota_enabled=0`). Also note this turns the legacy 1.6 OTA off too, so a 1.x box on this Pi gets no update offers either. The setting takes effect at the restart in step 8.
 
 **7b. Per-device switch.** Run this once, now. A device with no override signs `ota_enabled` from the env alone, and every signing for a device without an override logs a WARNING.
 
@@ -401,7 +401,7 @@ $PY -m scripts.settings --device $D set ota_enabled=0 --why provision
 $PY -m scripts.settings --device $D show
 ```
 
-What you should see: `set` prints `<D>: ota_enabled=0; a new signed seq goes out on the next reply (cli: <you> provision)`. `show` prints `signed seq:`, `applied seq:`, `ota_enabled override: 0 (set)`, `global OTA_ENABLED: 0` (read from `.env`; a missing line would show 1), and, until the box has fetched it, `pending new seq: cli: <you> provision`. Exit codes: 0 ok, 1 no such device (the device must exist **and** have `protocol: "1.7"`; go back to step 6), 2 bad arguments, 3 the database could not be reached. The next batch reply carries a new signed seq with `ota_enabled=0`; step 9c checks the box applied it. (The `.env` is read by these scripts, so run them from `$APP`.) The body's `ota_enabled` is the env value **and** the device override, and a missing override counts as 1, so the override must be written, not assumed.
+What you should see: `set` prints `<D>: ota_enabled=0; a new signed seq goes out on the next reply (cli: <you> provision)`. `show` prints `signed seq:`, `applied seq:`, `ota_enabled override: 0 (set)`, `global OTA_ENABLED: 0` (read from `.env`; a missing line also shows 0), and, until the box has fetched it, `pending new seq: cli: <you> provision`. Exit codes: 0 ok, 1 no such device (the device must exist **and** have `protocol: "1.7"`; go back to step 6), 2 bad arguments, 3 the database could not be reached. The next batch reply carries a new signed seq with `ota_enabled=0`; step 9c checks the box applied it. (The `.env` is read by these scripts, so run them from `$APP`.) The body's `ota_enabled` is the env value **and** the device override, and a missing override counts as 1, so the override must be written, not assumed.
 
 ---
 

@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from src import device_link
+from src.config import ota_enabled_global
 from src.box import kv, registry
 
 log = logging.getLogger(__name__)
@@ -82,8 +83,11 @@ def _min_rssi() -> float:
         return DEFAULT_MIN_RSSI_DBM
 
 
+KEY_IDS = ("k1", "k2")          # the two OTA signing keys the box carries
+
+
 def _enabled() -> bool:
-    return os.getenv("OTA_ENABLED", "0") == "1"
+    return ota_enabled_global()
 
 
 # ---------------------------------------------------------------- release storage
@@ -117,8 +121,11 @@ def _read_release(folder: Path, name: "str | None" = None):
         return None
     if str(stat.st_size) != str(fields.get("size")) or _sha_of(str(image), stat.st_mtime_ns, stat.st_size) != sha:
         return None
+    key = meta.get("key", "k1")
+    if key not in KEY_IDS:
+        return None
     meta = dict(meta)
-    meta.update(body=body, sig=sig, key=meta.get("key", "k1"), image=image, folder=folder,
+    meta.update(body=body, sig=sig, key=key, image=image, folder=folder,
                 min=fields.get("min"), exp=fields.get("exp"), size=stat.st_size)
     meta.setdefault("history", [])
     return meta
@@ -359,7 +366,8 @@ def note_state(db, device_id, state, now):
 def _history_rows(db, device_id, now, span=BASELINE + PROBATION):
     since = _utc(now) - span
     rows = list(db.readings.find({"device_id": device_id, "ts": {"$gte": since}}).sort("seq", 1))
-    return [r for r in rows if r.get("ts") is not None]
+    # A row without an int seq came from the legacy single-reading route: it has no place in the box's own order.
+    return [r for r in rows if r.get("ts") is not None and isinstance(r.get("seq"), int)]
 
 
 def _scan_regressions(db, device_id, now):

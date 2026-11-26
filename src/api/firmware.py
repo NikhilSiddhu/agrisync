@@ -21,7 +21,7 @@ is downloaded; that must never include the key.
 import base64
 from datetime import datetime, timezone
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request
 
 from src import device_link
 from src.box import ota
@@ -38,7 +38,7 @@ MAX_CHUNK = 3072
 @bp.get("/manifest")
 @require_box_get
 def get_manifest():
-    device = request.args.get("device")
+    device = g.get("verified_device_id")
     if device:                      # 1.7: only the release on offer to this box (already HMAC-checked)
         rel = ota.offered_for_download(get_db(), device, datetime.now(timezone.utc))
         if rel is None:
@@ -59,7 +59,7 @@ def get_chunk():
         length = int(request.args.get("len", "0"))
     except ValueError:
         return jsonify({"error": "off and len must be whole numbers"}), 400
-    device = request.args.get("device")
+    device = g.get("verified_device_id")
     if device:                      # 1.7: the bytes of the release on offer to this box, as stored
         rel = ota.offered_for_download(get_db(), device, datetime.now(timezone.utc), version)
         path = rel["image"] if rel else None

@@ -5,7 +5,7 @@
 
 `show` is read-only. `set` writes the device override, queues a `cli: <user> <why>` reason and forces a new
 signed seq on the box's next reply. Provisioning step for every real box: `set ota_enabled=0 --why provision`
-(a device with no override signs ota_enabled=1 while the server's OTA_ENABLED is on).
+(a device with no override signs ota_enabled=1 while the server's OTA_ENABLED is on; the global default is 0).
 Emergency fix: set ota_enabled=1, wait for settings_applied_seq to reach the new seq, stage the release `field`,
 watch for ok:<ver>, then set ota_enabled=0.
 Exit codes: 0 ok, 1 no such device, 2 bad arguments, 3 the database could not be reached or failed.
@@ -16,9 +16,12 @@ import os
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
 from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.config import ota_enabled_global  # noqa: E402
 
 SETTABLE = {"ota_enabled": (0, 1)}
 
@@ -37,7 +40,7 @@ def _show(db, device_id, dev):
     print(f"signed seq: {dev.get('settings_seq') or 0}")
     print(f"applied seq: {dev.get('settings_applied_seq') or 0}")
     print(f"ota_enabled override: {override}")
-    print(f"global OTA_ENABLED: {os.environ.get('OTA_ENABLED', '1')}")
+    print(f"global OTA_ENABLED: {int(ota_enabled_global())}")
     if dev.get("settings_force"):
         print(f"pending new seq: {'; '.join(dev.get('settings_reasons') or [])}")
     if last:
@@ -46,6 +49,7 @@ def _show(db, device_id, dev):
 
 
 def main(argv=None, db=None) -> int:
+    load_dotenv()                      # the same .env the app reads, so `show` reports what the server uses
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--device", required=True)
     sub = ap.add_subparsers(dest="cmd", required=True)

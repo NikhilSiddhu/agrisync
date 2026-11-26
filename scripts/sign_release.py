@@ -7,7 +7,8 @@ Writes into --out: image.bin (the image, byte for byte), manifest.kv, manifest.s
 firmware.elf and release.json (stage bench). Then `scripts/publish_firmware.py --release release/` on the Pi
 installs it. The image is never re-signed or converted here; it carries its own signature.
 
-It refuses an image that fails publish_firmware.check_image, and a key that lives inside the repo
+It refuses --min above --fw, --seq below 1, a private key whose public half is not the published
+protocol/1.7/keys/ota-<key-id>.pub.pem (or --pub), an image that fails publish_firmware.check_image, and a key that lives inside the repo
 (SIGN_RELEASE_ALLOW_REPO_KEY=1 is the test override; there is no default key path).
 """
 import argparse
@@ -39,7 +40,7 @@ def key_in_repo(key: Path) -> bool:
 
 
 def sign(image: Path, elf: Path, fw: str, min_fw: str, seq: int, expires_days: int, key: Path, out: Path,
-         key_id: str = "k1", now: "float | None" = None) -> dict:
+         key_id: str = "k1", now: "float | None" = None, pub: "Path | None" = None) -> dict:
     # every input is checked before anything is written
     if key_in_repo(key) and os.getenv("SIGN_RELEASE_ALLOW_REPO_KEY") != "1":
         raise SystemExit(f"sign_release: refused: {key} is inside the repo; keep the OTA key outside it (e.g. ~/.agrisync/)")
@@ -50,6 +51,10 @@ def sign(image: Path, elf: Path, fw: str, min_fw: str, seq: int, expires_days: i
     for label, version in (("--fw", fw), ("--min", min_fw)):
         if device_link.parse_version(version) is None:
             raise SystemExit(f"sign_release: {label} {version!r} is not a version like 1.7.1")
+    if device_link.parse_version(min_fw) > device_link.parse_version(fw):
+        raise SystemExit(f"sign_release: --min {min_fw} is above --fw {fw}")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        raise SystemExit("sign_release: --seq must be at least 1")
     if not elf.is_file():
         raise SystemExit(f"sign_release: --elf {elf} does not exist")
     if not image.is_file():
@@ -68,6 +73,15 @@ def sign(image: Path, elf: Path, fw: str, min_fw: str, seq: int, expires_days: i
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     except Exception as exc:
         raise SystemExit(f"sign_release: --key {key} is not a P-256 private key ({exc.__class__.__name__})")
+    published = pub if pub is not None else REPO / "protocol" / "1.7" / "keys" / f"ota-{key_id}.pub.pem"
+    try:
+        want = serialization.load_pem_public_key(published.read_bytes()).public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    except Exception as exc:
+        raise SystemExit(f"sign_release: cannot read the published public key {published} ({exc.__class__.__name__})")
+    if want != public:
+        raise SystemExit(f"sign_release: refused: --key is not the private half of the published {key_id} key "
+                         f"({published}); the box would reject this release")
     sha = hashlib.sha256(data).hexdigest()
     expires = int((time.time() if now is None else now) + expires_days * 86400)
     body = kv.encode({"fw": fw, "min": min_fw, "size": len(data), "sha256": sha, "seq": seq, "exp": expires,
@@ -103,10 +117,13 @@ def main(argv=None):
     ap.add_argument("--expires-days", type=int, required=True)
     ap.add_argument("--key", type=Path, required=True)
     ap.add_argument("--key-id", default="k1")
+    ap.add_argument("--pub", type=Path, default=None,
+                    help="published public key to check --key against (default protocol/1.7/keys/ota-<key-id>.pub.pem)")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     got = sign(args.image, args.elf, args.fw, args.min_fw, args.seq, args.expires_days,
-               args.key.expanduser(), args.out, args.key_id)
+               args.key.expanduser(), args.out, args.key_id,
+               pub=args.pub)
     print(f"signed {args.fw}: sha256 {got['sha256'][:16]}... -> {args.out}")
     return 0
 

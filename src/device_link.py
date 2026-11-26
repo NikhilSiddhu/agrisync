@@ -39,6 +39,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from src.config import ota_enabled_global
+
 CONFIG_VERSION = 1
 
 # Firmware that reads the reply. Older boards only look at the status code.
@@ -145,7 +147,7 @@ def ota_offer(db, device_id, firmware):
     Offered when OTA_ENABLED=1, a manifest is published, it is newer than what
     the box runs, and the box has not reported failing it three times.
     """
-    if os.getenv("OTA_ENABLED", "0") != "1":
+    if not ota_enabled_global():
         return None
     m = manifest()
     running = parse_version(firmware or "")
