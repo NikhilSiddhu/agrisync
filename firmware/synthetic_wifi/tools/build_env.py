@@ -20,7 +20,8 @@ What each env ($PIOENV) honours:
 PROV_SEQ0 and CELL_APN are expanded into the compiler line by platformio.ini (${sysenv.*}), so a
 space or quote in them would add flags of their own: when set, PROV_SEQ0 must be digits only
 (1..4294967295, no leading zero) and CELL_APN letters, digits and . _ - (at most 63). Unset PROV_SEQ0
-is refused by main.cpp (#ifndef PROV_SEQ0, static_assert >= 1).
+is refused by main.cpp (#ifndef PROV_SEQ0, static_assert >= 1). A field env (not bench_wifi,
+cell_bench or bench_fs_selftest) also stops on an unset or empty CELL_APN (field_apn).
 The banner marks a version or device id that took its default: "(default: FW_VERSION unset)".
 A build flag from the environment (PLATFORMIO_BUILD_FLAGS and the like) naming BENCH_FAULT,
 BENCH_IMAGE or BENCH_CELL_HOST stops the build in every env: those come only from here.
@@ -200,6 +201,20 @@ def pem_point(path):
     return der[26:]
 
 
+def field_apn(pioenv, environ):
+    """Stop a field build (every TRANSPORT=2 env but the bench ones) with no valid CELL_APN: the modem
+    would register with APN "" (platformio.ini pastes ${sysenv.CELL_APN} as is). None when it may go on."""
+    if pioenv in TEST_KEY_ENVS:
+        return None
+    apn = environ.get("CELL_APN")
+    if not apn:
+        raise BuildEnvError("%s: CELL_APN is unset or empty: a field image needs the SIM's APN "
+                            "(export CELL_APN=jionet, or airtelgprs.com for Airtel)" % pioenv)
+    if not (APN_RE.fullmatch(apn) and apn.isascii()):
+        raise BuildEnvError("%s: CELL_APN=%r must be 1-63 of A-Z a-z 0-9 . _ -" % (pioenv, apn))
+    return None
+
+
 def field_keys(pioenv, environ, project_dir):
     """Stop a field build that does not carry the field keys. None when the env may go on."""
     if pioenv in TEST_KEY_ENVS:
@@ -250,6 +265,7 @@ def apply(env, environ):
     pioenv = env["PIOENV"]
     try:
         cfg = resolve(environ, pioenv)
+        field_apn(pioenv, environ)
         field_keys(pioenv, environ, env["PROJECT_DIR"])
     except BuildEnvError as e:
         sys.stderr.write("build_env.py: %s\n" % e)

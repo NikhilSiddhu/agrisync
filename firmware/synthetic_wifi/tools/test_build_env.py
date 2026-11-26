@@ -65,7 +65,7 @@ class FieldProject:
             if pems.get(name) is not None:
                 with open(os.path.join(self.dir, "keys", fn), "w") as f:
                     f.write(pub_pem(pems[name]))
-        self.environ = {"AGRISYNC_KEYS_DIR": os.path.join(self.dir, "keys")}
+        self.environ = {"AGRISYNC_KEYS_DIR": os.path.join(self.dir, "keys"), "CELL_APN": "jionet"}
 
     def check(self, pioenv="esp32dev", environ=None):
         return be.field_keys(pioenv, self.environ if environ is None else environ, self.dir)
@@ -270,6 +270,31 @@ class FlagEnv(unittest.TestCase):
                       "jio$net", "jionet\n"):
                 with self.assertRaisesRegex(be.BuildEnvError, "CELL_APN", msg=(e, v)):
                     be.resolve({"CELL_APN": v}, e)
+
+    def test_field_build_needs_an_apn(self):
+        # round 4 fix 3: an unset or empty CELL_APN built a field image that registers with APN "".
+        p = FieldProject()
+        self.addCleanup(p.close)
+        for e in FIELD + ("some_new_env", None):
+            for apn in (None, ""):
+                environ = dict(p.environ)
+                environ.pop("CELL_APN")
+                if apn is not None:
+                    environ["CELL_APN"] = apn
+                with self.assertRaisesRegex(be.BuildEnvError, "CELL_APN", msg=(e, apn)):
+                    be.field_apn(e, environ)
+                env = FakeEnv(e or "esp32dev", p.dir)
+                self.assertIsNone(be.apply(env, environ), (e, apn))
+                self.assertEqual((env.exit_code, env.cppdefines), (1, []), (e, apn))
+            for bad in ("jio net", "x" * 64):
+                with self.assertRaisesRegex(be.BuildEnvError, "CELL_APN", msg=(e, bad)):
+                    be.field_apn(e, {"CELL_APN": bad})
+            self.assertIsNone(be.field_apn(e, {"CELL_APN": "jionet"}), e)
+        env = FakeEnv("esp32dev", p.dir)
+        self.assertIsNotNone(be.apply(env, p.environ))
+        self.assertIsNone(env.exit_code)
+        for e in be.TEST_KEY_ENVS:                       # bench images: the operator's own SIM, own export
+            self.assertIsNone(be.field_apn(e, {}), e)
 
     def test_unset_left_to_main_cpp(self):
         # Unset or empty PROV_SEQ0 is refused by main.cpp (#ifndef / static_assert >= 1), not here.
