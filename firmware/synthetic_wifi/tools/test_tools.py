@@ -1524,14 +1524,20 @@ def test_cli_log_flag_prints_a_line(tmp_path):
     p = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "mock_server.py"), "--port", "0",
                           "--device-keys", str(dk), "--now", str(NOW), "--log"],
                          stdout=subprocess.PIPE, text=True)
+    import threading
+    watchdog = threading.Timer(5, p.kill)       # a silent mock must fail the test, not hang it
+    watchdog.start()
     try:
         m = re.search(r"http://127.0.0.1:(\d+)", p.stdout.readline())
+        assert m, "mock did not start"
         cl = Client(type("S", (), {"port": int(m.group(1))}))
         assert cl.batch([1])[0] == 200
-        line = p.stdout.readline()
+        line = p.stdout.readline()              # "" once the watchdog kills a silent mock
+        assert line, "no log line printed with --log"
         assert f"POST {BATCH} 200 {DEV}" in line
     finally:
-        p.terminate()
+        watchdog.cancel()
+        p.kill()
         p.wait(5)
 
 
