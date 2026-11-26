@@ -811,5 +811,15 @@ What you should see: while it works, `resend_from` shows `N` and `ack_through` c
 - The Task 11 ingest split onto 127.0.0.1:5001 is not built; the box posts to :5000 (`BIND` is SKIP).
 - Rolling back by staging an older release cannot work: offers must be strictly newer. Re-sign the old code under a higher version (step 10).
 - The firmware e2e simulator's steady scenario fails the CNTP check under `--no-ctl`. This is a simulator clock artifact, not a server bug.
-- Single-reading route `POST /api/v1/sensors/readings` accepts the legacy shared secret or API key even for a 1.7 device id (review item I1); keep the legacy secret private. Smaller review items M1 to M5 (percent-encoded GET parameter name, deep-JSON 500, `key` not validated in a hand-edited release, sign_release checks, the `OTA_ENABLED` default shown by `settings show` without `.env`) are deferred.
+- **Done (26 Nov, reviewed and approved):**
+  - I1: the single-reading route refuses 1.7 ids.
+  - M1: GETs use the verified device id.
+  - M2: deep JSON gets 400/401, not 500.
+  - M3: a release key must be k1 or k2.
+  - M4: sign_release checks min, seq and the key against firmware `keys_pub.h` via `--header`.
+  - M5: one `OTA_ENABLED` default, which is 0.
+  - pi_check.sh is in place.
+- **Open (OTA only, harmless while OTA is off):**
+  - `sign_release.sign()` called as a Python library without `pub`/`header` still checks against the repo TEST pubkey. Always use the command line, which refuses to run without `--header`.
+  - The regression scan ignores readings with no integer `seq`. Ingest always stores one today.
 - OTA server polish and minor review items are deferred. OTA stays off for the season (`ota_enabled=0`) unless there is an emergency.
