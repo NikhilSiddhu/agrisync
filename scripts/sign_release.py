@@ -16,11 +16,14 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
 
 from scripts import publish_firmware  # noqa: E402
 from src import device_link  # noqa: E402
@@ -37,29 +40,56 @@ def key_in_repo(key: Path) -> bool:
 
 def sign(image: Path, elf: Path, fw: str, min_fw: str, seq: int, expires_days: int, key: Path, out: Path,
          key_id: str = "k1", now: "float | None" = None) -> dict:
+    # every input is checked before anything is written
     if key_in_repo(key) and os.getenv("SIGN_RELEASE_ALLOW_REPO_KEY") != "1":
         raise SystemExit(f"sign_release: refused: {key} is inside the repo; keep the OTA key outside it (e.g. ~/.agrisync/)")
     if key_id not in ("k1", "k2"):
         raise SystemExit("sign_release: --key-id must be k1 or k2")
+    if not isinstance(expires_days, int) or isinstance(expires_days, bool) or expires_days < 1:
+        raise SystemExit("sign_release: --expires-days must be at least 1")
     for label, version in (("--fw", fw), ("--min", min_fw)):
         if device_link.parse_version(version) is None:
             raise SystemExit(f"sign_release: {label} {version!r} is not a version like 1.7.1")
+    if not elf.is_file():
+        raise SystemExit(f"sign_release: --elf {elf} does not exist")
+    if not image.is_file():
+        raise SystemExit(f"sign_release: --image {image} does not exist")
+    if not key.is_file():
+        raise SystemExit(f"sign_release: --key {key} does not exist")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise SystemExit(f"sign_release: --out {out} already exists and is not empty")
     data = image.read_bytes()
     problems = publish_firmware.check_image(data)
     if problems:
         raise SystemExit("sign_release: refused:\n  - " + "\n  - ".join(problems))
+    key_pem = key.read_bytes()
+    try:
+        public = kv._load_p256_private(key_pem).public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    except Exception as exc:
+        raise SystemExit(f"sign_release: --key {key} is not a P-256 private key ({exc.__class__.__name__})")
     sha = hashlib.sha256(data).hexdigest()
     expires = int((time.time() if now is None else now) + expires_days * 86400)
     body = kv.encode({"fw": fw, "min": min_fw, "size": len(data), "sha256": sha, "seq": seq, "exp": expires,
                       "hw": registry.manifest_hw()}, registry.manifest_order())
-    sig = kv.sign_body(key.read_bytes(), body)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "image.bin").write_bytes(data)
-    (out / "manifest.kv").write_text(body)
-    (out / "manifest.sig").write_text(sig)
-    shutil.copyfile(elf, out / "firmware.elf")
-    meta = {"fw": fw, "fw_num": ota.fw_num(fw), "sha256": sha, "stage": "bench", "key": key_id, "history": []}
-    (out / "release.json").write_text(json.dumps(meta, indent=2, sort_keys=True))
+    sig = kv.sign_body(key_pem, body)
+    if not kv.verify_body(public, body, sig):
+        raise SystemExit("sign_release: the signature does not verify with the key's own public half; nothing written")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))      # written whole, then renamed into --out
+    try:
+        (tmp / "image.bin").write_bytes(data)
+        (tmp / "manifest.kv").write_text(body)
+        (tmp / "manifest.sig").write_text(sig)
+        shutil.copyfile(elf, tmp / "firmware.elf")
+        meta = {"fw": fw, "fw_num": ota.fw_num(fw), "sha256": sha, "stage": "bench", "key": key_id, "history": []}
+        (tmp / "release.json").write_text(json.dumps(meta, indent=2, sort_keys=True))
+        os.chmod(tmp, 0o755)
+        if out.exists():
+            out.rmdir()                                  # an empty --out is fine to replace
+        os.replace(tmp, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return {"body": body, "sig": sig, "sha256": sha}
 
 

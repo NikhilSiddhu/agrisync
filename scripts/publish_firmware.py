@@ -113,7 +113,11 @@ def main(argv=None):
         return 0
     if args.release:
         from src.box import ota
-        rel = ota.install_release(args.release, by="publish_firmware", now=datetime.now(timezone.utc))
+        try:
+            rel = ota.install_release(args.release, by="publish_firmware", now=datetime.now(timezone.utc))
+        except (ValueError, OSError) as exc:
+            print(f"publish_firmware: refused: {exc}", file=sys.stderr)
+            return 1
         print(f"installed {rel['fw']} (sha256 {rel['sha256'][:16]}...) at stage {rel['stage']}: "
               f"move it on with scripts/release.py stage")
         return 0

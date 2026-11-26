@@ -533,6 +533,8 @@ sudo systemctl restart agrisync-api
 $PY -m scripts.settings --device $D set ota_enabled=1 --why "emergency: <reason>"
 # 3. Wait until settings_seq == settings_applied (repeat every few minutes)
 $PY -m scripts.box_status --device $D | grep settings
+# 3b. Before staging: list open alerts. An open P1 on the box blocks every offer to it (the API logs one INFO line an hour when that is the only gate closed)
+$PY -m scripts.release alerts --device $D
 # 4. Stage the fixed release for the field
 $PY -m scripts.release stage <release sha> field
 # 5. Watch: the box's ota state must reach ok:<version>
@@ -545,6 +547,18 @@ sudo systemctl restart agrisync-api
 ```
 
 Offers happen only between 09:00 and 16:00 IST with the battery at 12.4 V or more, with the box reporting power state 0 and a signal of -93 dBm or better, so do not expect one at night. What you should see: `ok:<version>` after the box reboots into the new image. If it reports `fail:sig`, `fail:sha` or `rolled_back`, the release is halted automatically: do not stage it again, tell the coordinator. The emergency is not over until the last step of this procedure is done.
+
+**An open P1 blocks offers.** If step 3b lists a P1 for the box, read it (`reason` says what halted what). If you judge it a false trip or already dealt with, close it, saying why, and then stage:
+
+```bash
+$PY -m scripts.release resolve --device $D [--kind <kind>] --why "judged: <reason>"
+```
+
+A halt that fires again reopens the P1. Do not resolve a P1 you have not read.
+
+**Publishing refuses an existing release.** `publish_firmware.py --release` exits 1 if the release (same sha256) is already in the store: its stage, pin and history are never replaced. To change anything, sign a new build.
+
+**Bench reflash warning.** Cable-flashing an older image onto the box within 72 hours of an OTA install looks like a firmware regression to the server and may halt that release, unless the reset reason is `poweron`. Power-cycle the box after a bench reflash, and check `release alerts` afterwards.
 
 **Kill switch (stops all offers at once):**
 

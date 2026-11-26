@@ -31,6 +31,19 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGN_RELEASE_ALLOW_REPO_KEY", "1")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_reading(monkeypatch):
+    """A gating reading must carry a recent `sampled_at`; tests that do not care get one a minute old."""
+    real = ota.offer
+
+    def wrapped(db, device_id, latest, now):
+        if isinstance(latest, dict) and "sampled_at" not in latest:
+            latest = {**latest, "sampled_at": int(now.timestamp()) - 60}
+        return real(db, device_id, latest, now)
+    monkeypatch.setattr(ota, "offer", wrapped)
+    ota._P1_LOGGED.clear()
+
+
 @pytest.fixture
 def db():
     d = mongomock.MongoClient()["agrisync_ota"]
@@ -81,6 +94,7 @@ def test_manifest_body_fields_in_order_and_signed_by_k1(rel):
     got = ota.offer(mongomock.MongoClient()["x"], DEV, reading(), NOW)
     assert got is None                       # no settings doc in an empty db: closed, never a half offer
     db = mongomock.MongoClient()["y"]
+    db.devices.insert_one({"_id": DEV, "protocol": "1.7"})
     db.settings_log.insert_one({"device_id": DEV, "seq": 1, "values": {"ota_enabled": 1}})
     got = ota.offer(db, DEV, reading(), NOW)
     assert list(kv.decode(got["body"])) == ["fw", "min", "size", "sha256", "seq", "exp", "hw"]
@@ -380,6 +394,8 @@ def test_kill_switch_removes_offer_and_sets_settings_ota_0(db, rel, monkeypatch)
     ota.unkill(db, by="t", now=NOW)
     assert ota.offer(db, DEV, reading(), NOW) is None      # the box's own setting stays 0 until set back
     db.settings_log.insert_one({"device_id": DEV, "seq": 7, "values": {"ota_enabled": 1}})
+    assert ota.offer(db, DEV, reading(), NOW) is None      # the server-side override is still 0
+    db.devices.update_one({"_id": DEV}, {"$set": {"ota_enabled": 1}})      # what `settings set ota_enabled=1` does
     assert ota.offer(db, DEV, reading(), NOW)
 
 
@@ -559,6 +575,7 @@ def test_probation_seq_rate_floor_is_ninety_percent_after_six_hours(db, rel):
     def run(step_min, interval_s=300, hours=20):
         db.readings.delete_many({})
         n = hours * 60 // step_min
+        stored(db, 0, at(hours=-hours - 1), firmware="1.7.0", interval_s=interval_s)     # the install needs a reading before it
         for k in range(n):
             stored(db, k + 1, at(hours=-hours, minutes=step_min * k), firmware="1.7.1",
                    reset="ota" if k == 0 else None, interval_s=interval_s, sens={"sht": "ok"}, min_heap=150000)

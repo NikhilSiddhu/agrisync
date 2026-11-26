@@ -13,6 +13,7 @@ Every time window takes an injected `now` (a datetime); nothing here reads the c
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -42,7 +43,10 @@ BROWNOUT_TRIP_COUNT, BROWNOUT_MIN_V = 2, 12.0
 RATE_FLOOR, HEAP_FLOOR, SLOPE_WORSE_V_PER_DAY = 0.90, 0.80, 0.05
 RATE_MIN_ELAPSED = timedelta(hours=6)       # a rate over minutes is noise
 SLOPE_MIN_SPAN = timedelta(hours=12)
+FRESH_READING_S = 3600                      # the gating reading must have been sampled within an hour of now
+P1_LOG_EVERY = timedelta(hours=1)
 SENS_RANK = {"ok": 0, "guarded": 1}         # anything else ranks 2
+_P1_LOGGED: dict = {}                       # device -> when the "open P1 is the only closed gate" line was last logged
 
 
 # ---------------------------------------------------------------- time and versions
@@ -93,8 +97,10 @@ def _sha_of(path: str, mtime_ns: int, size: int) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _read_release(folder: Path):
-    """The release in a folder as a dict, or None when it is not a complete, self-consistent release."""
+def _read_release(folder: Path, name: "str | None" = None):
+    """The release in a folder as a dict, or None when it is not a complete, self-consistent release.
+    `name` is the sha the folder must carry when it is not yet in its final place (a staging folder)."""
+    expected = name or folder.name
     try:
         meta = json.loads((folder / "release.json").read_text())
         body = (folder / "manifest.kv").read_text()
@@ -107,7 +113,7 @@ def _read_release(folder: Path):
     if not isinstance(meta, dict) or not re.fullmatch(r"[0-9a-f]{128}", sig):
         return None
     sha = meta.get("sha256")
-    if not (sha == folder.name == fields.get("sha256") and meta.get("fw") == fields.get("fw")):
+    if not (sha == expected == fields.get("sha256") and meta.get("fw") == fields.get("fw")):
         return None
     if str(stat.st_size) != str(fields.get("size")) or _sha_of(str(image), stat.st_mtime_ns, stat.st_size) != sha:
         return None
@@ -142,7 +148,10 @@ def _write_meta(rel: dict):
     keep = {k: rel[k] for k in ("fw", "fw_num", "sha256", "stage", "history", "key", "pinned") if k in rel}
     path = rel["folder"] / "release.json"
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(keep, indent=2, sort_keys=True))
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(keep, indent=2, sort_keys=True))
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
 
 
@@ -196,24 +205,51 @@ def delete_release(sha: str) -> None:
     rel["folder"].rmdir()
 
 
+class ReleaseExists(ValueError):
+    """The release is already in the store. Publishing never replaces one: its stage, pin and history are live."""
+
+
 def install_release(src_folder: Path, *, by: str, now: datetime) -> dict:
-    """Copy a folder made by sign_release.py into the store (stage bench). Used by publish_firmware.py."""
+    """Copy a folder made by sign_release.py into the store at stage bench. Used by publish_firmware.py.
+    The source is checked in a temp folder beside the store and only renamed into place when it is whole, so a bad
+    source never touches an existing release, and an existing release is refused, never replaced."""
     import shutil
-    meta = json.loads((src_folder / "release.json").read_text())
-    dest = releases_dir() / meta["sha256"]
-    dest.mkdir(parents=True, exist_ok=True)
-    for name in ("image.bin", "manifest.kv", "manifest.sig", "firmware.elf", "release.json"):
-        if (src_folder / name).exists():
-            shutil.copyfile(src_folder / name, dest / name)
-    rel = _read_release(dest)
-    if rel is None:
-        shutil.rmtree(dest)
-        raise ValueError("the release folder is not consistent (manifest, sha256 or size do not match the image)")
-    rel.setdefault("stage", "bench")
-    if not rel["history"]:
-        _history(rel, rel["stage"], by, "published", now)
-    _write_meta(rel)
-    return rel
+    import tempfile
+    from scripts import publish_firmware
+    try:
+        meta = json.loads((src_folder / "release.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"release.json is unreadable: {exc}") from exc
+    sha = meta.get("sha256") if isinstance(meta, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise ValueError("release.json sha256 must be 64 lowercase hex characters")
+    base = releases_dir()
+    dest = base / sha
+    if dest.exists():
+        raise ReleaseExists(f"release {sha} already exists in the store; it is left as it is (stage, pin and history "
+                            f"are live). Sign a new build to publish a new release")
+    base.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".incoming-", dir=base))
+    try:
+        for name in ("image.bin", "manifest.kv", "manifest.sig", "firmware.elf", "release.json"):
+            if (src_folder / name).exists():
+                shutil.copyfile(src_folder / name, tmp / name)
+        rel = _read_release(tmp, name=sha)
+        if rel is None:
+            raise ValueError("the release folder is not consistent (manifest, sha256 or size do not match the image)")
+        problems = publish_firmware.check_image(rel["image"].read_bytes())
+        if problems:
+            raise ValueError("image refused: " + "; ".join(problems))
+        rel["stage"], rel["history"] = "bench", []
+        _history(rel, "bench", by, "published", now)
+        _write_meta(rel)
+        os.chmod(tmp, 0o755)
+        if dest.exists():
+            raise ReleaseExists(f"release {sha} already exists in the store")
+        os.replace(tmp, dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return get_release(sha)
 
 
 # ---------------------------------------------------------------- control flags (kill, force-offer)
@@ -269,7 +305,7 @@ def _live_force(db, device_id, now):
 def _alert(db, device_id, kind, severity, now, **extra):
     """One alert per (device, kind, release): box_alerts is the hook the alert rules read."""
     key = {"device_id": device_id, "kind": kind, "severity": severity, **extra}
-    db.box_alerts.update_one(key, {"$inc": {"count": 1}, "$setOnInsert": {"first_at": now}, "$set": {"last_at": now}},
+    db.box_alerts.update_one(key, {"$inc": {"count": 1}, "$setOnInsert": {"first_at": now}, "$set": {"last_at": now, "resolved": False}},
                              upsert=True)
 
 
@@ -352,11 +388,39 @@ def _scan_regressions(db, device_id, now):
 # ---------------------------------------------------------------- probation
 
 def _install_of(rows, fw):
-    """(index of the first reading with `fw`, its time), or None."""
-    for i, row in enumerate(rows):
-        if row.get("firmware") == fw:
-            return i, _utc(row["ts"])
+    """(index, time) of the install of `fw`: the first reading on `fw` that follows a reading on an older firmware.
+    A reading on `fw` with nothing older before it inside the look-back is an install from before it, not this one."""
+    want = fw_tuple(fw)
+    for i in range(1, len(rows)):
+        if rows[i].get("firmware") != fw:
+            continue
+        before = fw_tuple(rows[i - 1].get("firmware"))
+        if want and before and before < want:
+            return i, _utc(rows[i]["ts"])
     return None
+
+
+def _expected_readings(post, now, end):
+    """How many readings the box owed over the probation so far: each reading's own stretch (to the next reading,
+    the last one to now or the end) divided by that reading's own interval_s. A box that changes its cadence
+    (wet nights go faster) is judged by what it said it would do. None when no interval is known."""
+    rows = sorted(post, key=lambda r: _utc(r["ts"]))
+    ivs = [r["interval_s"] if isinstance(r.get("interval_s"), (int, float)) and not isinstance(r.get("interval_s"), bool)
+           and r["interval_s"] > 0 else None for r in rows]
+    if not any(ivs):
+        return None
+    for i in range(len(ivs) - 1, -1, -1):                  # a missing interval takes the next valid one
+        if ivs[i] is None and i + 1 < len(ivs):
+            ivs[i] = ivs[i + 1]
+    for i in range(len(ivs)):                              # or the previous one
+        if ivs[i] is None and i:
+            ivs[i] = ivs[i - 1]
+    stop = min(_utc(now), end)
+    total = 0.0
+    for i, r in enumerate(rows):
+        nxt = _utc(rows[i + 1]["ts"]) if i + 1 < len(rows) else stop
+        total += max((nxt - _utc(r["ts"])).total_seconds(), 0.0) / ivs[i]
+    return total
 
 
 def _slope_v_per_day(rows):
@@ -398,9 +462,10 @@ def _probation_device(db, device_id, rel, now):
     if brownouts >= BROWNOUT_TRIP_COUNT:
         reasons.append("reset:brownout")
     elapsed = min(_utc(now), end) - t0
-    interval = next((r["interval_s"] for r in reversed(post) if isinstance(r.get("interval_s"), (int, float)) and r["interval_s"] > 0), None)
-    if interval and elapsed >= RATE_MIN_ELAPSED and len(post) < RATE_FLOOR * elapsed.total_seconds() / interval:
-        reasons.append("seq_rate")
+    if elapsed >= RATE_MIN_ELAPSED:
+        expected = _expected_readings(post, now, end)
+        if expected and len(post) < RATE_FLOOR * expected:
+            reasons.append("seq_rate")
     base_sens = {}
     for r in pre:
         for name, status in (r.get("sens") or {}).items():
@@ -459,26 +524,37 @@ def _installed_recently(db, device_id, now) -> bool:
 
 
 def _settings_allow(db, device_id) -> bool:
+    """The box's signed settings say ota_enabled=1 AND the server-side device override is not 0 (missing counts as
+    on). The override is what `settings set` and the kill switch write first, so a kill that was cleared before the
+    next batch reply still holds."""
     last = _latest_settings(db, device_id)
-    return bool(last) and (last.get("values") or {}).get("ota_enabled") == 1
+    if not (bool(last) and (last.get("values") or {}).get("ota_enabled") == 1):
+        return False
+    dev = db.devices.find_one({"_id": device_id})
+    return dev is not None and dev.get("ota_enabled", 1) not in (0, False, None)
 
 
-def _global_ok(db, device_id) -> bool:
-    return _enabled() and not kill_active(db) and not open_p1(db, device_id)
+def _note_p1_closed(device_id, now):
+    """One INFO line an hour per box when an open P1 is the only thing keeping an offer back."""
+    last = _P1_LOGGED.get(device_id)
+    if last is None or _utc(now) - last >= P1_LOG_EVERY:
+        _P1_LOGGED[device_id] = _utc(now)
+        log.info("ota: an open P1 alert is the only gate holding back an offer to %s "
+                 "(scripts/release.py alerts --device %s, then resolve after judging)", device_id, device_id)
 
 
 def _expired(rel, now) -> bool:
     """Unknown or unreadable expiry fails closed."""
     try:
         return int(rel.get("exp")) <= _utc(now).timestamp()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
 
 
 def eligible(db, device_id, now, running=None, *, ignore_settings=False):
     """Releases this box may be offered: stage canary/field, not expired, newer than `running` (when known) and
     not below the release's own `min`. Newest first. The reading-dependent gates are `offer`'s."""
-    if not _global_ok(db, device_id):
+    if not _enabled() or kill_active(db):
         return []
     if not ignore_settings and not _settings_allow(db, device_id):
         return []
@@ -493,6 +569,9 @@ def eligible(db, device_id, now, running=None, *, ignore_settings=False):
             if run is None or new is None or new <= run or (floor and run < floor):
                 continue
         out.append(rel)
+    if out and open_p1(db, device_id):
+        _note_p1_closed(device_id, now)
+        return []
     return sorted(out, key=lambda r: fw_tuple(r["fw"]), reverse=True)
 
 
@@ -512,7 +591,9 @@ def offered_for_download(db, device_id, now, version=None):
 
 
 def _num(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
 
 
 def offer(db, device_id, latest, now):
@@ -524,7 +605,11 @@ def offer(db, device_id, latest, now):
     battery, rssi = _num(latest.get("battery_v")), _num(latest.get("rssi"))
     if battery is None or battery < MIN_BATTERY_V:
         return None
-    if latest.get("power_state") != 0 or isinstance(latest.get("power_state"), bool):
+    power = latest.get("power_state")
+    if type(power) is not int or power != 0:       # fields.json: int. 0.0, False, "0" and NaN are not 0
+        return None
+    sampled = _num(latest.get("sampled_at"))       # a backlog flush of old readings is not a live box
+    if sampled is None or abs(_utc(now).timestamp() - sampled) > FRESH_READING_S:
         return None
     if rssi is None or rssi < _min_rssi():
         return None
@@ -565,6 +650,8 @@ def on_batch(db, device_id, result, now):
     try:
         if result.stored:
             note_state(db, device_id, latest.get("ota_state"), now)
+            if not any(r["stage"] in OFFERED_STAGES for r in list_releases()):
+                return None                     # nothing live: no regression scan, no probation, no offer
             _scan_regressions(db, device_id, now)
             _check_probation(db, device_id, now)
         return offer(db, device_id, latest, now)
