@@ -56,3 +56,6 @@ Thumbs.db
 WHAT_CHANGED.txt
 ADMIN_LOCK.md
 SETUP_OTP.md
+
+# local full stack (TEST ONLY keys, mongo data, logs)
+.local/
