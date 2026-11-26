@@ -29,7 +29,8 @@ struct SimNet {
 static SimNet g_net;
 static uint64_t g_wallMs = 0;                     // simulated wall time since the start, never reset
 static const long SIM_EPOCH0 = 1794974400L;       // 2026-11-12 09:30 IST
-inline long simEpoch() { return SIM_EPOCH0 + (long)(g_wallMs / 1000ull); }
+static long g_epoch0 = SIM_EPOCH0;                 // --wall-epoch: the real time, for a real server's skew window
+inline long simEpoch() { return g_epoch0 + (long)(g_wallMs / 1000ull); }
 
 struct CurlOut {
   std::string body;

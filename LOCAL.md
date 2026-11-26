@@ -36,10 +36,10 @@ export ROOTSTOCK_PROTOCOL_DIR=/tmp/rs/protocol/1.7
 
 ## 3. Box simulator against the mock server
 
-`sim/box_sim.cpp` compiles the REAL `src/` headers (link17, store, reply, settings, ota, mainlogic) on this
+`sim/box_sim.cpp` compiles the REAL `src/` headers (link17, queue and record (the store), reply, settings, ota, mainlogic) on this
 Mac, with a simulated clock and filesystem, and drives them through libcurl against `tools/mock_server.py`.
 Scenarios: `steady outage settings ota ota_bad resend crash soak`. The soak is gap G11: 120 simulated days
-with outages, the 1.5 MB store cap, resends, skew 401s and settings changes, in a few seconds of wall time.
+with outages, the store cap (0x160000, about 1.375 MiB), resends, skew 401s and settings changes, in a few seconds of wall time.
 
 ```sh
 E2E_PY=$PWD/.venv-tools/bin/python firmware/synthetic_wifi/sim/run_e2e.sh mock
@@ -51,8 +51,11 @@ Test keys are generated per run in the scratch directory and never committed. Pe
 `scn-<name>.log` and `mock-<name>.log`, results in `state-<name>/result-<name>.json`.
 
 Sanitizers: box_sim is built with AddressSanitizer and UBSan. LeakSanitizer is NOT supported on macOS
-(ASan aborts if leak detection is on), so leak checking is separate: the script also builds a UBSan only
-`box_sim_leaks` and runs each scenario under `leaks --atExit`. `E2E_NO_LEAKS=1` skips that pass.
+(leak detection is simply off), so leak checking is separate: the script also builds a UBSan only
+`box_sim_leaks` and runs each scenario under `leaks --atExit`. `E2E_NO_LEAKS=1` skips that pass. On macOS ASan runs with leak detection off from the start, so there is no abort noise.
+
+Coverage limit: the sim re-writes the glue of `src/main.cpp` (sampleOnce, commsCycle, bootBox, otaService). It
+therefore covers the `src/` logic, not the main.cpp wiring; that wiring is covered by the host tests and the bench.
 
 ## 4. Vectors mode
 
@@ -67,13 +70,26 @@ E2E_PY=$PWD/.venv-tools/bin/python firmware/synthetic_wifi/sim/run_e2e.sh vector
 
 Vectors that are only a server's job (auth storage, quarantine, halting a release) count as n/a.
 
-## 5. Rootstock mode (PENDING)
+## 5. Rootstock mode
 
-Rootstock's stack does not exist yet, so this exits 3 when the URL is unreachable. When it is up:
+Runs `steady outage crash` against a real Rootstock stack (the mock's control endpoints do not exist
+there, so `settings ota ota_bad resend soak` stay mock only). Use its TEST keys and a registered device:
 
 ```sh
-firmware/synthetic_wifi/sim/run_e2e.sh rootstock https://<rootstock-base-url>
+export ROOTSTOCK_KEY_DIR=<dir with hmac.txt, settings_pub.pem, release_pub.pem for a registered test device>
+export ROOTSTOCK_DEVICE=esp32-smoke-01      # default
+export ROOTSTOCK_SEQ0=<server next_seq>     # first run only
+E2E_PY=$PWD/.venv-tools/bin/python firmware/synthetic_wifi/sim/run_e2e.sh rootstock http://127.0.0.1:5001
 ```
+
+It exits 3 when the URL is unreachable. Two things differ from the mock, on purpose:
+- The sim clock starts at real wall time (`--wall-epoch`), so the CNTP time is inside the server's skew
+  window and the "clock from CNTP" check is real. Simulated time then runs ahead of the real server, so later
+  posts may get a clock_skew 401 and the box falls back to the reply Date, which is correct box behaviour.
+- The server keeps state, so the box carries its seq forward across runs, as a real box does in NVS: the
+  next seq is kept in `$E2E_SEQ_FILE` (default `$TMPDIR/agrisync-e2e-seq-<device>`) and every run starts there.
+  A first run needs `ROOTSTOCK_SEQ0`, the server's next_seq for the device (the `PROV_SEQ0` of a real box).
+  Delete the file to start again. No dup or ack assertion is weakened.
 
 ## 6. Firmware builds (compile only, no upload)
 

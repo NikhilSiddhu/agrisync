@@ -48,6 +48,7 @@
 
 // ================================================================== configuration and globals
 static char DEVICE_ID[48] = "esp32-smoke-01";
+static uint32_t g_prov0 = 0;                       // PROV_SEQ0: the server's next_seq for this box (a real server keeps state)
 static std::string g_keyHex, g_hostPort, g_stateDir, g_scn;
 static uint8_t g_pubSet[65], g_pubRel[65];
 static EVP_PKEY *g_relEvp = nullptr;
@@ -74,7 +75,7 @@ static const uint64_t H = 3600000ull, D = 24 * H;
 static uint64_t g_nextSample = 0, g_nextComms = 0;
 
 struct Stats {
-  long samples = 0, appendFail = 0, posts = 0, okPosts = 0, failPosts = 0, skew401 = 0, resendReplies = 0;
+  long samples = 0, appendFail = 0, posts = 0, okPosts = 0, failPosts = 0, skew401 = 0, resendReplies = 0, reposted = 0, serverDups = 0;
   long settingsApplied = 0, otaOffers = 0, otaStarted = 0, reboots = 0, crashCarried = 0, wraps = 0;
   long ackRegress = 0, seqRegress = 0, maxFail = 0, lostDeclared = 0, lostRangesSent = 0;
   long verdict[16] = {0}, startRes[8] = {0}, setVerdict[8] = {0};
@@ -86,6 +87,9 @@ struct Stats {
 };
 static Stats g_st;
 static uint32_t g_lastMillis = 0;
+static uint32_t g_injectResend = 0;                // resend scenario: make the next reply (ack_through >= this) also carry resend_from = this
+static uint32_t g_resendWatch = 0;                 // resend scenario: seqs <= this were acked, then forgotten by the server
+static uint64_t g_rawWraps = 0;                    // 2^32 ms wraps of the raw (64-bit) sim clock
 static char g_otaBody[REPLY_BODY_MAX + 1], g_otaSig[REPLY_SIG_MAX + 1];   // the last offer seen, for the replay check
 static ManVerdict g_lastMv = MAN_OK;
 
@@ -209,7 +213,7 @@ static void bootBox(int resetCode, const DumpSummary *dump, bool dumpPresent) {
     bool have = false;
     uint32_t stored = 0;
     if (p.begin("ps17", true)) { have = p.isKey("seq_hi"); stored = p.getUInt("seq_hi", 0); p.end(); }
-    g_seq.begin(provSeqSeed(have, stored, 0));
+    g_seq.begin(provSeqSeed(have, stored, g_prov0));
   }
   trialBegin(FW);
   { Preferences p; g_okPending = mlOkPendLoad(p, FW); }
@@ -491,9 +495,12 @@ static bool batchCycle() {
     if (rc != ReplyClass::Ok) { g_failStreak++; g_st.failPosts++; return false; }
     if (!parseReply(reply, strlen(reply), R)) { g_failStreak++; g_st.failPosts++; return false; }
     R.dateEpoch = de;
+    { JsonDocument rj; if (!deserializeJson(rj, reply)) g_st.serverDups += rj["duplicate"] | 0; }   // the server's own count of seqs it already had
     break;
   }
+  if (g_injectResend && R.ackThrough >= (long)g_injectResend) { R.resendFrom = g_injectResend; g_injectResend = 0; }   // a restored Pi: resend_from at or below ack_through
   g_st.okPosts++;
+  if (g_resendWatch && n && first <= g_resendWatch) g_st.reposted += (long)(std::min<uint32_t>(last, g_resendWatch) - first + 1);   // records the server had lost, sent again
   bool sentOk = false;
   if (R.ackThrough >= 0) {
     if (R.ackThrough < g_st.maxAck) g_st.ackRegress++;
@@ -560,9 +567,11 @@ static void advanceTo(uint64_t w) {
   uint64_t d = w - g_wallMs;
   g_wallMs = w;
   g_millis += d;
+  static_assert(sizeof(millis()) == 4, "millis() must be 32 bit, like the board's, or its wrap is never exercised");
   uint32_t m = millis();
   // d is far below 2^32 ms for every step the loop takes, so a smaller reading means a wrap
   if (m < g_lastMillis) g_st.wraps++;
+  g_rawWraps = g_millis >> 32;                     // what millis() must have wrapped, counted on the raw clock
   g_lastMillis = m;
   if (Serial.out.size() > (1u << 20)) Serial.out.clear();
 }
@@ -713,9 +722,14 @@ static void startMock() {
 // ================================================================== scenarios
 static int scnSteady() {
   freshBox(0);
-  runUntil(g_wallMs + 2 * H);
-  CHECK(g_st.samples >= 24 && g_st.samples <= 26, "2 h of 5-min readings", "samples=%ld", g_st.samples);
+  const uint64_t end = g_wallMs + 2 * H;
+  // Right after the first accepted post, before simulated time can run ahead of a real server's clock:
+  // the box signed that post with its CNTP time and the server took it (no clock_skew 401 on the way).
+  runUntil(end, [] { return g_st.okPosts >= 1; });
   CHECK(g_tq.src == TS_CNTP, "clock from CNTP", "src=%d", g_tq.src);
+  CHECK(g_st.skew401 == 0, "the CNTP time was inside the server's skew window", "skews=%ld", g_st.skew401);
+  runUntil(end);
+  CHECK(g_st.samples >= 24 && g_st.samples <= 26, "2 h of 5-min readings", "samples=%ld", g_st.samples);
   CHECK(g_st.okPosts >= 7, "a post every ~15 min", "ok=%ld", g_st.okPosts);
   CHECK(g_st.appendFail == 0, "no append failed");
   finalChecks();
@@ -858,15 +872,38 @@ static int scnResend() {
   startMock();
   runUntil(g_wallMs + 75 * 60 * 1000ull);
   Srv s0 = srvState();
-  long n = (long)g_lastSeq + 3;   // the mock asks while ack < N, so N is just ahead of what the box has made
-  (void)s0;
-  fault("resend_from=" + std::to_string(n));
+  CHECK(s0.ack > 10, "the box had been acked before the resend", "ack=%lld", (long long)s0.ack);
+  // Phase 1: resend_from at or below ack_through. The mock never says this (it asks only while its ack is
+  // below N), so the sim adds it to the next reply, as a Pi does after a restore that keeps ack_through (the
+  // devices.resend_from field is separate from it, PROTOCOL.md). The box has acked past N and still holds the
+  // records, so queueResendFrom is the only thing that can open them again.
+  long A = (long)s0.ack, N = A - 9;
+  g_resendWatch = (uint32_t)A;
+  g_injectResend = (uint32_t)N;
+  runUntil(g_wallMs + 40 * 60 * 1000ull);
+  CHECK(g_st.resendReplies >= 1, "a resend_from at or below ack_through was taken in", "resend replies=%ld", g_st.resendReplies);
+  // The first re-sent batch is acked at once (the server has them all), which closes the reopened range again,
+  // so only the head of N..A goes out: at least one record, and every one of them a server-side duplicate.
+  CHECK(g_st.reposted >= 1, "acked records from N on were sent again", "reposted=%ld", g_st.reposted);
+  CHECK(g_st.serverDups >= 1 && g_st.serverDups == g_st.reposted, "the server saw exactly those seqs again (its duplicate count)", "duplicates=%ld reposted=%ld", g_st.serverDups, g_st.reposted);
+  CHECK(g_st.ackRegress == 0, "a re-sent batch never moved ack_through back");
+  // Phase 2: a server that forgot everything (ack_through back to 0) and asks for N on, as the mock does.
+  Srv s1 = srvState();
+  long A2 = (long)s1.ack, N2 = A2 - 9;
+  ctlCall("/_reset");
+  ctlCall("/_time?now=" + std::to_string(simEpoch()));
+  fault("resend_from=" + std::to_string(N2));
+  g_st.maxAck = 0;                                  // the server's ack_through legitimately goes back to 0 here
+  g_resendWatch = (uint32_t)A2;
+  long rep0 = g_st.reposted;
   runUntil(g_wallMs + 2 * H);
-  CHECK(g_st.resendReplies >= 1, "server asked for a resend", "resend replies=%ld", g_st.resendReplies);
+  CHECK(g_st.reposted - rep0 >= A2 - N2 + 1, "after a server reset the records from N on were sent again", "reposted=%ld", g_st.reposted - rep0);
   fault("ok");
-  finalChecks();
-  char x[64];
-  snprintf(x, sizeof x, "resend=%ld", g_st.resendReplies);
+  finalChecks(N2 - 1);                              // only what precedes N may stay lost
+  Srv s2 = srvState();
+  CHECK(s2.stored >= (int64_t)g_lastSeq - (N2 - 1), "the server holds every record from N on again", "stored=%lld from=%ld", (long long)s2.stored, N2);
+  char x[96];
+  snprintf(x, sizeof x, "resend=%ld reposted=%ld dups=%ld", g_st.resendReplies, g_st.reposted, g_st.serverDups);
   report("resend", x);
   writeResult("resend", "");
   return g_fails;
@@ -970,16 +1007,16 @@ static int scnSoak() {
     });
   std::sort(g_tl.begin(), g_tl.end(), [](const Ev &x, const Ev &y) { return x.t < y.t; });
   runUntil(DAYS * D);
-  CHECK(g_st.wraps >= 2, "millis() wrapped at least twice", "wraps=%ld", g_st.wraps);
+  CHECK(g_rawWraps >= 2 && (uint64_t)g_st.wraps == g_rawWraps, "millis() wrapped at 2^32 ms exactly as often as the raw clock crossed it", "seen=%ld raw=%llu", g_st.wraps, (unsigned long long)g_rawWraps);
   CHECK(stallFail == 0, "ack_through advanced at least daily outside fault windows", "stalls=%ld", stallFail);
   CHECK(boundFail == 0, "queue files stayed bounded", "maxSegs=%ld maxQ=%llu of %zu", maxSegs, (unsigned long long)maxQBytes, g_fs.total);
   CHECK(g_st.dropRegress == 0, "queue drop counters never decreased");
   CHECK(seenDroppedU > 0, "the long outage forced drops (overflow path exercised)", "dropped_unacked=%lu", (unsigned long)seenDroppedU);
   CHECK(g_st.skew401 >= 1, "401 clock_skew re-posted once with ts=0", "skews=%ld", g_st.skew401);
-  CHECK(g_st.resendReplies >= 1, "resend_from handled", "resends=%ld", g_st.resendReplies);
+  CHECK(g_st.resendReplies >= 1, "a resend_from ahead of the box is taken in and ignored without loss (the real resend is the resend scenario)", "resends=%ld", g_st.resendReplies);
   CHECK(g_st.settingsApplied >= (long)chg.size(), "every settings change applied", "applied=%ld of %zu", g_st.settingsApplied, chg.size());
   CHECK(g_boots < UINT32_MAX && g_boots == 1, "boot counter did not wrap", "boots=%lu", (unsigned long)g_boots);
-  finalChecks(1000000);
+  finalChecks((long)queueStats().dropped_unacked + 64 * g_st.reboots);   // overflow drops plus the post-reboot seq-block gap, nothing else
   if (g_net.useCtl) {
     Srv s = srvState();
     CHECK(g_set.seq == (uint32_t)s.setSeq, "box settings seq == server's", "box=%lu srv=%lld", (unsigned long)g_set.seq, (long long)s.setSeq);
@@ -1014,7 +1051,7 @@ static int scnSoak() {
 
 // ================================================================== main
 int main(int argc, char **argv) {
-  std::string base, keyFile, setPub, relPub, scn, vecDirArg;
+  std::string base, keyFile, setPub, relPub, scn, vecDirArg, seqFile;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto val = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -1025,11 +1062,19 @@ int main(int argc, char **argv) {
     else if (a == "--state-dir") g_stateDir = val();
     else if (a == "--scenario") scn = val();
     else if (a == "--device") strlcpy(DEVICE_ID, val().c_str(), sizeof DEVICE_ID);
+    else if (a == "--seq0") g_prov0 = (uint32_t)strtoul(val().c_str(), nullptr, 10);
+    else if (a == "--seq-file") seqFile = val();
+    else if (a == "--wall-epoch") g_epoch0 = (long)time(nullptr);
     else if (a == "--no-ctl") g_net.useCtl = false;
     else if (a == "--vectors") vecDirArg = val();
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
   if (!vecDirArg.empty()) return runVectors(vecDirArg);
+  if (!seqFile.empty()) {                            // carry the seq forward across runs against one server-side device
+    FILE *f = fopen(seqFile.c_str(), "r");
+    unsigned long v = 0;
+    if (f) { if (fscanf(f, "%lu", &v) == 1) g_prov0 = (uint32_t)v; fclose(f); }
+  }
   if (base.empty() || keyFile.empty() || setPub.empty() || relPub.empty() || scn.empty()) {
     fprintf(stderr, "usage: box_sim --base URL --key-file F --settings-pub P --release-pub P --state-dir D --scenario NAME [--device ID] [--no-ctl]\n       box_sim --vectors DIR\n");
     return 2;
@@ -1061,6 +1106,10 @@ int main(int argc, char **argv) {
   if (rc) {
     const std::string &o = Serial.out;
     printf("--- serial tail ---\n%s\n", o.size() > 3000 ? o.substr(o.size() - 3000).c_str() : o.c_str());
+  }
+  if (!seqFile.empty() && g_lastSeq) {              // the next seq, whatever the verdict: the server has seen these
+    FILE *f = fopen(seqFile.c_str(), "w");
+    if (f) { fprintf(f, "%lu\n", (unsigned long)g_lastSeq + 1); fclose(f); }
   }
   EVP_PKEY_free(g_relEvp);
   curl_global_cleanup();

@@ -2,7 +2,7 @@
 # Local end-to-end harness for the 1.7 firmware logic. See LOCAL.md at the worktree root.
 #
 #   run_e2e.sh mock                  every scenario against tools/mock_server.py
-#   run_e2e.sh rootstock <base-url>  PENDING: Rootstock's stack does not exist yet
+#   run_e2e.sh rootstock <base-url>  steady outage crash against a real server (ROOTSTOCK_KEY_DIR, see LOCAL.md)
 #   run_e2e.sh vectors <protocol-dir> the real headers against Rootstock's 1.7 vectors
 #
 # Env: E2E_PY (python with `cryptography`, default python3), E2E_SCRATCH (work dir, default a
@@ -51,12 +51,12 @@ freeport() { "$PY" -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 runbox() {
   local log=$1; shift
   local rc=0
-  ASAN_OPTIONS=detect_leaks=1 "$SCRATCH/box_sim" "$@" >"$log" 2>&1 || rc=$?
-  if [ $rc -ne 0 ] && grep -q "detect_leaks is not supported" "$log"; then
-    rc=0
+  if [ "$(uname)" = Darwin ]; then
+    # LeakSanitizer is unsupported on macOS: ASan runs with leak detection off, and leaks(1) checks
+    # a UBSan-only build of the same scenario instead.
     ASAN_OPTIONS=detect_leaks=0 "$SCRATCH/box_sim" "$@" >"$log" 2>&1 || rc=$?
     [ $rc -eq 0 ] || return $rc
-    if [ "$(uname)" = Darwin ] && [ -x "$SCRATCH/box_sim_leaks" ] && [ -z "${E2E_NO_LEAKS:-}" ]; then
+    if [ -x "$SCRATCH/box_sim_leaks" ] && [ -z "${E2E_NO_LEAKS:-}" ] && [ -z "${E2E_LEAKS_SKIP:-}" ]; then
       leaks --atExit -- "$SCRATCH/box_sim_leaks" "$@" >"$log.leaks" 2>&1 || true
       if grep -Eq "[1-9][0-9]* leaks for" "$log.leaks"; then echo "LEAKS found, see $log.leaks" >>"$log"; return 1; fi
       grep -Eq "0 leaks for" "$log.leaks" || { echo "leaks(1) gave no verdict, see $log.leaks" >>"$log"; return 1; }
@@ -64,6 +64,7 @@ runbox() {
     fi
     return 0
   fi
+  ASAN_OPTIONS=detect_leaks=1 "$SCRATCH/box_sim" "$@" >"$log" 2>&1 || rc=$?
   return $rc
 }
 
@@ -122,12 +123,19 @@ rootstock)
   K=${ROOTSTOCK_KEY_DIR:-}
   [ -n "$K" ] && [ -f "$K/hmac.txt" ] && [ -f "$K/settings_pub.pem" ] && [ -f "$K/release_pub.pem" ] \
     || die "set ROOTSTOCK_KEY_DIR to a dir with hmac.txt, settings_pub.pem, release_pub.pem (a registered test device)"
+  # A real server keeps state, so the box must carry its seq forward across runs (a real box does, in NVS).
+  # The next seq is kept in a file per device; a first run needs ROOTSTOCK_SEQ0 (the server's next_seq).
+  DEV=${ROOTSTOCK_DEVICE:-esp32-smoke-01}
+  SEQF=${E2E_SEQ_FILE:-${TMPDIR:-/tmp}/agrisync-e2e-seq-$DEV}
+  [ -f "$SEQF" ] || echo "${ROOTSTOCK_SEQ0:-1}" >"$SEQF"
   fails=0
-  for scn in steady outage; do
+  # The ones that make sense without the mock's control endpoints; the clock is real, so CNTP is really tested.
+  for scn in ${E2E_SCENARIOS:-steady outage crash}; do
     rm -rf "$SCRATCH/state-rs-$scn"; mkdir -p "$SCRATCH/state-rs-$scn"
     set +e
-    runbox "$SCRATCH/scn-rs-$scn.log" --base "$base" --key-file "$K/hmac.txt" --settings-pub "$K/settings_pub.pem" \
-      --release-pub "$K/release_pub.pem" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn" --no-ctl
+    E2E_LEAKS_SKIP=1 runbox "$SCRATCH/scn-rs-$scn.log" --base "$base" --key-file "$K/hmac.txt" --settings-pub "$K/settings_pub.pem" \
+      --release-pub "$K/release_pub.pem" --state-dir "$SCRATCH/state-rs-$scn" --scenario "$scn" --no-ctl \
+      --device "$DEV" --wall-epoch --seq-file "$SEQF"
     rc=$?
     set -e
     if [ $rc -eq 0 ]; then echo "PASS $scn"; else echo "FAIL $scn rc=$rc"; fails=$((fails + 1)); fi
