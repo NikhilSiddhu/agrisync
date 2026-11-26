@@ -24,9 +24,10 @@ export SHA=<40-character commit from the coordinator>
 export APP=$(systemctl cat agrisync-api | sed -n 's/^WorkingDirectory=//p')
 echo "$APP"; ls "$APP/.env"
 systemctl cat agrisync-api | grep -E '^User='
+export PY=$APP/.venv/bin/python      # the interpreter for every `$PY` below (step 3 points it at .venv-new until step 8 swaps it)
 ```
 
-What you should see: a folder path such as `/home/pi/AgriSync`, `.env` listed there, and the service user. If `APP` is empty or has no `.env`, stop and ask. Use `$APP` for every path below. If you open a new SSH session mid-install, set these again.
+`PY` is the app's Python. Between steps 3 and 7 the new environment is `.venv-new`, so step 3 re-exports `PY` for that time and step 8 sets it back to `.venv`; in any later session just run the `export PY=` line above. What you should see: a folder path such as `/home/pi/AgriSync`, `.env` listed there, and the service user. If `APP` is empty or has no `.env`, stop and ask. Use `$APP` for every path below. If you open a new SSH session mid-install, set these again.
 
 ## Not built yet (read this first)
 
@@ -490,7 +491,7 @@ find "$APP/data/photos" -name '*.jpg' -mmin -15 | head -3
 docker exec mongo mongosh --quiet agrisync --eval 'printjson(db.photos.find({}, {device_id:1, name:1, bytes:1, captured_at:1}).sort({captured_at:-1}).limit(2).toArray())'
 ```
 
-What you should see, for a 1.7 box: an access line `201` (new photo) or `200` (the same bytes were already here), a log line `photo stored: <sha256> (N bytes) from <D>`, a file at `photos/sha256/<aa>/<sha>.jpg` under `PHOTO_STORE_ROOT` (by default `$APP/data/photos/...`, not `canopy/`), and a `photos` document whose `_id` is the sha256. The `find` path changes if you set `PHOTO_STORE_ROOT`. A `401` means the device key is not being accepted for photos (look at the `rejected` line, as in 9a). Other refusals, with the reply's error: `400 bad filename`, `400 not a jpeg` (the bytes also go to `quarantine`), `413 too large` (over 1,000,000 bytes), `507 photo quota full` (`PHOTO_QUOTA_GB`), `500 storage` (the folder is not writable by the service user). A 1.x box with no `protocol: "1.7"` document still stores into `PHOTO_DIR` as before.
+What you should see, for a 1.7 box: an access line `201` (new photo) or `200` (the same bytes were already here), a log line `photo stored: <sha256> (N bytes)` (no device in that line; a refusal logs `photo from <D> refused: ...`), a file at `photos/sha256/<aa>/<sha>.jpg` under `PHOTO_STORE_ROOT` (by default `$APP/data/photos/...`, not `canopy/`), and a `photos` document whose `_id` is the sha256. The `find` path changes if you set `PHOTO_STORE_ROOT`. A `401` means the device key is not being accepted for photos (look at the `rejected` line, as in 9a). Other refusals, with the reply's error: `400 bad filename`, `400 not a jpeg` (the bytes also go to `quarantine`), `413 too large` (over 1,000,000 bytes), `507 photo quota full` (`PHOTO_QUOTA_GB`), `500 storage` (the folder is not writable by the service user). A 1.x box with no `protocol: "1.7"` document still stores into `PHOTO_DIR` as before.
 
 **9e. No authentication failures.**
 
@@ -520,6 +521,59 @@ curl -fsS localhost:5000/health/db ; echo
 What you should see: `{"db":"reachable","status":"ok"}` without you starting anything, then `box_status` showing `ack_through` still moving once the box next reports.
 
 The full bench test (faults, 7-day soak) is Gate A (`verification/2.0/GATE-A.md`, Not built yet, Task 14). The box goes on the pole only when Gate A passes.
+
+---
+
+## Final step: pi_check (run on the Pi, from `$APP`)
+
+This is the last step of the install. It is read-only: it writes nothing to Mongo, files or services, and never prints a key. Run it after step 9 with the box connected and, ideally, one hour after the box first reported.
+
+```bash
+cd "$APP"
+bash tools/pi_check.sh --device "$D"
+# options: [--api http://127.0.0.1:5000] [--v1 URL] [--max-age-min 60]
+echo "exit code: $?"
+```
+
+`APP` comes from the `agrisync-api` unit, or set it yourself with `APP=...`. The secrets folder it reads is `ROOTSTOCK_SECRETS_DIR` from `.env`. `--v1` is the public URL the box really uses (optional; without it `V1` is SKIP). `--max-age-min` is how old the newest reading may be (default 60).
+
+**What you should see:** one line per check, `PASS <ID> <text>`, `SKIP <ID> <text>` or `FAIL <ID> <text> -- fix: <hint>`, then a `PI_STATE ...` line (second to last) and `RESULT PASS` (last). On failure the last line is `RESULT FAIL n_fail=<n>`. Exit code 0 only when nothing FAILed; the install is done when you see `RESULT PASS`. Example ending:
+
+```
+PI_STATE device=<D> fw=1.7.0 next_seq=1864 ack_through=1863 max_seq=1863 settings_seq=1 settings_applied_seq=1 ota_state=- last_contact_utc=2026-11-26T06:15:22Z keyfp=<16hex> setfp=<16hex> k1fp=- k2fp=- ota_enabled=0
+RESULT PASS
+```
+
+A fingerprint is the first 16 hex characters of the sha256 of the key (never the key). **Compare with the Mac, by eye:** in the firmware repo, `mac_check.sh` on the Mac prints the same `DEV`, `KEYFP`, `SETFP`, `K1FP`, `K2FP` and `SEQ0` values. They must match the Pi's, line for line. If any differs, the box and the Pi hold different keys or a different first seq: do not put the box on the pole; fix the Pi side (steps 5 and 6) or reflash, and ask. `K1FP` and `K2FP` are SKIP on the Pi, and that is expected: the Pi holds no OTA key (step 5d); the Mac prints them.
+
+Not built: `BIND` and the ingest on 127.0.0.1:5001 (Task 11). The box posts to port 5000 today, so `BIND` is always SKIP. SKIP lines are fine; only FAIL matters.
+
+| ID | PASS means | On FAIL |
+|---|---|---|
+| DEV | the device document is `protocol: "1.7"`, `status: "active"` (prints the id) | Spelling of `$D`, then step 6 (6c writes the document). |
+| KEYFP | a usable key exists for the device (prints its fingerprint) | Step 5b: entry in `$ROOTSTOCK_SECRETS_DIR/device-keys.json`, 64 hex, `epoch` equal to `key_epoch` on the device document. |
+| SETFP | `settings-key.pem` is a P-256 key (prints the fingerprint of its public point) | Step 5c; check `ROOTSTOCK_SECRETS_DIR` in `.env` and restart. If 5c was skipped, settings never work (reflash). |
+| SETKEY-MODE | `settings-key.pem` has mode 600 | `chmod 600 <path printed>`. |
+| K1FP, K2FP | an OTA public key is in the secrets folder (rare) | Normally SKIP on the Pi. Nothing to do. |
+| SEQ0 | `seq_base` is a whole number 0 or more (prints `seq_base+1`, the box's first seq) | Step 6b/6c: set `seq_base = first seq - 1`. |
+| LAST | the newest reading is under `--max-age-min` minutes old | Box offline or rejected: 9a (the `rejected` lines) and the Troubleshooting table. |
+| OTA | OTA is off for this device (prints `0`) | Set `OTA_ENABLED=0` in `.env`, restart, run 7b (`settings ... set ota_enabled=0 --why provision`). If you are in an emergency (step 10) it is expected to be 1. |
+| SVC | `agrisync-api` is active | `sudo systemctl restart agrisync-api; journalctl -u agrisync-api -n 50` (step 8). |
+| SVC-DASH | `agrisync-dashboard` is active (SKIP if there is no such unit) | `sudo systemctl restart agrisync-dashboard; journalctl -u agrisync-dashboard -n 50`. |
+| MONGO | container `mongo` runs and `/health/db` gives 200 | `docker start mongo` (step 1); `docker logs --tail 30 mongo`; check `MONGO_URI` in `.env`. |
+| HEALTH | `/health` on `--api` gives 200 | Restart the API; check the port: `ss -ltnp \| grep 5000`. |
+| V1 | the `--v1` URL gives 200 (SKIP without `--v1`) | The tunnel or proxy that serves the public URL. |
+| BIND | always SKIP today (Task 11 not built) | Nothing. |
+| SEQ | at least 2 readings in the last 2 h and at most 3 missing ranges / 64 missing seqs | Box not sending (9a), or a gap that should resend by itself; see `seq gaps` below. |
+| ACKS | `ack_through` is within 32 of `max_seq` | A gap blocks acks: `$PY -m scripts.box_status --device $D` shows `missing`; wait for the resend (step 12 if after a restore). |
+| PHOTO | a photo arrived in the last 24 h | Step 9d; the box takes a photo only on its schedule, so wait and rerun. Check `PHOTO_STORE_ROOT` and the disk. |
+| SETTINGS | `settings_applied_seq` equals `settings_seq` (SKIP while under 2 h old) | Step 9c: key present with mode 600, box sending batches. |
+| ALERTS | no open P1 alert | `$PY -m scripts.release alerts --device $D`; read it, fix the cause, then `resolve` (step 10). |
+| KILL | SKIP when the kill switch is off; PASS means it is ON (no offers) | Informational. |
+| FIELD | only appears as SKIP: a release is at stage `field` while `OTA_ENABLED=0` | Nothing is offered now; `OTA_ENABLED=1` would offer it at once. Retire it if unwanted (step 10). |
+| OTA_STATE | the newest reading's `ota_state` is not `fail:...` or `rolled_back:...` | `$PY -m scripts.release alerts --device $D`; see step 10. Do not stage the release again. |
+
+If Mongo itself cannot be read you also get `FAIL DB`: start the container and check `MONGO_URI`.
 
 ---
 
@@ -611,6 +665,14 @@ $PY -m scripts.release unkill    # to allow offers again later
 
 `kill` prints `kill switch ON: N box settings set to ota_enabled=0`: it also writes `ota_enabled=0` into **every** 1.7 box's settings. `unkill` clears only the flag; the boxes stay at 0 until you run `settings set ota_enabled=1` again, so after a kill, run `unkill` before step 3 of the procedure. `release.py pin <sha>` / `unpin <sha>` mark the season image: a pinned release is never deleted and cannot be retired until unpinned.
 
+**Withdraw a release.** To stop a release being offered or used for good:
+
+```bash
+$PY -m scripts.release stage <full 64-hex sha> retired --why "<reason>"
+```
+
+Stages are `bench canary field halted retired` (`src/box/ota.py` `STAGES`). `release list` shows only the first **12** characters of the sha, but `stage` needs the full **64** (the folder name under `$FIRMWARE_DIR`, or `ls "${FIRMWARE_DIR:-$APP/data/firmware}"`). A pinned release must be unpinned first. This only stops offers; it does not change a box that already took the release.
+
 **Undoing a bad update.** OTA only ever offers a version **higher** than the one the box runs, so staging an older release back to `field` produces no offer. To undo an update, rebuild the previous code under a higher version number, sign it as a new release (10a), and take it through 10b. Meanwhile, `kill` stops further offers.
 
 ---
@@ -678,6 +740,8 @@ mkdir -p ~/agrisync-restore && tar -xzf ~/agrisync-code-<stamp>.tar.gz -C ~/agri
 
 Remove `$APP/.venv-old` and the scratch restore folder only when the new install has been healthy for a week.
 
+**Rollback in short (code, then data).** Code: `cd "$APP"; sudo systemctl stop agrisync-api agrisync-dashboard; git checkout --detach <previous full SHA>` (or `git checkout <branch>`), put `.venv-old` back as `.venv`, then `sudo systemctl start agrisync-api agrisync-dashboard` and `curl -fsS localhost:5000/health/db`. Data: only if needed, 11e (`mongorestore --archive --gzip --drop`). **Known caveat:** `--drop` leaves `settings_log` (and `photos`, `ota_*`) behind; see 11e before re-registering a device.
+
 ---
 
 ## 12. After a database restore: ask the box to resend
@@ -709,3 +773,43 @@ grep -E 'set_resend|clear_resend' "$APP/data/acks.log" | tail -3
 ```
 
 What you should see: while it works, `resend_from` shows `N` and `ack_through` climbs. When done, `resend_from` shows `None`, `ack_through` is at or above the target, `missing` is `none`, and `acks.log` has a new `clear_resend` line for the device. If `ack_through` stops rising for a long time while `resend_from` stays set, the box no longer holds those readings: it declares them `lost` and the gap closes by itself, which `box_status` shows as `lost through` moving. Send the output to the coordinator if it still has not cleared after a few hours.
+
+---
+
+## 13. Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| API does not start, or `Address already in use` / port 5000 busy | An old gunicorn or another program holds the port; or a bad `.env`/import error | `ss -ltnp \| grep 5000`; `sudo systemctl stop agrisync-api`, check again, then `sudo systemctl start agrisync-api`. Read `journalctl -u agrisync-api -n 80 --no-pager`. Do not kill processes you do not recognise: ask. Port comes from the unit (`--bind 0.0.0.0:5000`). |
+| Mongo container down (`MONGO` FAIL, `No such container`) | Container stopped or has another name | `docker ps -a`; `docker start mongo`; `docker logs --tail 30 mongo`. Confirm the restart policy (step 8). |
+| `/health/db` says `unreachable` or fails | Mongo down, or wrong `MONGO_URI` in `.env` | Start Mongo as above, check `MONGO_URI` in `$APP/.env`, `sudo systemctl restart agrisync-api`. |
+| Box gets 401 | Read the `rejected POST ... (device <D>): <reason>` log line (9a): `no key for device` (key file, epoch, `ROOTSTOCK_SECRETS_DIR`), `signature mismatch` (box and Pi keys differ), `malformed X-Sig`, or `clock_skew`. `clock_skew` is only enforced when the box's newest reading says `tq: "synced"` (window +/-900 s); a box that is not synced is not checked, so a persistent skew means a synced box with a wrong clock | Fix the key per the reason (steps 5 and 6; key file edits need no restart, `.env` edits do). For `clock_skew`, a few at first contact are normal (the reply `Date` header lets the box correct itself); if they continue, tell the coordinator. Never retry a `signature mismatch` in a loop. |
+| Seq gaps (`missing` in `box_status`) | Box is resending, or `seq_base` is wrong | Wait for the resend. If a range never closes, check `seq_base` (6b). After a restore use step 12. Do not edit the database. |
+| No acks (`ack_through` not moving, `ACKS` FAIL) | A gap blocks the acks; or box not reaching the Pi; or `ACKS_LOG` unwritable (log stays empty while `ack_through` moves) | `$PY -m scripts.box_status --device $D`; see the row above; check `ACKS_LOG` path and owner (5a). |
+| Settings not applied (`SETTINGS` FAIL) | `settings-key.pem` missing or not mode 600, or the box is not sending batches | 9c: `settings show` and `box_status`; `ls -l ~/agrisync-secrets`; `chmod 600`. If the key was skipped in 5c, only a reflash fixes it. |
+| No photo (`PHOTO` FAIL) | Box has not sent one yet; refusal (`400`, `413`, `507 photo quota full`, `500 storage`); wrong store folder | 9d: grep the journal for `POST /api/v1/photos` and `photo from`; free disk or raise `PHOTO_QUOTA_GB`; make the store writable by the service user. |
+| `pi_check` FAIL lines | See the table in "Final step: pi_check": each ID has its fix | Fix the first FAIL, rerun `bash tools/pi_check.sh --device "$D"`. |
+| Disk full | Photo store (up to `PHOTO_QUOTA_GB`, default 20), backups, Docker logs, journal | `df -h "$APP/data" /`; `du -sh "$APP/data"/* ~/agrisync-backups`; delete old dumps only after copying one off the Pi (1d); `sudo journalctl --vacuum-size=200M`. Do not delete `data/field_log.csv`, `acks.log` or anything under `data/photos` or `data/firmware` by hand: ask. |
+| No OTA offer appears | One of the gates is closed | Go through the list "Why no offer appears" in step 10. |
+
+---
+
+## 14. Logs: where to look
+
+- **API:** `journalctl -u agrisync-api -n 80 --no-pager` (last lines), `journalctl -u agrisync-api -f` (live; Ctrl-C stops), `journalctl -u agrisync-api --since '10 min ago'` (or `--since today`). The unit writes gunicorn access and error logs to the journal (`SyslogIdentifier=agrisync-api`); there is no log file for it. The dashboard is `-u agrisync-dashboard`, and likewise `agrisync-watchdog` and `agrisync-feeds`.
+- **Mongo:** `docker logs --tail 50 mongo` (add `-f` to follow, `--since 10m`).
+- **App files that exist:** `$APP/data/acks.log` (the `ACKS_LOG` path: ack, set_resend and clear_resend events, one JSON per line); `$APP/data/field_log.csv` (the field notebook; never discard); `~/agrisync-backup.log` only if you put the cron line from `scripts/backup_mongo.sh` in place.
+- **Photos:** 1.7 photos live under `<PHOTO_STORE_ROOT>/photos/sha256/<aa>/<sha>.jpg`; by default `$APP/data/photos/...`. A 1.x box's photos go to `PHOTO_DIR` (`canopy/`).
+- Useful phrases to grep in the API log: `rejected POST`, `photo stored`, `photo from`, `mongo indexes ready`, `an open P1 alert is the only gate`.
+
+---
+
+## 15. Known issues (deferred)
+
+- **CONFIRM BEFORE INSTALL:** the bench-flashed 1.7 must carry the REAL `keys_pub.h` made from `~/agrisync-keys`. Check it in the firmware repo with `tools/keys.py check` (step 5c). The `keys_pub.h` at firmware HEAD is TEST keys (and `protocol/1.7/keys/` public keys are test-only too, with private halves in the repo): if the box has those, reflash at the bench before install.
+- The photo GET query (name, aec, agc and so on) is not signed (M6); deferred to firmware 1.8.
+- The Task 11 ingest split onto 127.0.0.1:5001 is not built; the box posts to :5000 (`BIND` is SKIP).
+- Rolling back by staging an older release cannot work: offers must be strictly newer. Re-sign the old code under a higher version (step 10).
+- The firmware e2e simulator's steady scenario fails the CNTP check under `--no-ctl`. This is a simulator clock artifact, not a server bug.
+- Single-reading route `POST /api/v1/sensors/readings` accepts the legacy shared secret or API key even for a 1.7 device id (review item I1); keep the legacy secret private. Smaller review items M1 to M5 (percent-encoded GET parameter name, deep-JSON 500, `key` not validated in a hand-edited release, sign_release checks, the `OTA_ENABLED` default shown by `settings show` without `.env`) are deferred.
+- OTA server polish and minor review items are deferred. OTA stays off for the season (`ota_enabled=0`) unless there is an emergency.
