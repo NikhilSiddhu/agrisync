@@ -50,7 +50,8 @@ This is the single start page for installing the AgriSync field box (firmware 1.
 - Dump the box's buffer before any reflash. Never send `C` or `c` to the box over serial; that clears the buffer.
 - Don't plug the box into a Pi while the `agrisync-serial-bridge` service is running.
 - Don't pull power on the SD-card Pi.
-- Never commit secrets: `.env`, the device HMAC secret, Wi-Fi passwords, tokens, or private keys. The release and settings private keys live only in `~/agrisync-keys/` on the Mac, never in git and never on the Pi.
+- Never commit secrets: `.env`, the device HMAC secret, Wi-Fi passwords, tokens, or private keys. The release private keys (`release_k1.pem`, `release_k2.pem`) live only in `~/agrisync-keys/` on the Mac and its offline backup, never in git and never on the Pi. The settings private key is the one exception: it is also copied to the Pi as `settings-key.pem` (PI_INSTALL.md step 5c), because the Pi signs the box's settings.
+- The real keys do not exist yet. You make them yourself at INSTALL.md 19.3 to 19.5, and back them up offline. No AI assistant should create, read or paste a private key. The field build refuses the TEST keys that are in the repo now.
 - Rotate the device HMAC secret when the box is reflashed. The old one is in public git history.
 - Keep the exact field coordinates out of the repo, public pages and web searches.
 - `PROV_SEQ0` must be the Pi's `next_seq`. Never flash a lower one.

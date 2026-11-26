@@ -19,7 +19,7 @@ Step sheets: `bench-steps.md` (B1-B16, parts S, A, B, C) and `task-17-desk-build
 
 ## 1. Summary counts
 
-Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 29, OPEN 18 (9 are fix round 3, 1 is the Board A size build, 5 are the OTA proof and Rootstock e2e, 3 are checks and docs; all in progress).
+Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 30, OPEN 20 (9 are fix round 3, 1 is the field-key tripwire, 1 is the Board A size build, 6 are the OTA and key-trust proof and Rootstock e2e, 3 are checks and docs; all in progress).
 
 ## 2. Tables
 
@@ -85,6 +85,9 @@ Rows in section 2: PROVEN-HOST 109, HARDWARE-PENDING 29, OPEN 18 (9 are fix roun
 
 | Requirement | Proof type | Proof | Commit | Status |
 |---|---|---|---|---|
+| Field build refuses TEST, bench or mismatched release/settings keys (FIELD marker, denylist, AGRISYNC_KEYS_DIR match) | tool test | `tools/test_build_env.py`, in progress | | OPEN |
+| Box accepts a release and settings signed with its own key, and refuses one signed with a TEST key | sim scenario | `run_e2e.sh` `ota_keytrust`, in progress | | OPEN |
+| Real release and settings keys generated, backed up offline, public header committed with the FIELD marker | field step | INSTALL.md 19.3-19.5 (user step; `~/agrisync-keys` does not exist yet) | | HARDWARE-PENDING |
 | Telemetry POST signs the send time | host test | `modem_host_test::post_signs_send_time` | 392c3cd | PROVEN-HOST |
 | Signed GET header and clock (signed17) | host test | `modem_host_test::get_signed17_header_and_clock` | 392c3cd | PROVEN-HOST |
 | Access headers sent only with a configured id | host test | `modem_host_test::cf_access_headers_only_with_cfid` | 392c3cd | PROVEN-HOST |
@@ -229,7 +232,7 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 | Pre-install checklist (plan) | field step | plan.md "Pre-install checklist" | | HARDWARE-PENDING |
 | INSTALL.md written | static check | INSTALL.md (desk to field, troubleshooting, logs); mac_check usage and the bench OTA rehearsal still to be matched to the final scripts | 4eed8bc | OPEN |
 | Bench OTA rehearsal (push one signed release Pi to box, confirm, rollback check) before field mount | bench step | INSTALL.md step to be added | | OPEN |
-| tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | in progress | | OPEN |
+| tools/mac_check.sh (pre-flash and after-install checks, cross-checked with Rootstock pi_check.sh) | tool test | `tools/test_mac_check.py` 51 passed; still open: field-key checks and a run against Rootstock's local stack | 112da7f | OPEN |
 
 ## 3. Known deviations
 
@@ -245,4 +248,5 @@ All R rows are hardware only. No Task 19 step sheet exists yet; each row names t
 - OTA proof in run_e2e (mock and rootstock): enable by signed settings, happy path, trial rollback, bad image. Every later fix depends on OTA, so this must be green before install.
 - INSTALL.md: match mac_check usage, add the mandatory bench OTA rehearsal. tools/mac_check.sh in progress.
 - Board B is hand-flash only: its firmware must be final at install.
+- Field keys: the committed `src/keys_pub.h` holds TEST keys with no private half. The field build must refuse it (tripwire in progress), and the user must generate the real keys and header (INSTALL.md 19.3-19.5) before the field flash.
 - All HARDWARE-PENDING rows: bench B1-B16, desk build, release gate and pre-install checklist.
