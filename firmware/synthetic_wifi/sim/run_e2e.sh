@@ -78,8 +78,20 @@ mock)
     openssl rand -hex 32 | tr -d '\n' >"$K/hmac.txt"
     "$PY" -I "$HERE/mkdist.py" --tools "$TOOLS" --keys "$K" --out "$SCRATCH/dist" >/dev/null
   fi
+  # A throwaway FIELD key set (the ota_trust_* scenarios: the box trusts these and nothing else), made with
+  # tools/keys.py the way a real field set is. keys.py header --field and check prove the points the sim loads
+  # from the PEMs are the ones a field header would carry. Scratch only.
+  F=$SCRATCH/keys_field; mkdir -p "$F" "$SCRATCH/dist-field"
+  if [ ! -f "$F/settings_priv.pem" ]; then
+    "$PY" -I "$TOOLS/keys.py" gen --out "$F" --settings >/dev/null
+    for k in release_k1 release_k2; do openssl ec -in "$F/$k.pem" -pubout -out "$F/$k.pub.pem" 2>/dev/null; done
+    "$PY" -I "$TOOLS/keys.py" header --k1 "$F/release_k1.pem" --k2 "$F/release_k2.pem" --settings-pub "$F/settings_pub.pem" --out "$F/keys_pub.h" --field >/dev/null
+    "$PY" -I "$TOOLS/keys.py" check --pem "$F/release_k1.pem" --header "$F/keys_pub.h" --name RELEASE_PUB_K1 >/dev/null
+    "$PY" -I "$TOOLS/keys.py" check --pem "$F/settings_priv.pem" --header "$F/keys_pub.h" --name SETTINGS_PUB >/dev/null
+    "$PY" -I "$HERE/mkdist.py" --tools "$TOOLS" --keys "$F" --other "$K" --out "$SCRATCH/dist-field" >/dev/null
+  fi
   DEV=esp32-smoke-01
-  SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image resend crash soak"}
+  SCN=${E2E_SCENARIOS:-"steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image ota_trust_field ota_trust_release ota_trust_settings resend crash soak"}
   fails=0
   for scn in $SCN; do
     PORT=$(freeport)
@@ -90,8 +102,20 @@ mock)
       # these load their releases themselves, through /_release?v=, from --dist
       ota_enable|ota_rollback|ota_bad_image) otaargs=(--dist "$SCRATCH/dist" --ota-key k1) ;;
     esac
+    # Whose keys the server signs with, and whose the box trusts. Default: both the scratch TEST set.
+    SSK=$K/settings_priv.pem; RK=$K/release_k1.pem; BSP=$K/settings_pub.pem; BRP=$K/release_k1.pub.pem
+    case "$scn" in
+      ota_trust_field)    SSK=$F/settings_priv.pem; RK=$F/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
+                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
+      # settings field-signed, releases from the TEST key (the dist holds TEST-signed 1.7.4 and a TEST image trailer in 1.7.2)
+      ota_trust_release)  SSK=$F/settings_priv.pem; RK=$K/release_k1.pem; BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
+                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
+      # settings signed with the TEST settings key
+      ota_trust_settings) BSP=$F/settings_pub.pem; BRP=$F/release_k1.pub.pem
+                          otaargs=(--dist "$SCRATCH/dist-field" --ota-key k1) ;;
+    esac
     "$PY" -I "$TOOLS/mock_server.py" --port "$PORT" --device "$DEV=$(cat "$K/hmac.txt")" \
-      --settings-key "$K/settings_priv.pem" --release-key "$K/release_k1.pem" \
+      --settings-key "$SSK" --release-key "$RK" \
       ${otaargs[@]+"${otaargs[@]}"} --now 1794974400 >"$SCRATCH/mock-$scn.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$PORT/_state" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -99,7 +123,7 @@ mock)
     t0=$(date +%s)
     set +e
     runbox "$SCRATCH/scn-$scn.log" --base "http://127.0.0.1:$PORT" --key-file "$K/hmac.txt" \
-      --settings-pub "$K/settings_pub.pem" --release-pub "$K/release_k1.pub.pem" \
+      --settings-pub "$BSP" --release-pub "$BRP" \
       --state-dir "$SCRATCH/state-$scn" --scenario "$scn"
     rc=$?
     set -e

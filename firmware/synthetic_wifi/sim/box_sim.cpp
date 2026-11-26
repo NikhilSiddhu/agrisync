@@ -12,7 +12,8 @@
  * Usage: box_sim --base http://127.0.0.1:PORT --key-file hmac.txt --settings-pub P --release-pub P
  *                --state-dir DIR --scenario NAME [--device ID] [--no-ctl]
  *        box_sim --vectors DIR/1.7        (agree/disagree against the protocol vectors, no server)
- * Scenarios: steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image resend crash soak
+ * Scenarios: steady outage settings ota ota_bad ota_enable ota_rollback ota_bad_image
+ *            ota_trust_field ota_trust_release ota_trust_settings (the box trusts a field key set) resend crash soak
  * Exit 0 only when every assertion held and the server's ack_through equals the last allocated seq.
  */
 #define OTA_HOST_TEST 1
@@ -1070,6 +1071,55 @@ static int scnOtaBadImage() {
   return g_fails;
 }
 
+/* Key trust. The box trusts the keys it was given (--settings-pub, --release-pub), here a throwaway FIELD set; the
+   server signs with whatever its flags say. ota_trust_field runs the whole ota_enable path with field keys on both
+   sides: signed settings apply and a field-signed release installs. ota_trust_release has a server whose settings are
+   field-signed but whose releases come from a TEST key (1.7.4 whole, 1.7.2 only its image trailer). ota_trust_settings
+   has a server signing settings with a TEST key. */
+static int scnTrustRelease() {
+  freshBox(0);
+  startMock();
+  ctlRelease("1.7.4");
+  runUntil(g_wallMs + 30 * H, [] { return g_st.verdict[MAN_BADSIG] > 0; });
+  CHECK(g_set.ota_enabled == 1 && g_set.seq > 0, "the field-signed settings applied, OTA is on", "ota=%d seq=%lu", (int)g_set.ota_enabled, (unsigned long)g_set.seq);
+  CHECK(g_st.verdict[MAN_BADSIG] > 0 && g_lastMv == MAN_BADSIG, "a release signed by a TEST key is refused with MAN_BADSIG", "badsig=%ld last=%d", g_st.verdict[MAN_BADSIG], (int)g_lastMv);
+  CHECK(g_st.otaStarted == 0 && !otaJob.active, "no download started");
+  CHECK(!g_ota.bootable[1] && g_ota.state[1] == ESP_OTA_IMG_UNDEFINED && g_ota.version[1].empty(), "nothing in slot 1");
+  CHECK(g_st.reboots == 0 && !strcmp(FW, "1.7.0") && !g_otaPub[0], "still 1.7.0, no report");
+  if (g_net.useCtl) CHECK(srvState().chunkGets == 0 && !otaLogHas("fail"), "no chunk GET and no fail report", "chunk_gets=%lld", (long long)srvState().chunkGets);
+  long a0 = g_st.okPosts;
+  runUntil(g_wallMs + 4 * H);
+  CHECK(g_st.okPosts > a0, "readings keep flowing");
+  finalChecks();
+  badImageCase("manifest field-signed, image trailer signed by a TEST key", "1.7.2", "fail:sig:1.7.2", [](bool) {});
+  char x[64];
+  snprintf(x, sizeof x, "reboots=%ld", g_st.reboots);
+  report("ota_trust_release", x);
+  writeResult("ota_trust_release", "");
+  return g_fails;
+}
+
+static int scnTrustSettings() {
+  freshBox(0);
+  startMock();
+  ctlRelease("1.7.1");
+  long s1 = ctlSettings("ota_enabled=1");
+  runUntil(g_wallMs + 6 * H);
+  CHECK(g_st.setVerdict[SET_BADSIG] > 0, "settings signed by a TEST key are refused", "badsig=%ld", g_st.setVerdict[SET_BADSIG]);
+  BoxSettings re;
+  settingsLoad(re);
+  CHECK(g_set.ota_enabled == 0 && g_set.seq == 0 && re.ota_enabled == 0 && re.seq == 0, "nothing applied, also after a reload", "ota=%d seq=%lu srv_seq=%ld", (int)g_set.ota_enabled, (unsigned long)g_set.seq, s1);
+  runUntil(g_wallMs + 30 * H);
+  CHECK(g_st.otaStarted == 0 && !g_ota.bootable[1] && g_st.reboots == 0 && !strcmp(FW, "1.7.0"), "OTA never starts, still 1.7.0");
+  if (g_net.useCtl) CHECK(srvState().chunkGets == 0, "no chunk GET", "chunk_gets=%lld", (long long)srvState().chunkGets);
+  finalChecks();
+  char x[64];
+  snprintf(x, sizeof x, "badsig=%ld", g_st.setVerdict[SET_BADSIG]);
+  report("ota_trust_settings", x);
+  writeResult("ota_trust_settings", "");
+  return g_fails;
+}
+
 static int scnResend() {
   freshBox(0);
   startMock();
@@ -1302,7 +1352,9 @@ int main(int argc, char **argv) {
   else if (scn == "settings") rc = scnSettings();
   else if (scn == "ota") rc = scnOta();
   else if (scn == "ota_bad") rc = scnOtaBad();
-  else if (scn == "ota_enable") rc = scnOtaEnable();
+  else if (scn == "ota_enable" || scn == "ota_trust_field") rc = scnOtaEnable();
+  else if (scn == "ota_trust_release") rc = scnTrustRelease();
+  else if (scn == "ota_trust_settings") rc = scnTrustSettings();
   else if (scn == "ota_rollback") rc = scnOtaRollback();
   else if (scn == "ota_bad_image") rc = scnOtaBadImage();
   else if (scn == "resend") rc = scnResend();
