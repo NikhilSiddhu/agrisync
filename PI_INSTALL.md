@@ -30,7 +30,7 @@ What you should see: a folder path such as `/home/pi/AgriSync`, `.env` listed th
 
 ## Not built yet (read this first)
 
-These pieces are in the plan but are not in the code at commit a3a0554. Each step below says what to do in the meantime.
+These pieces are in the plan but are not in the code. Tasks 6, 7 and 9 (settings, OTA, photos) **are** now merged; they are in the table below only so you can confirm your commit has them. Each step says what to do in the meantime.
 
 | Piece | Status | Safe interim |
 |---|---|---|
@@ -39,22 +39,22 @@ These pieces are in the plan but are not in the code at commit a3a0554. Each ste
 | `provision_device.py` and `LEGACY_V1` switch (Task 12) | Not built yet | Make the key with the firmware tool and wrap it by hand (step 5). A device whose doc says `protocol: "1.7"` already refuses the legacy secret. |
 | Gate A bench checklist `verification/2.0/GATE-A.md` (Task 14) | Not built yet | Steps 8 and 9 are the minimum. Run Gate A when it exists, before the box goes on the pole. |
 | Signed-tag deploys, `deploy/update2.sh` (Task 22) | Not built yet | Pin by commit SHA by hand (step 2). Do **not** run `deploy/update.sh` for this install (see step 2). |
-| `scripts/settings.py`, signed settings in the batch reply (Task 6, commit e2eaecc on `rootstock-2`) | Lands with Task 6 | Needed for 7b, 9c and 10. |
-| `scripts/release.py`, `scripts/sign_release.py`, per-device OTA serving (Task 7) | Lands with Task 7 | Needed for step 10. Without it no OTA exists for 1.7 and the box cannot be updated in the field. |
-| Content-addressed photo store `src/box/photos.py`, quota, 1.7 photo key check (Task 9) | Lands with Task 9 | The existing `POST /api/v1/photos` stores to `PHOTO_DIR`. Step 9d checks only that a file appears. |
-| Crash records (Task 8), alert router (Task 10), local Mac stack (Task 26) | Not built yet | Not needed to install. |
+| `scripts/settings.py`, signed settings in the batch reply (Task 6) | Merged | Needed for 7b, 9c and 10. Your `SHA` must contain it (check below). |
+| `scripts/release.py`, `scripts/sign_release.py`, `scripts/publish_firmware.py --release`, per-device OTA serving (Task 7) | Merged | Needed for step 10. Without it no OTA exists for 1.7 and the box cannot be updated in the field. |
+| Content-addressed photo store `src/box/photos.py`, quota, 1.7 photo key check (Task 9) | Merged | A 1.7 box's photos go to the new store (step 9d); a 1.x box's still go to `PHOTO_DIR`. |
+| Crash records (Task 8), alert router (Task 10) | Not built yet | Not needed to install. (The local Mac stack, Task 26, is built under `tools/local/`; it is for the Mac, not the Pi.) |
 
 Check what your commit has before you start (this only needs the fetch from step 2a; run it after that):
 
 ```bash
 cd "$APP"
 git cat-file -t $SHA        # prints: commit
-git ls-tree -r --name-only $SHA | grep -E '^scripts/(settings|release|sign_release)\.py$|^src/box/(settings|ota|photos)\.py$'
+git ls-tree -r --name-only $SHA | grep -E '^scripts/(settings|release|sign_release|publish_firmware)\.py$|^src/box/(settings|ota|photos)\.py$'
 ```
 
-What you should see: `commit`, then one line for each Task 6, 7 and 9 file your commit contains.
+What you should see: `commit`, then all seven files (`scripts/publish_firmware.py`, `release.py`, `settings.py`, `sign_release.py`, `src/box/ota.py`, `photos.py`, `settings.py`).
 
-**If Task 6 is missing from your commit:** skip 7b, 9c and 10, but still do 7a, 8 and the rest of 9. Tell the coordinator. If Task 7 or 9 is missing, skip step 10 or 9d's Task 9 part in the same way.
+**If Task 6 is missing from your commit** (it should not be): skip 7b, 9c and 10, but still do 7a, 8 and the rest of 9. Tell the coordinator. If Task 7 or 9 is missing, skip step 10 or 9d's Task 9 part in the same way.
 
 ---
 
@@ -206,12 +206,12 @@ from src.config import Config
 from src.db import ensure_box_indexes
 db = MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=3000).get_default_database()
 ensure_box_indexes(db)
-for c in ("readings", "quarantine", "lost", "box_alerts"):
+for c in ("readings", "quarantine", "lost", "photos", "box_alerts"):
     print(c, sorted(db[c].index_information()))
 PY
 ```
 
-What you should see: four lines. `readings` and `quarantine` list `device_id_1_seq_1`, `lost` lists `device_id_1_from_1_through_1`, `box_alerts` lists `device_id_1_kind_1_day_1_seq_1`. If it raises `ServerSelectionTimeoutError`, Mongo is not up or `MONGO_URI` in `.env` is wrong. If it raises `DuplicateKeyError` or `IndexOptionsConflict`, the database already holds conflicting data: stop and send the message to the coordinator unedited. Re-running is safe. If you later roll back, these indexes are harmless to leave in place (step 11 says how to drop them).
+What you should see: five lines. `readings` and `quarantine` list `device_id_1_seq_1` (`readings` also lists its older 1.x indexes, plus `_id_`), `lost` lists `device_id_1_from_1_through_1`, `photos` lists `bytes_1` and `captured_at_-1`, `box_alerts` lists `device_id_1_kind_1_day_1_seq_1`. (The `settings_log` index is not made here: the app creates it the first time it signs a settings reply.) If it raises `ServerSelectionTimeoutError`, Mongo is not up or `MONGO_URI` in `.env` is wrong. If it raises `DuplicateKeyError` or `IndexOptionsConflict`, the database already holds conflicting data: stop and send the message to the coordinator unedited. Re-running is safe. If you later roll back, these indexes are harmless to leave in place (step 11 says how to drop them).
 
 ---
 
@@ -227,9 +227,10 @@ install -d "$APP/data" "$APP/data/canopy"
 touch "$APP/data/acks.log"
 ls -ld ~/agrisync-secrets "$APP/data/canopy" "$APP/data/acks.log"
 echo "$HOME/agrisync-secrets"; echo "$APP/data/acks.log"; echo "$APP/data/canopy"
+df -h "$APP/data"
 ```
 
-What you should see: `drwx------` on the secrets folder, and the three full paths printed. Add these three lines to `.env` by hand (`nano "$APP/.env"`; nothing reads or prints `.env` for you), with the full paths printed above, since a service does not expand `~`:
+What you should see: `drwx------` on the secrets folder, the three full paths printed, and the free space on the disk that holds `data/` (the photo store may take up to 20 GB, see below). If you are not logged in as the service user from the Set-these step, `chown` these folders to that user, or the service cannot write photos or `acks.log`. Add these three lines to `.env` by hand (`nano "$APP/.env"`; nothing reads or prints `.env` for you), with the full paths printed above, since a service does not expand `~`:
 
 ```
 ROOTSTOCK_SECRETS_DIR=<full path to agrisync-secrets>
@@ -237,7 +238,9 @@ ACKS_LOG=<full path to acks.log>
 PHOTO_DIR=<full path to canopy>
 ```
 
-Set them explicitly: the built-in defaults point to `/home/agrisync/agrisync/...`, which may not be your folder, and an unwritable `acks.log` is silently skipped (the reply still goes out, but a database restore could then forget what the box was told).
+Optional lines, only if you want other values (leave them out to take the defaults): `PHOTO_STORE_ROOT` (where 1.7 photos go, under `photos/sha256/`; empty means the parent of `PHOTO_DIR`, here `$APP/data`), `PHOTO_QUOTA_GB` (default 20; a 1.7 photo that would push the store over it is refused with 507 `photo quota full`) and `FIRMWARE_DIR` (where OTA releases are stored; default `$APP/data/firmware`). A change to `.env` needs the restart in step 8.
+
+Set the three explicitly: the built-in defaults point to `/home/agrisync/agrisync/...`, which may not be your folder, and an unwritable `acks.log` is silently skipped (the reply still goes out, but a database restore could then forget what the box was told).
 
 **5b. The device key.**
 
@@ -292,22 +295,22 @@ chmod 600 device-keys.json; rm -f device-keys.new; ls -l
 
 What you should see: `{'<device id>': (1, 64)}` plus any other devices (never the key itself), and `-rw-------` on `device-keys.json`. If the length is not 64 the file is wrong; the Pi silently treats a bad entry as no key. After the box is provisioned, delete the Mac copies of the wrapped fragment and keep the bare key in your offline store.
 
-**5c. The settings signing key `settings-key.pem` (lands with Task 6).** The Pi signs the box's settings with this P-256 private key. The box has the matching **public** key baked into its firmware, so the Pi's key must match **the header the box was flashed with**. Never generate a key at install time.
+**5c. The settings signing key `settings-key.pem`.** The Pi reads it from `ROOTSTOCK_SECRETS_DIR` (or `$CREDENTIALS_DIRECTORY`). The Pi signs the box's settings with this P-256 private key. The box has the matching **public** key baked into its firmware, so the Pi's key must match **the header the box was flashed with**. Never generate a key at install time.
 
-*Gate, on the Mac, in the firmware repo, before copying anything:*
+*Gate, on the Mac, in the firmware repo (on the release branch's header), before copying anything.* The field keys live in `~/agrisync-keys/`, made by firmware's `tools/keys.py gen --out ~/agrisync-keys --settings`: `release_k1.pem`, `release_k2.pem`, `settings_priv.pem`, `settings_pub.pem`.
 
 ```bash
-python tools/keys.py check --pem <settings private pem> --header src/keys_pub.h --name SETTINGS_PUB
+python tools/keys.py check --pem ~/agrisync-keys/settings_priv.pem --header src/keys_pub.h --name SETTINGS_PUB
 echo "exit code: $?"
 ```
 
-It must exit 0. `keys.py` writes the private key as PKCS8 `settings_priv.pem`; that is the file to use, renamed to `settings-key.pem`. Note that `keys_pub.h` is marked TEST KEYS until firmware Task 19, so confirm with firmware which header your box was actually flashed with before trusting this check.
+Run the same check for the release keys (`--name RELEASE_PUB_K1` with `release_k1.pem`, `--name RELEASE_PUB_K2` with `release_k2.pem`). All must exit 0. **The `keys_pub.h` at firmware HEAD is marked TEST KEYS and no private key matches it anywhere, so this check must fail against it.** A box flashed with those headers can never be given settings or OTA. `~/agrisync-bench-keys/` are throwaway bench keys: never for the field. The Pi's `settings-key.pem` is `~/agrisync-keys/settings_priv.pem`, copied and renamed.
 
 *If it exits 0:*
 
 ```bash
 # on the Mac
-scp <settings private pem> <user>@<pi>:agrisync-secrets/settings-key.pem.new
+scp ~/agrisync-keys/settings_priv.pem <user>@<pi>:agrisync-secrets/settings-key.pem.new
 # on the Pi
 cd ~/agrisync-secrets
 if [ -e settings-key.pem ]; then echo "STOP: settings-key.pem already exists. Ask before replacing."; else mv settings-key.pem.new settings-key.pem && chmod 600 settings-key.pem; fi
@@ -318,7 +321,7 @@ What you should see: `-rw-------` on `settings-key.pem` and no `.new` file left.
 
 *If the check fails, or the key does not exist:* **skip 5c.** Do not make a key to get past it. What this means: readings and acks still work, but settings are never applied to the box, and the only fix is a reflash with a new header. Tell the coordinator and firmware. The service logs a missing key at most once an hour, and a missing key never fails a batch.
 
-**5d. OTA keys.** The OTA private keys (`ota-k1`, `ota-k2`) **stay on the Mac** and sign releases there (`sign_release.py`, lands with Task 7). The Pi needs no OTA key: it serves signed bytes it cannot alter. The public halves are in the box firmware. Do not copy an OTA private key to the Pi. Never use anything from `protocol/1.7/keys/TEST-ONLY/`; those are published test keys.
+**5d. OTA keys.** The OTA private keys (`~/agrisync-keys/release_k1.pem`, `release_k2.pem`) **stay on the Mac** and sign releases there (`scripts/sign_release.py`, Mac only). The Pi needs no OTA key: it serves signed bytes it cannot alter. The public halves are in the box firmware. Do not copy an OTA private key to the Pi. Never use anything from `protocol/1.7/keys/TEST-ONLY/`; those are published test keys.
 
 ---
 
@@ -339,9 +342,9 @@ What you should see: `null` for a new box, or the existing document. Write down 
 - A document with any other `protocol` (or none), **and that box is in the field right now**: **STOP.** Flipping it to 1.7 makes the Pi refuse its old shared secret, so it gets 401 on every batch until it is reflashed. Do not go on. Tell the coordinator.
 - Any other document with a different protocol whose box is on the bench with you: go on, knowing step 6c will flip it.
 
-**6b. Pick `seq_base`.** The server expects `seq_base + 1` as the box's first seq, and `seq_base = PROV_SEQ0 - 1`, where `PROV_SEQ0` is the seq of the box's first reading (from `platformio.ini` / `main.cpp`).
+**6b. Pick `seq_base`.** The server expects `seq_base + 1` as the box's first seq, so `seq_base` = the box's first seq minus 1. For a box that has never booted, its first seq is `PROV_SEQ0` (from `platformio.ini` / `main.cpp`), so `seq_base = PROV_SEQ0 - 1`.
 
-**Caveat:** `PROV_SEQ0` applies only when the box's NVS holds no `seq_hi`. A box that has already booted continues from its stored `seq_hi`, not from `PROV_SEQ0`. So for any box that has booted, take the real first seq from the serial `[seq]` line, or from its first batch, and set `seq_base` to that minus 1.
+**Caveat:** `PROV_SEQ0` applies only when the box's NVS holds no `ps17`/`seq_hi`. A box that has already booted continues from its stored `seq_hi`, not from `PROV_SEQ0`. So for any box that has booted, take the real first seq from the serial `[seq]` line, or from its first batch, and set `seq_base` to that minus 1.
 
 For a reflash of a box that already reported, do not guess; let it drain first:
 
@@ -376,7 +379,7 @@ What you should see: `acknowledged: true` with an `upsertedId` if it was created
 
 ## 7. OTA off for the season
 
-The season runs with OTA off; it is only switched on for an emergency (step 10). There are two switches and both matter.
+The season runs with OTA off; it is only switched on for an emergency (step 10). There are two switches and both matter, and the two sides read the global one with **different defaults**: the offer side (`src/box/ota.py`) treats a missing `OTA_ENABLED` as 0, the settings side (`src/box/settings.py`) treats it as 1.
 
 **7a. Global switch in the env file.** Edit `.env` yourself and make sure this line is there:
 
@@ -388,9 +391,9 @@ OTA_ENABLED=0
 grep -E '^OTA_ENABLED=' "$APP/.env"
 ```
 
-What you should see: `OTA_ENABLED=0`. Do not leave it out: the offer side defaults to 0 when unset, but the settings body defaults to **1** when unset. Also note this turns the legacy 1.6 OTA off too, so a 1.x box on this Pi gets no update offers either. The setting takes effect at the restart in step 8.
+What you should see: `OTA_ENABLED=0`. Do not leave it out: with it unset, the offers stay off but the settings body the box receives says `ota_enabled=1`. Also note this turns the legacy 1.6 OTA off too, so a 1.x box on this Pi gets no update offers either. The setting takes effect at the restart in step 8.
 
-**7b. Per-device switch (lands with Task 6).** Run this once, now. A device with no override signs `ota_enabled` from the env alone, and every signing for a device without an override logs a WARNING.
+**7b. Per-device switch.** Run this once, now. A device with no override signs `ota_enabled` from the env alone, and every signing for a device without an override logs a WARNING.
 
 ```bash
 cd "$APP"
@@ -398,7 +401,7 @@ $PY -m scripts.settings --device $D set ota_enabled=0 --why provision
 $PY -m scripts.settings --device $D show
 ```
 
-What you should see: `show` lists current values with `ota_enabled` 0 and the signed seq and applied seq. Exit codes: 0 ok, 1 no such device (go back to step 6), 2 bad arguments. The next batch reply carries a new signed seq with `ota_enabled=0`; step 9c checks the box applied it. The body's `ota_enabled` is the env value **and** the device override, and a missing override counts as 1, so the override must be written, not assumed.
+What you should see: `set` prints `<D>: ota_enabled=0; a new signed seq goes out on the next reply (cli: <you> provision)`. `show` prints `signed seq:`, `applied seq:`, `ota_enabled override: 0 (set)`, `global OTA_ENABLED: 0` (read from `.env`; a missing line would show 1), and, until the box has fetched it, `pending new seq: cli: <you> provision`. Exit codes: 0 ok, 1 no such device (the device must exist **and** have `protocol: "1.7"`; go back to step 6), 2 bad arguments, 3 the database could not be reached. The next batch reply carries a new signed seq with `ota_enabled=0`; step 9c checks the box applied it. (The `.env` is read by these scripts, so run them from `$APP`.) The body's `ota_enabled` is the env value **and** the device override, and a missing override counts as 1, so the override must be written, not assumed.
 
 ---
 
@@ -470,23 +473,24 @@ tail -3 "$APP/data/acks.log"
 
 What you should see: `ack_through` rising between two runs a few minutes apart, `missing` showing `none`, `max_seq` at or just above `ack_through`, and `q_unacked` small and falling. `acks.log` lines look like `{"at":"...","device":"<D>","event":"ack","ack_through":N}`. If the log stays empty while `ack_through` moves, `ACKS_LOG` is wrong or unwritable (step 5a). If `missing` lists ranges that do not go away, send the output to the coordinator and check `seq_base` (step 6b); do not edit the database.
 
-**9c. Settings reply (lands with Task 6).** The batch reply carries `settings: {body, sig, seq}` once the key exists.
+**9c. Settings reply.** The batch reply carries `settings: {body, sig, seq}` once the key exists.
 
 ```bash
 $PY -m scripts.settings --device $D show
 $PY -m scripts.box_status --device $D | grep settings
 ```
 
-What you should see: `settings_seq / applied` converge, for example `1 / 1`, within a few batches after the box applies it. If applied stays below seq, check that `settings-key.pem` exists with mode 600. With no key the reply simply has no settings, logged at most once an hour, and the batch never fails (5c explains what that means if the key was skipped). A WARNING per signing means the device has no `ota_enabled` override: run 7b.
+What you should see: `settings_seq / applied` (and `signed seq` / `applied seq` in `settings show`) converge, for example `1 / 1`, within a few batches after the box applies it. If applied stays below seq, check that `settings-key.pem` exists with mode 600. With no key the reply simply has no settings, logged at most once an hour, and the batch never fails (5c explains what that means if the key was skipped). A WARNING per signing means the device has no `ota_enabled` override: run 7b.
 
 **9d. A photo is stored.** Let the box send one (or have firmware trigger it), then:
 
 ```bash
-ls -lt "$APP/data/canopy" | head -3
-journalctl -u agrisync-api --since '10 min ago' | grep 'POST /api/v1/photos'
+journalctl -u agrisync-api --since '10 min ago' | grep -E 'POST /api/v1/photos|photo (stored|already_here)|photo from'
+find "$APP/data/photos" -name '*.jpg' -mmin -15 | head -3
+docker exec mongo mongosh --quiet agrisync --eval 'printjson(db.photos.find({}, {device_id:1, name:1, bytes:1, captured_at:1}).sort({captured_at:-1}).limit(2).toArray())'
 ```
 
-What you should see: a `... 200` or `201` access line and a new `.jpg`. A 401 means the device key is not being accepted for photos. With Task 9 (`src/box/photos.py`), the file lands at `photos/sha256/<aa>/<sha>.jpg` instead, with the quota and exposure fields.
+What you should see, for a 1.7 box: an access line `201` (new photo) or `200` (the same bytes were already here), a log line `photo stored: <sha256> (N bytes) from <D>`, a file at `photos/sha256/<aa>/<sha>.jpg` under `PHOTO_STORE_ROOT` (by default `$APP/data/photos/...`, not `canopy/`), and a `photos` document whose `_id` is the sha256. The `find` path changes if you set `PHOTO_STORE_ROOT`. A `401` means the device key is not being accepted for photos (look at the `rejected` line, as in 9a). Other refusals, with the reply's error: `400 bad filename`, `400 not a jpeg` (the bytes also go to `quarantine`), `413 too large` (over 1,000,000 bytes), `507 photo quota full` (`PHOTO_QUOTA_GB`), `500 storage` (the folder is not writable by the service user). A 1.x box with no `protocol: "1.7"` document still stores into `PHOTO_DIR` as before.
 
 **9e. No authentication failures.**
 
@@ -519,46 +523,83 @@ The full bench test (faults, 7-day soak) is Gate A (`verification/2.0/GATE-A.md`
 
 ---
 
-## 10. Emergency OTA procedure (lands with Tasks 6 and 7)
+## 10. Emergency OTA procedure
 
-Only for a fault that makes the box unusable in the field. The season image stays pinned and OTA stays off otherwise. Needs `scripts/settings.py` (Task 6) and `scripts/release.py` (Task 7). Release signing happens on the Mac (`sign_release.py`, with the key in `~/.agrisync/`, never in the repo), and the signed folder is copied to the Pi's `data/firmware/<sha256>/`.
+Only for a fault that makes the box unusable in the field. The season image stays pinned and OTA stays off otherwise. It needs `scripts/settings.py` and `scripts/release.py`, which are in your commit (check at the top of this sheet).
 
-The order matters: the global switch first, then the per-device one, and back out in the reverse order.
+**10a. Getting a signed release onto the Pi.** Signing is done on the **Mac only**, with the OTA private key from `~/agrisync-keys/` (`release_k1.pem` or `release_k2.pem`; never in the repo: `sign_release.py` refuses a key inside the repo). The image must be built **without secrets** (the device secret empty), be an ESP32 app image, and fit the update slot; both signing and publishing refuse it otherwise.
+
+```bash
+# on the Mac, in the repo
+python3 scripts/sign_release.py --image <firmware.bin> --elf <firmware.elf> --fw <version, e.g. 1.7.1> \
+  --min <lowest version allowed to take it> --seq <release seq> --expires-days <days> \
+  --key ~/agrisync-keys/release_k1.pem --out ~/release-<version>/
+```
+
+`--key-id k1|k2` is optional (default `k1`; it must name the key you pass: `release_k1.pem` is `k1`, `release_k2.pem` is `k2`). `--out` must not exist or must be empty. What you should see: `signed <version>: sha256 <16 hex>... -> <folder>`; the folder holds `image.bin`, `manifest.kv`, `manifest.sig`, `firmware.elf` and `release.json`. Copy the whole folder to a **scratch folder** on the Pi (`scp -r`), then on the Pi:
 
 ```bash
 cd "$APP"
-# 1. Global switch on. Edit .env (OTA_ENABLED=1), then:
-sudo systemctl restart agrisync-api
-# 2. Per-device switch on
-$PY -m scripts.settings --device $D set ota_enabled=1 --why "emergency: <reason>"
-# 3. Wait until settings_seq == settings_applied (repeat every few minutes)
-$PY -m scripts.box_status --device $D | grep settings
-# 3b. Before staging: list open alerts. An open P1 on the box blocks every offer to it (the API logs one INFO line an hour when that is the only gate closed)
-$PY -m scripts.release alerts --device $D
-# 4. Stage the fixed release for the field
-$PY -m scripts.release stage <release sha> field
-# 5. Watch: the box's ota state must reach ok:<version>
+$PY -m scripts.publish_firmware --release <scratch folder>
+ls "${FIRMWARE_DIR:-$APP/data/firmware}"
 $PY -m scripts.release list
+```
+
+What you should see: `installed <version> (sha256 <16 hex>...) at stage bench: move it on with scripts/release.py stage`; a folder named with the full 64-character sha256; and a `list` line `<12-hex sha>  <version>  bench  k1`. **The release lands at stage `bench`, which is never offered.** `publish_firmware.py --release` exits 1 with `refused: ...` if that release (same sha256) is already in the store: its stage, pin and history are never replaced. To change anything, sign a new build. Do this ahead of time, not during the emergency. All `release.py` commands below that take a sha need the **full 64-character** one (the folder name): `export REL=<that sha256>`.
+
+**10b. The procedure.** The order matters: global switch first, then the per-device one, and back out in the reverse order. Run it from `$APP`.
+
+```bash
+cd "$APP"
+# 1. Global switch on: edit .env so it says OTA_ENABLED=1, then restart
+sudo systemctl restart agrisync-api
+# 2. List open alerts on the box (an open P1 blocks every offer; see below, resolve only after judging)
+$PY -m scripts.release alerts --device $D
+# 3. Per-device switch on
+$PY -m scripts.settings --device $D set ota_enabled=1 --why "emergency: <reason>"
+# 4. Wait until applied seq equals signed seq (repeat every few minutes; the box must send a batch)
+$PY -m scripts.settings --device $D show
+# 5. Stage the release for the field
+$PY -m scripts.release stage $REL field --why "emergency: <reason>"
+# 6. Watch for the box to report ok:<version>
+docker exec mongo mongosh --quiet agrisync --eval 'printjson(db.readings.find({device_id:"'"$D"'"},{seq:1,firmware:1,ota_state:1}).sort({seq:-1}).limit(3).toArray())'
 journalctl -u agrisync-api -f
-# 6. Per-device switch off
+# 7. Per-device switch off
 $PY -m scripts.settings --device $D set ota_enabled=0 --why "emergency over"
-# 7. The last step of this procedure: global switch off. Edit .env (OTA_ENABLED=0), then:
+# 8. The last step: global switch off. Edit .env back to OTA_ENABLED=0, then restart
 sudo systemctl restart agrisync-api
 ```
 
-Offers happen only between 09:00 and 16:00 IST with the battery at 12.4 V or more, with the box reporting power state 0 and a signal of -93 dBm or better, so do not expect one at night. What you should see: `ok:<version>` after the box reboots into the new image. If it reports `fail:sig`, `fail:sha` or `rolled_back`, the release is halted automatically: do not stage it again, tell the coordinator. The emergency is not over until the last step of this procedure is done.
+What you should see: in step 4, `show` prints `ota_enabled override: 1 (set)`, `global OTA_ENABLED: 1`, no `pending new seq` line, `signed seq` equal to `applied seq`, and a `values:` line containing `ota_enabled=1`. The `stage` command prints `<version> -> field` (it does not print a bench-skipped note on screen; the history records `bench skipped: no twin` when there is no twin device, which is expected). In step 6, `ota_state` on the newest readings reaches `ok:<version>` and `firmware` shows the new version after the box reboots into the new image; the unstaged `release list` does not show box state. If the box reports `fail:sig`, `fail:sha` or `rolled_back`, the server halts the release by itself (`release list` shows stage `halted`, and `release alerts` shows a P1): do not stage it again, tell the coordinator. The emergency is not over until step 8 is done.
 
-**An open P1 blocks offers.** If step 3b lists a P1 for the box, read it (`reason` says what halted what). If you judge it a false trip or already dealt with, close it, saying why, and then stage:
+**Why no offer appears.** The offer rides on the reply to a batch, and every condition must hold at that moment; otherwise there is simply no offer and nothing is logged (except the P1 line below). Check these before you suspect the code:
+- It is between **09:00 and 16:00 IST**.
+- The reading the box just sent says: battery **12.4 V or more**, power state **0**, signal **-93 dBm or better** (the Pi's `OTA_MIN_RSSI_DBM` can change that threshold), and it was **sampled within the last hour** (`sampled_at`). A box flushing a backlog of old readings gets no offer until a fresh one arrives.
+- The box has not just installed an OTA (24 hours quiet after a `reset: ota` reading).
+- The release is at stage `canary` or `field`, has not expired (`--expires-days` at signing), is newer than the firmware the box runs, and the box's firmware is not below the release's `--min`.
+- The kill switch is off, and `OTA_ENABLED=1` is in the **running** API's environment (a changed `.env` needs the restart).
+- The box's latest signed settings say `ota_enabled=1` and the device override is not 0 (step 4).
+- No open **P1** alert for the box.
+
+Do not hold a box to a time you cannot meet: if it is night, wait for 09:00.
+
+**An open P1 blocks offers.** If step 2 lists a P1 for the box, read it (`reason` says what halted what). The API logs one INFO line an hour, `an open P1 alert is the only gate holding back an offer`, when that is the only gate that is closed. If you judge it a false trip or already dealt with, close it, saying why, and then go on with step 3:
 
 ```bash
 $PY -m scripts.release resolve --device $D [--kind <kind>] --why "judged: <reason>"
 ```
 
-A halt that fires again reopens the P1. Do not resolve a P1 you have not read.
-
-**Publishing refuses an existing release.** `publish_firmware.py --release` exits 1 if the release (same sha256) is already in the store: its stage, pin and history are never replaced. To change anything, sign a new build.
+`resolve` prints `resolved N alert(s) for <D>` and closes the open P1 and P2 alerts for that box (all of them, unless you pass `--kind`). A halt that fires again reopens the P1. Do not resolve a P1 you have not read.
 
 **Bench reflash warning.** Cable-flashing an older image onto the box within 72 hours of an OTA install looks like a firmware regression to the server and may halt that release, unless the reset reason is `poweron`. Power-cycle the box after a bench reflash, and check `release alerts` afterwards.
+
+**Offer to one box, once (`force-offer`).** For a box that the settings gate holds back:
+
+```bash
+$PY -m scripts.release force-offer $REL --device $D --once
+```
+
+It skips only the settings `ota_enabled` gate and the 24 hour install gate, for one offer to that box within one hour. `OTA_ENABLED=1` in `.env`, the kill switch, the window, battery, power, signal, fresh-reading and open-P1 gates all still apply, and the release must be at `canary` or `field`. It is not a way around the order above.
 
 **Kill switch (stops all offers at once):**
 
@@ -567,13 +608,9 @@ $PY -m scripts.release kill
 $PY -m scripts.release unkill    # to allow offers again later
 ```
 
-**Roll back to the previous image** (stage the previous release again; `stage` can move any release, including the pinned season image, back to `field`):
+`kill` prints `kill switch ON: N box settings set to ota_enabled=0`: it also writes `ota_enabled=0` into **every** 1.7 box's settings. `unkill` clears only the flag; the boxes stay at 0 until you run `settings set ota_enabled=1` again, so after a kill, run `unkill` before step 3 of the procedure. `release.py pin <sha>` / `unpin <sha>` mark the season image: a pinned release is never deleted and cannot be retired until unpinned.
 
-```bash
-$PY -m scripts.release stage <previous release sha> field
-```
-
-Then wait for `ok:<previous version>` and finish with steps 6 and 7 above.
+**Undoing a bad update.** OTA only ever offers a version **higher** than the one the box runs, so staging an older release back to `field` produces no offer. To undo an update, rebuild the previous code under a higher version number, sign it as a new release (10a), and take it through 10b. Meanwhile, `kill` stops further offers.
 
 ---
 
@@ -605,12 +642,13 @@ or, if it existed before:
 docker exec mongo mongosh --quiet agrisync --eval 'printjson(db.devices.updateOne({_id: "'"$D"'"}, {$set: {protocol: "<old value>"}, $unset: {key_id: "", key_epoch: "", seq_base: ""}}))'
 ```
 
-**11c. The indexes** from step 4b are harmless to leave. Drop them only if the coordinator asks:
+**11c. The indexes** from step 4b are harmless to leave, as are the other things the new code added: extra fields on the device document (`ota_enabled`, `settings_*`), the collections `settings_log`, `photos`, `box_alerts`, `ota_control`, `ota_attempts`, the `data/photos` and `data/firmware` folders and the new `.env` lines. Leave them all. Drop the indexes only if the coordinator asks:
 
 ```bash
 docker exec mongo mongosh --quiet agrisync --eval '
   db.readings.dropIndex("device_id_1_seq_1"); db.quarantine.dropIndex("device_id_1_seq_1");
-  db.lost.dropIndex("device_id_1_from_1_through_1"); db.box_alerts.dropIndex("device_id_1_kind_1_day_1_seq_1")'
+  db.lost.dropIndex("device_id_1_from_1_through_1"); db.box_alerts.dropIndex("device_id_1_kind_1_day_1_seq_1");
+  db.photos.dropIndex("captured_at_-1"); db.photos.dropIndex("bytes_1")'
 ```
 
 **11d. Restart and check** as in step 8:
@@ -631,7 +669,7 @@ LATEST=$(ls -t ~/agrisync-backups/agrisync-*.archive.gz | head -1)
 docker exec -i mongo mongorestore --archive --gzip --drop < "$LATEST"
 ```
 
-Then go to step 12. If you also need the old code from the tarball (for example `git` is damaged), extract it beside the folder and compare before replacing anything:
+`--drop` replaces only the collections that are in the dump, so `settings_log`, `photos` and `ota_*` made after the dump survive. If you will re-register a 1.7 device afterwards, ask the coordinator first whether to clear its old `settings_log` entries: the restored device document has lost its `settings_seq`, and a leftover entry for seq 1 would be offered to the box in place of a fresh one. Then go to step 12. If you also need the old code from the tarball (for example `git` is damaged), extract it beside the folder and compare before replacing anything:
 
 ```bash
 mkdir -p ~/agrisync-restore && tar -xzf ~/agrisync-code-<stamp>.tar.gz -C ~/agrisync-restore
