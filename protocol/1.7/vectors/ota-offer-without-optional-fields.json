@@ -2,7 +2,7 @@
   "id": "ota-offer-without-optional-fields",
   "kind": "http",
   "description": "q_unacked and ota_state are optional: absent, still offered",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

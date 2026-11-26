@@ -2,7 +2,7 @@
   "id": "ota-probation-no-trip-on-ota-or-software-reset",
   "kind": "http",
   "description": "A reset reason of ota or software never trips probation: the release stays live",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

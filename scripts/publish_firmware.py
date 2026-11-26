@@ -3,6 +3,7 @@
     python3 scripts/publish_firmware.py firmware.bin --version 1.6.1
     python3 scripts/publish_firmware.py --withdraw
     python3 scripts/publish_firmware.py --status
+    python3 scripts/publish_firmware.py --release release/     (1.7: a signed release folder)
 
 Then set OTA_ENABLED=1 in .env and restart agrisync-api. The next reply to a
 reading from the box carries the offer, signed; the box downloads the image
@@ -97,6 +98,7 @@ def main(argv=None):
     ap.add_argument("--version")
     ap.add_argument("--withdraw", action="store_true", help="stop offering any image")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--release", type=Path, help="install a folder made by scripts/sign_release.py (1.7 box)")
     args = ap.parse_args(argv)
     out_dir = device_link.firmware_dir()
 
@@ -108,6 +110,12 @@ def main(argv=None):
     if args.withdraw:
         (out_dir / "manifest.json").unlink(missing_ok=True)
         print("withdrawn: the box will not be offered an update")
+        return 0
+    if args.release:
+        from src.box import ota
+        rel = ota.install_release(args.release, by="publish_firmware", now=datetime.now(timezone.utc))
+        print(f"installed {rel['fw']} (sha256 {rel['sha256'][:16]}...) at stage {rel['stage']}: "
+              f"move it on with scripts/release.py stage")
         return 0
     if not args.image or not args.version:
         ap.error("give the image and --version, or --withdraw, or --status")

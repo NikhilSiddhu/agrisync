@@ -2,7 +2,7 @@
   "id": "ota-no-offer-low-battery",
   "kind": "http",
   "description": "12.3 V is under the 12.4 V floor",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

@@ -2,7 +2,7 @@
   "id": "ota-probation-trips-on-unknown-reset",
   "kind": "http",
   "description": "Probation trips on an unknown reset value (also flagged reset:enum): the release is halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

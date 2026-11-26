@@ -19,11 +19,14 @@ contains the device secret. Over plain HTTP anyone on the path can read what
 is downloaded; that must never include the key.
 """
 import base64
+from datetime import datetime, timezone
 
 from flask import Blueprint, Response, jsonify, request
 
 from src import device_link
+from src.box import ota
 from src.box.auth import require_box_get
+from src.db import get_db
 
 bp = Blueprint("firmware", __name__, url_prefix="/api/v1/firmware")
 
@@ -35,6 +38,12 @@ MAX_CHUNK = 3072
 @bp.get("/manifest")
 @require_box_get
 def get_manifest():
+    device = request.args.get("device")
+    if device:                      # 1.7: only the release on offer to this box (already HMAC-checked)
+        rel = ota.offered_for_download(get_db(), device, datetime.now(timezone.utc))
+        if rel is None:
+            return jsonify({"error": "nothing is on offer"}), 404
+        return jsonify({"version": rel["fw"], "size": rel["size"], "sha256": rel["sha256"]})
     m = device_link.manifest()
     if not m:
         return jsonify({"error": "no firmware published"}), 404
@@ -50,7 +59,12 @@ def get_chunk():
         length = int(request.args.get("len", "0"))
     except ValueError:
         return jsonify({"error": "off and len must be whole numbers"}), 400
-    path = device_link.firmware_path(version)
+    device = request.args.get("device")
+    if device:                      # 1.7: the bytes of the release on offer to this box, as stored
+        rel = ota.offered_for_download(get_db(), device, datetime.now(timezone.utc), version)
+        path = rel["image"] if rel else None
+    else:
+        path = device_link.firmware_path(version)
     if path is None:
         return jsonify({"error": "that version is not on offer"}), 404
     size = path.stat().st_size

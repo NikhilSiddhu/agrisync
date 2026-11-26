@@ -2,7 +2,7 @@
   "id": "ota-state-fail-sha",
   "kind": "http",
   "description": "fail:sha:1.7.1 means the image or manifest is bad: the release is halted at once, no offer",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

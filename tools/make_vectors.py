@@ -48,7 +48,7 @@ README = ("TEST ONLY — never provisioned to a real box.\n\n"
 TASKS = {"kv": None, "sign": None, "legacy": None,
          "auth": 3, "ingest": 4, "ack": 5, "settings": 6, "ota": 7, "crash": 8, "photo": 9}
 # Tasks that have landed: their vectors stop being xfail. A task owner adds its number.
-DONE_TASKS = {3, 4, 5}
+DONE_TASKS = {3, 4, 5, 7}
 # Vectors the current server satisfies as soon as Task 3 authenticates the request (the
 # old code already dedupes, or the thing asserted is simply absent). Each is marked with
 # the first task after which it passes, so no task meets a surprise XPASS. Checked by

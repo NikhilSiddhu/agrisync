@@ -2,7 +2,7 @@
   "id": "ota-halts-when-firmware-unchanged-after-3-windows",
   "kind": "http",
   "description": "Offered in each of the last 3 daily windows and the box still runs 1.7.0: the install is not happening, so the release is halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

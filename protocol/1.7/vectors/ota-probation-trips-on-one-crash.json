@@ -2,7 +2,7 @@
   "id": "ota-probation-trips-on-one-crash",
   "kind": "http",
   "description": "Probation (72 h after the install) trips on any panic reset: the release is halted",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

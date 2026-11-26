@@ -2,7 +2,7 @@
   "id": "ota-probation-no-trip-on-brownout-with-low-battery",
   "kind": "http",
   "description": "Two brownouts at battery_v 11.8 (under 12.0 V) are a flat battery, not a bad release: the release stays live",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

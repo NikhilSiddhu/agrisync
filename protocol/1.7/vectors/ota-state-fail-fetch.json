@@ -2,7 +2,7 @@
   "id": "ota-state-fail-fetch",
   "kind": "http",
   "description": "fail:fetch:1.7.1 is an alert only: the offer stands",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

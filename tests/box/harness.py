@@ -6,6 +6,7 @@ frozen clock and the request replayer.
 """
 import datetime
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -153,10 +154,32 @@ def send(client, request):
         content_type=content_type, headers=headers)
 
 
-UNSUPPORTED = ("releases",)
+UNSUPPORTED = ()
 
 
-def check_response(resp, db, expect):
+def seed_releases(fw_dir, releases):
+    """Write each `state.releases` entry as a release folder (src/box/ota.py's layout): the image is served as
+    is, the manifest and its signature are the vector's own."""
+    import base64
+    for rel in releases:
+        folder = Path(fw_dir) / rel["sha256"]
+        folder.mkdir(parents=True)
+        (folder / "image.bin").write_bytes(base64.b64decode(rel["image_b64"]))
+        (folder / "manifest.kv").write_text(rel["manifest_body"])
+        (folder / "manifest.sig").write_text(rel["manifest_sig"])
+        (folder / "release.json").write_text(json.dumps({
+            "fw": rel["fw"], "fw_num": 0, "sha256": rel["sha256"], "stage": rel["stage"], "key": rel["key"],
+            "history": [{"stage": rel["stage"], "at": "seed", "by": "vector", "why": "seed"}]}))
+
+
+def stored_releases(fw_dir):
+    out = []
+    for path in sorted(Path(fw_dir).glob("*/release.json")):
+        out.append(json.loads(path.read_text()))
+    return out
+
+
+def check_response(resp, db, expect, fw_dir=None):
     """Return a list of human-readable mismatches (empty = pass)."""
     problems = []
     if resp.status_code != expect["status"]:
@@ -175,6 +198,9 @@ def check_response(resp, db, expect):
     for k, n in (expect.get("json_len") or {}).items():
         if not isinstance(body, dict) or not isinstance(body.get(k), list) or len(body[k]) != n:
             problems.append(f"json[{k!r}] length != {n}")
+    for exp in expect.get("releases", []):
+        if not any(subset(r, exp) for r in stored_releases(fw_dir or os.environ["FIRMWARE_DIR"])):
+            problems.append(f"releases: none matches {exp!r}")
     for coll, want in (expect.get("db") or {}).items():
         docs = list(db[coll].find({}))
         if "count" in want and len(docs) != want["count"]:

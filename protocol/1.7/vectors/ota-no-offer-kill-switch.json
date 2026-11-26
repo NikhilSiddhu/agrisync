@@ -2,7 +2,7 @@
   "id": "ota-no-offer-kill-switch",
   "kind": "http",
   "description": "OTA_ENABLED=0",
-  "task": 7,
+  "task": null,
   "spec": "design 8.4",
   "now": 1795586400,
   "device": "TEST-BOX-1",

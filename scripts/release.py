@@ -1,0 +1,76 @@
+"""Stage, halt, pin and force-offer OTA releases (design 8.4).
+
+    python3 scripts/release.py list
+    python3 scripts/release.py stage <sha> bench|canary|field|halted|retired
+    python3 scripts/release.py kill | unkill
+    python3 scripts/release.py pin <sha> | unpin <sha>
+    python3 scripts/release.py force-offer <sha> --device D --once
+
+`kill` stops every offer and writes ota_enabled=0 into each 1.7 box's settings. `pin` marks the season image:
+it is never deleted and cannot be retired until unpinned. `force-offer` skips only the settings ota_enabled gate
+and the 24 h install gate, for one offer to one box within an hour; the kill switch, window, battery, power,
+rssi and open-P1 gates still apply.
+"""
+import argparse
+import getpass
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv()
+
+from src.box import ota  # noqa: E402
+
+
+def main(argv=None, db=None, now=None, out=print):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    p = sub.add_parser("stage")
+    p.add_argument("sha")
+    p.add_argument("stage", choices=ota.STAGES)
+    p.add_argument("--why", default="release.py")
+    sub.add_parser("kill")
+    sub.add_parser("unkill")
+    for name in ("pin", "unpin"):
+        sub.add_parser(name).add_argument("sha")
+    p = sub.add_parser("force-offer")
+    p.add_argument("sha")
+    p.add_argument("--device", required=True)
+    p.add_argument("--once", action="store_true", required=True, help="required: a force-offer is always one offer")
+    args = ap.parse_args(argv)
+    now = now or datetime.now(timezone.utc)
+    by = getpass.getuser()
+    if db is None and args.cmd != "list" and args.cmd not in ("pin", "unpin"):
+        from src.db import get_db
+        db = get_db()
+    try:
+        if args.cmd == "list":
+            for r in ota.list_releases():
+                out(f"{r['sha256'][:12]}  {r['fw']:<8} {r['stage']:<8} {r['key']}{'  PINNED' if r.get('pinned') else ''}")
+        elif args.cmd == "stage":
+            r = ota.set_stage(args.sha, args.stage, by=by, why=args.why, now=now, db=db)
+            out(f"{r['fw']} -> {r['stage']}")
+        elif args.cmd == "kill":
+            out(f"kill switch ON: {ota.kill(db, by=by, now=now)} box settings set to ota_enabled=0")
+        elif args.cmd == "unkill":
+            ota.unkill(db, by=by, now=now)
+            out("kill switch cleared (box settings stay ota_enabled=0 until set back)")
+        elif args.cmd in ("pin", "unpin"):
+            r = ota.set_pinned(args.sha, args.cmd == "pin", by=by, now=now)
+            out(f"{r['fw']} {'pinned' if r['pinned'] else 'unpinned'}")
+        else:
+            ota.force_offer(db, args.sha, args.device, by=by, now=now)
+            out(f"one offer of {args.sha[:12]} to {args.device}, expires in 1 h")
+    except (ValueError, PermissionError) as exc:
+        print(f"release: refused: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
