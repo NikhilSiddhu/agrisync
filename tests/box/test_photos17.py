@@ -337,3 +337,102 @@ def test_a_1x_device_named_by_query_still_uses_the_legacy_path(web, tmp_path):
     client.application.config["PHOTO_DIR"] = str(tmp_path / "legacy")
     r = post(client, "?device=esp32-legacy-01&name=img_00062_000004.jpg", JPEG1, _legacy_secret())
     assert r.status_code == 201 and (tmp_path / "legacy" / "img_00062_000004.jpg").is_file()
+
+
+# ---------------------------------------------------------------- review fixes
+
+def _second_box(db):
+    db.devices.insert_one({"_id": "TEST-BOX-2", "protocol": "1.7", "status": "active", "key_epoch": 1,
+                           "key_id": "TEST-BOX-2"})
+
+
+@pytest.mark.parametrize("signer", [DEV, "TEST-BOX-2"])
+def test_two_different_17_ids_are_401_whichever_key_signs(web, tmp_path, signer):
+    client, db = web
+    _second_box(db)
+    client.application.config["PHOTO_STORE_ROOT"] = str(tmp_path / "root")
+    r = post(client, "?device=TEST-BOX-1&device_id=TEST-BOX-2&name=img_00062_000004.jpg", JPEG1, _key(signer))
+    assert r.status_code == 401 and db.photos.count_documents({}) == 0
+
+
+def test_b64_of_exactly_the_limit_is_accepted(web, tmp_path):
+    client, db = web
+    client.application.config["PHOTO_STORE_ROOT"] = str(tmp_path / "root")
+    exact = JPEG1 + b"\0" * (photos.MAX_BYTES - len(JPEG1))
+    assert len(exact) == 1_000_000
+    assert post(client, Q, base64.b64encode(exact), _key()).status_code == 201
+
+
+def test_oversize_with_a_bad_signature_is_413_not_401(web):
+    client, db = web
+    body = base64.b64encode(JPEG1 + b"\0" * photos.MAX_BYTES)
+    assert post(client, Q, body, b"wrong key").status_code == 413
+
+
+def test_content_length_exactly_at_the_limit_passes_the_guard(web, tmp_path):
+    client, db = web
+    client.application.config["PHOTO_STORE_ROOT"] = str(tmp_path / "root")
+    body = b"\xff\xd8\xff" + b"\0" * (photos.b64_len(photos.MAX_BYTES) - 3)
+    assert len(body) == photos.b64_len(photos.MAX_BYTES)
+    assert post(client, Q, body, _key()).status_code == 400            # past the guard: not base64
+    assert post(client, Q, body + b"0", _key()).status_code == 413
+
+
+def test_chunked_body_without_content_length_is_413_before_auth(web):
+    import io
+    client, db = web
+    r = client.post("/api/v1/photos" + Q, input_stream=io.BytesIO(b"x"), headers={
+        "Transfer-Encoding": "chunked", "X-Sig": _sig(b"wrong key", b"x")})
+    assert r.status_code == 413
+
+
+def test_quota_exactly_full_is_accepted_and_one_byte_over_is_507(db, tmp_path):
+    photos.store(db, tmp_path, DEV, JPEG1, "img_00062_000004.jpg", META, NOW, quota_bytes=len(JPEG1) + len(JPEG2))
+    assert photos.store(db, tmp_path, DEV, JPEG2, "img_00062_000005.jpg", META, NOW,
+                        quota_bytes=len(JPEG1) + len(JPEG2))[0] == "stored"
+    third = JPEG1 + b"\0"
+    with pytest.raises(photos.Rejected) as err:
+        photos.store(db, tmp_path, DEV, third, "img_00062_000006.jpg", META, NOW,
+                     quota_bytes=len(JPEG1) + len(JPEG2) + len(third) - 1)
+    assert err.value.status == 507
+
+
+@pytest.fixture
+def viewer(web, tmp_path, monkeypatch):
+    client, db = web
+    from src.api import photos as gallery
+    monkeypatch.setattr(gallery, "_viewer", lambda: "a@example.com")
+    monkeypatch.setattr(gallery.visitors, "is_granted", lambda e: True)
+    root = tmp_path / "root"
+    client.application.config["PHOTO_STORE_ROOT"] = str(root)
+    photos.store(db, root, DEV, JPEG1, "img_00062_000004.jpg", META, NOW)
+    return client
+
+
+def test_image_route_serves_a_sha(viewer):
+    r = viewer.get(f"/photos/img/{SHA1}")
+    assert r.status_code == 200 and r.data == JPEG1
+
+
+@pytest.mark.parametrize("bad", [SHA1.upper(), SHA1[:63], SHA1 + "%0a"])
+def test_image_route_refuses_malformed_shas(viewer, bad):
+    assert viewer.get(f"/photos/img/{bad}").status_code in (400, 404)
+
+
+def test_download_takes_a_sha_and_refuses_a_newline_sha(viewer):
+    r = viewer.post("/photos/download", data={"name": SHA1})
+    assert r.status_code == 200 and r.mimetype == "application/zip"
+    assert viewer.post("/photos/download", data={"name": SHA1 + "\n"}).status_code == 404
+
+
+def test_gallery_survives_a_doc_without_captured_at(web, tmp_path):
+    client, db = web
+    db.photos.insert_one({"_id": SHA1, "name": "x.jpg", "bytes": 5, "received_at": NOW})
+    with client.application.app_context():
+        from src.api import photos as gallery
+        assert [p["name"] for p in gallery.list_photos()] == [SHA1]
+
+
+def test_photos_bytes_index_is_declared():
+    from src import db as db_module
+    assert ("photos", ("bytes",)) in {(c, tuple(k for k, _ in keys)) for c, keys, _ in db_module.BOX_INDEXES}

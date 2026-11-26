@@ -182,6 +182,8 @@ def _box_post(identity_of, legacy_auth):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             identity = identity_of()
+            if identity is AMBIGUOUS:
+                return _reject(None, "ambiguous device")
             if identity is LEGACY:
                 return legacy(*args, **kwargs)
             if identity is None:
@@ -210,11 +212,15 @@ def require_box_post(fn):
     return _box_post(lambda: _post_identity(request.get_data()), hmac_auth.require_device_auth)(fn)
 
 
+AMBIGUOUS = object()
+
+
 def photo_device_id():
     """The device a photo request names: `device` or `device_id`, in the query or a form field.
 
     A 1.7 device named anywhere must prove itself with its own key, so it wins over any other name
-    (and the route stores under the id that was verified). None when nothing is named."""
+    (and the route stores under the id that was verified). AMBIGUOUS when several ids are named and one is
+    1.7; None when nothing is named."""
     request.get_data()                       # cache the body first, so reading the form does not consume it
     named = []
     for source in (request.args, request.form):
@@ -222,11 +228,16 @@ def photo_device_id():
             value = source.get(field)
             if value and value not in named:
                 named.append(value)
-    return next((i for i in named if devices.protocol_of(i) == "1.7"), named[0] if named else None)
+    boxes = [i for i in named if devices.protocol_of(i) == "1.7"]
+    if boxes and len(named) > 1:
+        return AMBIGUOUS                     # a 1.7 id beside any other id: no way to know whose key to ask for
+    return boxes[0] if boxes else (named[0] if named else None)
 
 
 def _photo_identity():
     device_id = photo_device_id()
+    if device_id is AMBIGUOUS:
+        return AMBIGUOUS
     return (device_id, None) if device_id else LEGACY      # a photo has no tq: no window
 
 

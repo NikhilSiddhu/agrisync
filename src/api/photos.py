@@ -111,7 +111,7 @@ def _legacy_photos():
     for p in d.iterdir():
         if not p.is_file() or p.suffix.lower() not in ALLOWED_EXT:
             continue
-        if not SAFE_NAME.match(p.name):
+        if not SAFE_NAME.fullmatch(p.name):
             continue
         st = p.stat()
         found.append({
@@ -134,7 +134,7 @@ def _box_photos(limit):
         return []
     found = []
     for doc in docs:
-        when = _aware(doc["captured_at"])
+        when = _aware(doc.get("captured_at") or doc.get("received_at") or datetime.now(timezone.utc))
         found.append({
             "name": doc["_id"],
             "label": doc.get("name") or doc["_id"],
@@ -169,10 +169,10 @@ def list_photos(limit: int = MAX_LISTED):
 def _photo_file(name: str):
     """The file a gallery name stands for, or None. A sha256 resolves inside the store, a filename
     inside the legacy folder; nothing else is ever joined to a path."""
-    if SHA_NAME.match(name):
+    if SHA_NAME.fullmatch(name):
         path = box_photos.path_for(store_root(), name)
         return path if path.is_file() else None
-    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+    if not SAFE_NAME.fullmatch(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
         return None
     d = photo_dir()
     try:
@@ -301,7 +301,7 @@ def download_all():
     files = sorted(
         [(p, p.name) for p in d.iterdir()
          if p.is_file() and p.suffix.lower() in ALLOWED_EXT
-         and SAFE_NAME.match(p.name)],
+         and SAFE_NAME.fullmatch(p.name)],
         key=lambda f: f[1],
     ) if d.is_dir() else []
     for doc in get_db().photos.find({}, {"_id": 1}).sort("captured_at", -1).limit(MAX_ZIP_FILES + 1):
@@ -354,7 +354,7 @@ def download_selected():
     for name in names:
         target = _photo_file(name)
         if target is not None:
-            picked.append((target, f"{name}.jpg" if SHA_NAME.match(name) else name))
+            picked.append((target, f"{name}.jpg" if SHA_NAME.fullmatch(name) else name))
 
     if not picked:
         return jsonify({"error": "nothing to download"}), 404
@@ -393,7 +393,7 @@ def delete():
     removed, skipped = 0, 0
 
     for name in names:
-        if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+        if not SAFE_NAME.fullmatch(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
             skipped += 1
             continue
         target = d / name
@@ -427,6 +427,8 @@ def _size_guard(fn):
             limit = box_photos.b64_len(limit)
         if request.content_length is not None and request.content_length > limit:
             return jsonify({"error": "too large"}), 413
+        if request.content_length is None and "chunked" in request.headers.get("Transfer-Encoding", "").lower():
+            return jsonify({"error": "too large"}), 413          # no length to check: not the camera's way
         request.max_content_length = limit
         return fn(*args, **kwargs)
     return wrapper
@@ -470,7 +472,7 @@ def _upload17(device_id: str):
         if data is None:
             return jsonify({"error": "bad base64"}), 400
     name = (request.args.get("name") or "").strip()
-    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+    if not SAFE_NAME.fullmatch(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
         return jsonify({"error": "bad filename"}), 400
 
     try:
@@ -511,7 +513,7 @@ def _upload_legacy():
     # and the signature has it. The header form is kept for curl testing.
     name = (request.args.get("name")
             or request.headers.get("X-Filename") or "").strip()
-    if not SAFE_NAME.match(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
+    if not SAFE_NAME.fullmatch(name) or Path(name).suffix.lower() not in ALLOWED_EXT:
         return jsonify({"error": "bad filename"}), 400
 
     d = photo_dir()

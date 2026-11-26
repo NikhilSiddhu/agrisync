@@ -20,6 +20,7 @@ BOX_INDEXES = [
      {"unique": True, "partialFilterExpression": _INT_SEQ}),
     ("lost", [("device_id", ASCENDING), ("from", ASCENDING), ("through", ASCENDING)], {"unique": True}),
     ("photos", [("captured_at", DESCENDING)], {}),
+    ("photos", [("bytes", ASCENDING)], {}),        # the quota $sum is answered from the index
     ("box_alerts", [("device_id", ASCENDING), ("kind", ASCENDING), ("day", ASCENDING), ("seq", ASCENDING)], {}),
 ]
 
