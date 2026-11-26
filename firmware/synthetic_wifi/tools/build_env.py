@@ -9,8 +9,11 @@ firmware version, device id, cellular host and bench image settings, from the en
                    BENCH_CELL_HOST="<host>"; otherwise CELL_HOST="ingest.agrisync.tech"
 
 What each env ($PIOENV) honours:
-  esp32dev, bench_fs_selftest and any other env: the field. BENCH_FAULT must be unset, empty or
-      none and BENCH_CELL_HOST unset, empty or none, or the build stops.
+  esp32dev and any other env: the field. BENCH_FAULT must be unset, empty or none and
+      BENCH_CELL_HOST unset, empty or none, or the build stops.
+  bench_fs_selftest (the field build plus the B16 LittleFS self-test, TEST keys): as the field for
+      BENCH_FAULT / BENCH_CELL_HOST, but BENCH_IMAGE is always defined, so its banner marks it and
+      sign_release.py refuses it.
   bench_wifi: BENCH_FAULT optional; BENCH_CELL_HOST refused (WiFi does not use the cellular host).
   cell_bench (cellular bench image): BENCH_FAULT and BENCH_CELL_HOST optional, and BENCH_IMAGE
       is always defined, so the image says it is a bench image even with neither.
@@ -49,7 +52,7 @@ FIELD_CELL_HOST = "ingest.agrisync.tech"
 FAULTS = ("none", "ctor_abort", "setup_hang", "bad_host", "bad_chunk")
 FAULT_ENVS = ("bench_wifi", "cell_bench")   # the only envs that honour BENCH_FAULT
 HOST_ENVS = ("cell_bench",)                 # the only env that honours BENCH_CELL_HOST
-IMAGE_ENVS = ("cell_bench",)                # always define BENCH_IMAGE
+IMAGE_ENVS = ("cell_bench", "bench_fs_selftest")   # always define BENCH_IMAGE (cellular TEST-key images)
 VERSION_RE = re.compile(r"1\.7\.[0-9]{1,3}")
 DEVICE_RE = re.compile(r"[A-Za-z0-9-]{1,32}")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"

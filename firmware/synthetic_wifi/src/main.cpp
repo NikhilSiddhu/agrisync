@@ -54,6 +54,7 @@
 #include "trial.h"
 #include "ota.h"
 #include "ota_glue.h"
+#include "keys_pub.h"   // AGRISYNC_KEYS_TEST, for the #error below
 
 #ifndef PROV_SEQ0
 #error "PROV_SEQ0 is required (no default): export PROV_SEQ0=<next_seq from box_status.py> before pio run"
@@ -96,16 +97,25 @@ static_assert((PROV_SEQ0 + 0) >= 1, "PROV_SEQ0 must be set to the Pi's next_seq 
      !defined(BENCH_IMAGE)
 #error "a cellular bench fault or bench host is for -e cell_bench only (its bench image banner)"
 #endif
+// A cellular image built with the TEST keys must be a bench image (BENCH_IMAGE: banner, `?` line,
+// sign_release.py refuses it). build_env.py stops such a field build first; this is the backstop.
+#if TRANSPORT == 2 && defined(AGRISYNC_KEYS_TEST) && !defined(BENCH_IMAGE)
+#error "the TEST keys (keys_pub.h) are for bench images only: make the field header (INSTALL.md 19.3-19.5)"
+#endif
 #if !defined(FIRMWARE_VERSION) || !defined(DEVICE_ID) || !defined(CELL_HOST)
 #error "FIRMWARE_VERSION, DEVICE_ID and CELL_HOST come from tools/build_env.py (extra_scripts): it did not run"
 #endif
 #if defined(BENCH_FAULT_NAME)
 #define BENCH_FAULT_BANNER "*** BENCH FAULT " BENCH_FAULT_NAME ": bench test image, never for the field ***"
 #endif
-// env cell_bench (build_env.py): always BENCH_IMAGE; BENCH_CELL_HOST (also CELL_HOST) when a bench
-// host is named. Both say so in the boot banner and in `?`, as the faults do.
+// envs cell_bench and bench_fs_selftest (build_env.py): always BENCH_IMAGE; BENCH_CELL_HOST (also
+// CELL_HOST) when a bench host is named. Both say so in the boot banner and in `?`, as the faults do.
 #if defined(BENCH_IMAGE)
+#if defined(BENCH_FS_SELFTEST)
+#define BENCH_IMAGE_BANNER "*** BENCH IMAGE bench_fs_selftest: bench test image, never for the field ***"
+#else
 #define BENCH_IMAGE_BANNER "*** BENCH IMAGE cell_bench: bench test image, never for the field ***"
+#endif
 #endif
 #if defined(BENCH_CELL_HOST)
 #define BENCH_CELL_HOST_BANNER "*** BENCH HOST " BENCH_CELL_HOST ": bench test image, never for the field ***"

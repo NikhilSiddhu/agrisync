@@ -5,7 +5,8 @@ The bench macros are BENCH_FAULT_*, BENCH_IMAGE* and BENCH_CELL_HOST* (from tool
 1. every .h / .cpp under src/ (recursively), comments stripped:
    a. every preprocessor conditional that mentions a bench macro is a positive guard, exactly
       #if defined(BENCH_X) or #ifdef BENCH_X: no #ifndef, no !, no || or && mixes, no #elif;
-      the exceptions are the two #error tests in main.cpp (WHITELIST, matched exactly);
+      the exceptions are the three #error tests in main.cpp (WHITELIST, matched exactly), and each
+      of them must be in main.cpp as `#if <it>` then `#error` (missing_errors);
    b. a conditional group opened by a bench conditional has no #else and no #elif (nesting is
       tracked, so an inner plain #if / #else inside a guard is fine); the one exception is main.cpp's
       LINK_HOST group (ELSE_OK: #if defined(BENCH_FAULT_BAD_HOST) ... #else, whose body is exactly
@@ -13,8 +14,8 @@ The bench macros are BENCH_FAULT_*, BENCH_IMAGE* and BENCH_CELL_HOST* (from tool
    c. every other use of a bench macro sits inside a positive guard;
    d. a name #defined inside a bench group (BENCH_FAULT_NAME, or any other) is a bench name too,
       across files, to a fixed point; a name the ELSE_OK #else also defines (LINK_HOST) is not.
-2. tools/build_env.py defines no bench macro for a field env (esp32dev, bench_fs_selftest, an
-   unknown or missing env), and CELL_HOST is the field host there.
+2. tools/build_env.py defines no bench macro for a field env (esp32dev, an unknown or missing env),
+   and CELL_HOST is the field host there (bench_fs_selftest is a bench image: TEST keys, BENCH_IMAGE).
 3. platformio.ini (non-comment lines) names no BENCH_FAULT / BENCH_IMAGE / BENCH_CELL_HOST, with no
    word boundary (so -DBENCH_FAULT_X is caught), and does not define CELL_HOST (build_env.py is its
    one source).
@@ -38,10 +39,11 @@ WHITELIST = ("(defined(BENCH_FAULT_CTOR_ABORT) + defined(BENCH_FAULT_SETUP_HANG)
              "+ defined(BENCH_FAULT_BAD_CHUNK)) > 1",
              "TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT) || defined(BENCH_FAULT_SETUP_HANG) || "
              "defined(BENCH_FAULT_BAD_HOST) || defined(BENCH_FAULT_BAD_CHUNK) || defined(BENCH_CELL_HOST)) && "
-             "!defined(BENCH_IMAGE)")
+             "!defined(BENCH_IMAGE)",
+             "TRANSPORT == 2 && defined(AGRISYNC_KEYS_TEST) && !defined(BENCH_IMAGE)")
 ELSE_OK = ("defined(BENCH_FAULT_BAD_HOST)", "#define LINK_HOST TRANSPORT_HOST")
 DEFINE = re.compile(r"\s*#\s*define\s+(\w+)")
-FIELD_ENVS = ("esp32dev", "bench_fs_selftest", "unknown_env", None)
+FIELD_ENVS = ("esp32dev", "unknown_env", None)
 
 
 def strip_comments(text):
@@ -172,6 +174,14 @@ def source_files(root):
                   + glob.glob(os.path.join(src, "**", "*.cpp"), recursive=True))
 
 
+def missing_errors(text, name="main.cpp"):
+    """Each WHITELIST condition must be in text as `#if <it>` directly followed by `#error`."""
+    code = [l for _, l in logical_lines(strip_comments(text)) if l.strip()]
+    have = {norm(m.group(2)) for i, l in enumerate(code[:-1]) for m in [DIRECTIVE.match(l)]
+            if m and m.group(1) == "if" and re.match(r"\s*#\s*error\b", code[i + 1])}
+    return ["%s has no `#if %s` / #error" % (name, w) for w in WHITELIST if w not in have]
+
+
 def ini_violations(text):
     lines = [l for l in text.split("\n") if not l.lstrip().startswith((";", "#"))]
     errs = ["platformio.ini names %s: %s" % (m.group(0), l.strip()) for l in lines for m in [INI_TOKEN.search(l)] if m]
@@ -206,6 +216,12 @@ def self_test():
           "     defined(BENCH_FAULT_BAD_CHUNK)) > 1\n#error \"x\"\n#endif\n"
     ok += '#if defined(BENCH_FAULT_A)\nputs("BENCH_FAULT_A in a string");\n#endif\n'
     assert violations(ok) == [], violations(ok)
+    assert missing_errors(ok) == [], missing_errors(ok)
+    req = "".join("#if " + w + "\n#error \"x\"\n#endif\n" for w in WHITELIST)
+    assert missing_errors(req) == []
+    for w in WHITELIST:   # each #error is required, not just allowed
+        assert missing_errors(req.replace("#if " + w + "\n#error", "#if " + w + "\nx();")), "missing: " + w
+    assert missing_errors(req.replace("defined(AGRISYNC_KEYS_TEST)", "defined(AGRISYNC_KEYS_FIELD)"))
     bads = {
         "plain use": "int x = BENCH_FAULT_A;\n",
         "use in a string": 'puts("BENCH_FAULT_A");\n',
@@ -227,6 +243,9 @@ def self_test():
         "nested: inner #ifndef inside a guard": "#if defined(BENCH_FAULT_A)\n#ifndef BENCH_FAULT_B\nhang();\n#endif\n#endif\n",
         "#else in the whitelisted group": "#if " + WHITELIST[0] + "\n#error \"x\"\n#else\nhang();\n#endif\n",
         "#else in the 4b whitelisted group": "#if " + WHITELIST[1] + "\n#error \"x\"\n#else\nhang();\n#endif\n",
+        "#else in the keys whitelisted group": "#if " + WHITELIST[2] + "\n#error \"x\"\n#else\nhang();\n#endif\n",
+        "keys whitelist is exact (TRANSPORT dropped)":
+            "#if defined(AGRISYNC_KEYS_TEST) && !defined(BENCH_IMAGE)\nhang();\n#endif\n",
         "4b whitelist is exact (BENCH_CELL_HOST dropped)":
             "#if TRANSPORT == 2 && (defined(BENCH_FAULT_CTOR_ABORT)) && !defined(BENCH_IMAGE)\nhang();\n#endif\n",
         "LINK_HOST #else body is exact": link.replace("TRANSPORT_HOST\n#endif", "TRANSPORT_HOST\nhang();\n#endif"),
@@ -280,6 +299,7 @@ def main():
             texts[os.path.relpath(path, ROOT)] = f.read()
     bad, derived = check_sources(texts)
     errs += bad
+    errs += missing_errors(texts[os.path.join("src", "main.cpp")])
     spec = importlib.util.spec_from_file_location("build_env", os.path.join(ROOT, "tools", "build_env.py"))
     be = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(be)

@@ -27,7 +27,8 @@ CTOR_ABORT = (b"*** BENCH FAULT ctor_abort: bench test image, never for the fiel
               b"*** BENCH IMAGE cell_bench: bench test image, never for the field ***\0ctor_abort\0")
 BAD_HOST = (b"*** BENCH FAULT bad_host: bench test image, never for the field ***\0"
             b"*** BENCH IMAGE cell_bench: bench test image, never for the field ***\0invalid.invalid\0")
-BENCH_MARKS = (b"\0*** BENCH IMAGE cell_bench ***\0", b"\0*** BENCH HOST bench.example.org ***\0",
+FS_SELFTEST = b"*** BENCH IMAGE bench_fs_selftest: bench test image, never for the field ***\0"
+BENCH_MARKS = (b"\0*** BENCH IMAGE cell_bench ***\0", b"\0" + FS_SELFTEST, b"\0*** BENCH HOST bench.example.org ***\0",
                b"\0*** BENCH FAULT x ***\0", b"\0bench test image\0", b"\0ctor_abort\0", b"\0setup_hang\0",
                b"\0bad_host\0", b"\0bad_chunk\0", b"[boot] BENCH FAULT setup_hang: hanging")
 
@@ -77,6 +78,14 @@ class Sign(unittest.TestCase):
             self.assertEqual((rc, signed), (1, False), m)
             self.assertIn("bench", err.lower(), m)
             self.assertIn(FLAG, err, m)
+
+    def test_fs_selftest_image_refused(self):
+        # bench_fs_selftest carries the TEST keys: its banner (main.cpp, BENCH_IMAGE) must stop the signing.
+        with open(os.path.join(os.path.dirname(HERE), "src", "main.cpp"), encoding="utf-8") as f:
+            self.assertIn('"%s"' % FS_SELFTEST[:-1].decode(), f.read())
+        rc, err, signed = self.sign(image("1.7.2", FS_SELFTEST), "1.7.2")
+        self.assertEqual((rc, signed), (1, False), err)
+        self.assertIn("BENCH IMAGE", err)
 
     def test_r6_images_refused_without_the_flag(self):
         for v, marks, fault in (("1.7.2", CTOR_ABORT, "ctor_abort"), ("1.7.3", BAD_HOST, "bad_host")):

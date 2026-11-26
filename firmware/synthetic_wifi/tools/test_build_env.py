@@ -5,6 +5,7 @@ import base64
 import hashlib
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 
@@ -18,7 +19,8 @@ def q(v):
     return '"%s"' % v
 
 
-FIELD = ("esp32dev", "bench_fs_selftest")
+FIELD = ("esp32dev",)
+NO_KNOBS = FIELD + ("bench_fs_selftest",)   # take neither BENCH_FAULT nor BENCH_CELL_HOST
 ROOT = os.path.dirname(HERE)
 PROTOCOL_DIR = os.environ.get("PROTOCOL_DIR", "/Users/nikhilsiddhu/Project/worktrees/rootstock-2/protocol/1.7")
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
@@ -73,6 +75,21 @@ class FieldProject:
 HOST_DEF = ("CELL_HOST", '"ingest.agrisync.tech"')
 
 
+def ini_transports():
+    """{env: TRANSPORT} from platformio.ini, following extends."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";",))
+    cp.read(os.path.join(ROOT, "platformio.ini"))
+
+    def tr(sec):
+        m = re.search(r"-DTRANSPORT=(\d+)", cp.get(sec, "build_flags", fallback=""))
+        if m:
+            return m.group(1)
+        ext = cp.get(sec, "extends", fallback="").strip()
+        return tr(ext if ext.startswith("env:") or ext == "common" else "env:" + ext) if ext else None
+    return {s[4:]: tr(s) for s in cp.sections() if s.startswith("env:")}
+
+
 class FakeEnv:
     def __init__(self, pioenv="esp32dev", project_dir=ROOT):
         self.cppdefines = []
@@ -99,7 +116,7 @@ class Resolve(unittest.TestCase):
                                                       "host": None, "image": False})
 
     def test_empty_values_take_defaults(self):
-        for e in FIELD + ("bench_wifi", "cell_bench"):
+        for e in NO_KNOBS + ("bench_wifi", "cell_bench"):
             self.assertEqual(be.resolve({"FW_VERSION": "", "BENCH_FAULT": "", "DEVICE_ID": "", "BENCH_CELL_HOST": ""}, e),
                              be.resolve({}, e))
 
@@ -129,7 +146,7 @@ class Resolve(unittest.TestCase):
 
     def test_field_envs_refuse_any_fault(self):
         # esp32dev, bench_fs_selftest, an unknown env and no env at all: a field build.
-        for e in FIELD + ("some_new_env", "", None):
+        for e in NO_KNOBS + ("some_new_env", "", None):
             for f in be.FAULTS[1:] + ("boom", "NONE"):
                 with self.assertRaises(be.BuildEnvError, msg=(e, f)) as cm:
                     be.resolve({"BENCH_FAULT": f}, e)
@@ -139,16 +156,22 @@ class Resolve(unittest.TestCase):
                 self.assertEqual(be.resolve({"BENCH_FAULT": f}, e)["fault"], "none")
 
     def test_field_and_wifi_envs_refuse_a_host(self):
-        for e in FIELD + ("bench_wifi", "some_new_env", None):
+        for e in NO_KNOBS + ("bench_wifi", "some_new_env", None):
             for h in ("bench.example.org", "ingest.agrisync.tech", "Bad:1"):
                 with self.assertRaises(be.BuildEnvError, msg=(e, h)) as cm:
                     be.resolve({"BENCH_CELL_HOST": h}, e)
                 self.assertIn("BENCH_CELL_HOST", str(cm.exception))
 
-    def test_bench_image_only_in_cell_bench(self):
-        self.assertTrue(be.resolve({}, "cell_bench")["image"])
-        for e in FIELD + ("bench_wifi", None):
-            self.assertFalse(be.resolve({}, e)["image"])
+    def test_bench_image_envs(self):
+        # bench_fs_selftest is the field build plus a boot self-test: without BENCH_IMAGE it would be a
+        # TEST-keyed image with no bench mark, which sign_release.py would sign (round 4 fix 1).
+        for e in ("cell_bench", "bench_fs_selftest"):
+            self.assertTrue(be.resolve({}, e)["image"], e)
+        for e in FIELD + ("bench_wifi", "some_new_env", None):
+            self.assertFalse(be.resolve({}, e)["image"], e)
+        self.assertEqual(be.defines(be.resolve({}, "bench_fs_selftest"), q),
+                         [("FIRMWARE_VERSION", '"1.7.0"'), ("DEVICE_ID", '"esp32-smoke-01"'), HOST_DEF,
+                          ("BENCH_IMAGE", 1)])
 
     def test_host_regex(self):
         for h in ("bench.example.org", "a.b", "pi-1.lan.example.org", "x" * 30 + "." + "y" * 32, "10.0.0.5"):
@@ -170,7 +193,7 @@ class Resolve(unittest.TestCase):
         self.assertIn("bad_host", str(cm.exception))
 
     def test_build_flags_naming_a_bench_macro_refused(self):
-        for e in FIELD + ("bench_wifi", "cell_bench", None):
+        for e in NO_KNOBS + ("bench_wifi", "cell_bench", None):
             for k in ("PLATFORMIO_BUILD_FLAGS", "PLATFORMIO_BUILD_SRC_FLAGS", "PLATFORMIO_SRC_BUILD_FLAGS"):
                 for v in ("-DBENCH_FAULT_SETUP_HANG", "-D BENCH_FAULT_BAD_HOST=1", "-DX -DBENCH_IMAGE",
                           "-DBENCH_CELL_HOST=\\\"a.b\\\"", "-DBENCH_FAULT"):
@@ -234,7 +257,7 @@ class FlagEnv(unittest.TestCase):
     def test_prov_seq0_digits_only(self):
         for v in ("1", "5", "123456", "4294967295"):
             self.assertEqual(be.resolve({"PROV_SEQ0": v}, "esp32dev")["version"], "1.7.0", v)
-        for e in FIELD + ("bench_wifi", "cell_bench"):
+        for e in NO_KNOBS + ("bench_wifi", "cell_bench"):
             for v in self.INJECT:
                 with self.assertRaisesRegex(be.BuildEnvError, "PROV_SEQ0", msg=(e, v)):
                     be.resolve({"PROV_SEQ0": v}, e)
@@ -242,7 +265,7 @@ class FlagEnv(unittest.TestCase):
     def test_cell_apn_plain(self):
         for v in ("jionet", "airtelgprs.com", "x", "a-b_c.d"):
             self.assertEqual(be.resolve({"CELL_APN": v}, "esp32dev")["fault"], "none", v)
-        for e in FIELD + ("bench_wifi", "cell_bench"):
+        for e in NO_KNOBS + ("bench_wifi", "cell_bench"):
             for v in ("jionet -DBENCH_FAULT_SETUP_HANG", 'x" -DBENCH_IMAGE "', "x'", "a b", "a\\b", "x" * 64,
                       "jio$net", "jionet\n"):
                 with self.assertRaisesRegex(be.BuildEnvError, "CELL_APN", msg=(e, v)):
@@ -366,6 +389,20 @@ class FieldKeys(unittest.TestCase):
     def test_missing_array_refused(self):
         p = self.proj(header_text="#define AGRISYNC_KEYS_FIELD 1\n")
         self.refused(p, "RELEASE_PUB_K1")
+
+    def test_every_cellular_test_key_env_is_a_bench_image(self):
+        # A TRANSPORT=2 env exempt from the field keys must define BENCH_IMAGE (banner, sign_release refuses
+        # it, main.cpp #error backstop); bench_wifi is TRANSPORT=1, which no field box runs.
+        tr = ini_transports()
+        self.assertEqual(tr["esp32dev"], "2")
+        self.assertEqual(tr["bench_wifi"], "1")
+        for e in be.TEST_KEY_ENVS:
+            self.assertIn(e, tr, e)
+            if tr[e] != "1":
+                self.assertIn(e, be.IMAGE_ENVS, e)
+        for e, t in tr.items():
+            if e not in be.TEST_KEY_ENVS:
+                self.assertEqual(t, "2", e)
 
     def test_bench_envs_unaffected(self):
         p = self.proj(marker="AGRISYNC_KEYS_TEST")
