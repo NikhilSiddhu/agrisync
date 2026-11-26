@@ -11,6 +11,7 @@ The repo is public. This sheet holds no keys, no passwords, no tokens and no sit
 3. [Task 0: season-end buffer dump (before any reflash)](#3-task-0-season-end-buffer-dump-before-any-reflash)
 4. [Task 17: desk build](#4-task-17-desk-build)
 5. [Task 18: bench test](#5-task-18-bench-test)
+   - 5b. [What goes on the field unit](#5b-what-goes-on-the-field-unit)
 6. [Task 19: provision, flash and prove the field box](#6-task-19-provision-flash-and-prove-the-field-box)
    - 6A. Real keys
    - 6B. A new device key and the CF Access token
@@ -22,7 +23,8 @@ The repo is public. This sheet holds no keys, no passwords, no tokens and no sit
    - 6H. The pre-install checklist
 7. [Field mount](#7-field-mount)
 8. [First contact](#8-first-contact)
-9. [If something goes wrong](#9-if-something-goes-wrong)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Where the logs are](#10-where-the-logs-are)
 
 ## 1. Safety rules
 
@@ -56,6 +58,30 @@ For Tasks 0, 17 and 18 the full sheets already exist. This file gives the key co
 | 17 | `~/Project/potato-plan-2026/01-firmware-1.7/steps/task-17-desk-build.md` |
 | 18 | `~/Project/potato-plan-2026/01-firmware-1.7/steps/bench-steps.md` |
 | 19 | No sheet. It is written in full below. |
+
+**This file stands alone.** Every command you must run is written here. The sheets above are only for the long hardware parts (wiring, the pin map, the order of parts). Where this file points to a sheet, it names the file and the section heading.
+
+**Expected output.** Under each step, "Success" gives the exact line to look for. If your screen shows something else, go to section 9 (Troubleshooting). Do not go on.
+
+**The checker script `tools/mac_check.sh`.** It prints one PASS or FAIL line for each check. Run it at two points:
+
+1. Before the flash (section 6E, step 19.20a).
+2. After the install (section 8, first contact).
+
+```bash
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+```
+
+Read the top of the script for its arguments, if any. Another script, `pi_check.sh`, does the matching checks on the Pi. The two are cross-checked. These four values must be identical in the Mac output and the Pi output:
+
+| Value | Meaning |
+|---|---|
+| `KEYFP` | fingerprint of the device key (a hash, not the key) |
+| `SETFP` | fingerprint of the settings key |
+| `SEQ0` | PROV_SEQ0 |
+| `DEV` | the device ID, `esp32-smoke-01` |
+
+If any one differs between the two machines, STOP. Do not flash and do not install. Any FAIL line is a stop.
 
 The source of truth for the gate rows and the checklist is `~/Project/potato-plan-2026/01-firmware-1.7/plan.md` (Task 19, "Season-final release gate", "Pre-install checklist").
 
@@ -139,9 +165,9 @@ Sheet: `~/Project/potato-plan-2026/01-firmware-1.7/steps/task-17-desk-build.md`.
 
 Do the parts in this order: A (fuse and switches), B (everything else), C (power-on checks), D (flash the desk image), E (measurements), F (mount prep). All of these are `[USER]` steps at the bench, with one exception, the desk flash in part D, which is `[MAC]`.
 
-**17.1 [USER] Parts A to C.** Fit the fuse last. Check the switches and the power-on readings as the sheet says.
+**17.1 [USER] Parts A to C, by the sheet.** These are hardware steps. Read `task-17-desk-build.md` at these headings: "You need" (parts and the pin map), "A. Fuse and switches", "B. Everything else" (wiring), "C. Power-on checks". Fit the fuse last. Check the switches and the power-on readings as the sheet says.
 
-- Success: the sheet's power-on checks (steps 7 and 8 there) read as listed.
+- Success: the sheet's power-on checks (its steps 7 and 8) read as listed. The sheet gives the expected voltages.
 - Rollback: if a reading is wrong, disconnect the battery. Fix the wiring. Do not flash.
 
 **17.2 [MAC] Build and flash the desk image.** Only Board A is connected, by USB, to the Mac (not the Pi).
@@ -170,7 +196,7 @@ pio run -e esp32dev -t upload
 - Success: `?` prints a status line with `fw` 1.7.x, and each switch changes state and back.
 - Rollback: if a switch does nothing, check the pin map in the sheet. Do not edit the firmware at the desk.
 
-**17.4 [USER] Part E measurements.** Record each number: night current, battery and panel against the multimeter, calibration. The night current feeds the 3-day fog estimate in the checklist (6H).
+**17.4 [USER] Part E measurements** (heading "E. Measurements" in the sheet; the mount is "F. Mount"). Record each number: night current, battery and panel against the multimeter, calibration. The night current feeds the 3-day fog estimate in the checklist (6H).
 
 **Task 17 is done when** every number is recorded and the box passes the switch tests.
 
@@ -180,46 +206,242 @@ Sheet: `~/Project/potato-plan-2026/01-firmware-1.7/steps/bench-steps.md`. About 
 
 The bench uses its own throwaway checkout and keys, so the real branch stays clean.
 
-**18.1 [MAC] Set up (sheet Part S, steps S1 to S9).** The main points:
+**Sheet sections for the long parts.** In `bench-steps.md`: "Part S: set up" (S1 to S9), "Part A: over WiFi" (A0 and the cases B1 to B16 in the order the sheet lists them), "Part B: over the box's own modem and SIM" (B-S, then the cellular cases), "Clean-up after the bench". The cases are long hardware procedures. Do them from the sheet. Every case ends with a "Paste me" line. With no Claude, just write the results in `bench-results.md`.
+
+**18.1 [MAC] Make the bench checkout (S1).**
 
 ```bash
 git -C ~/Project/worktrees/firmware-1-7 worktree add --detach ~/Project/worktrees/bench-1-7 firmware-1.7
 ```
 
+- Success: `HEAD is now at <sha>`.
+- Rollback: if the folder exists, `git -C ~/Project/worktrees/firmware-1-7 worktree remove --force ~/Project/worktrees/bench-1-7`, then repeat.
+
+**18.2 [MAC] Make the Python environment (S2).**
+
 ```bash
 python3 -m venv ~/agrisync-bench-venv
 ```
 
-In every new Terminal for this task:
+```bash
+cd ~/Project/worktrees/bench-1-7/firmware/synthetic_wifi && ~/agrisync-bench-venv/bin/pip install -r tools/requirements.txt
+```
+
+- Success: pip ends with `Successfully installed ...`.
+- Rollback: delete `~/agrisync-bench-venv` and redo.
+
+In every new Terminal window for Task 18, first run:
 
 ```bash
 cd ~/Project/worktrees/bench-1-7/firmware/synthetic_wifi && source ~/agrisync-bench-venv/bin/activate
 ```
 
-Bench keys go in `~/agrisync-bench-keys/`. They are throwaway and are never used in the field.
+**18.3 [MAC] Make the throwaway bench keys (S3).** These are never used in the field.
 
-- Success: the sheet's own checks in S1 to S9 pass (the mock server runs, the state helper prints).
-- Rollback: the bench checkout is a worktree. Remove it with `git worktree remove` once nothing needs it. The real branch is untouched.
+```bash
+mkdir -m 700 ~/agrisync-bench-keys ~/agrisync-bench-dist ~/agrisync-bench-dist-cell
+```
 
-**18.2 [USER] Flash Board A for the bench (S6, only after Task 0 is verified).** The sheet runs: `erase_flash`, a build-only `pio run -e bench_wifi`, `provision.py build` then `write_flash` then `check` then `clean`, and only then `pio run ... -t upload`. This order is the same order Task 19 uses, and 6E explains why.
+```bash
+python -I tools/keys.py gen --out ~/agrisync-bench-keys --settings
+```
 
-- Success: the monitor prints `[boot]` and a `[seq] first boot: seq starts at PROV_SEQ0 1` line.
-- Rollback: `erase_flash` again and repeat from S6 step 13.
+```bash
+python -I tools/keys.py header --k1 ~/agrisync-bench-keys/release_k1.pem --k2 ~/agrisync-bench-keys/release_k2.pem --settings-pub ~/agrisync-bench-keys/settings_pub.pem --out src/keys_pub.h --banner "// BENCH KEYS - regenerate from the real release keys at Task 19"
+```
 
-**18.3 [USER] Run B1 to B16 (Part A, then Part B).** Record each result in `bench-results.md`. B4 needs 1 to 2 days and a start at 09:00 to 09:30. B16 needs the SIM taken out first.
+```bash
+python -I tools/provision.py newkey ~/agrisync-bench-keys/bench.hex
+```
 
-- Success: every case passes, as the sheet defines it.
-- Rollback: a failure goes through debugging, a fix in the owning task with a new host test, then a re-run from the case that failed. Do not move on with a failed case.
+- Success: the files `release_k1.pem`, `release_k2.pem`, `settings_priv.pem`, `settings_pub.pem` and `bench.hex` exist in `~/agrisync-bench-keys`. `src/keys_pub.h` in the bench checkout starts with `// BENCH KEYS`.
+- Rollback: `rm -rf ~/agrisync-bench-keys`, then redo. This touches only the bench checkout, never `~/agrisync-keys`.
 
-**18.4 [MAC] Clean up the bench (steps 93 to 95).**
+**18.4 [USER+MAC] Flash Board B for the bench (S4).** Board B has no USB port. It is flashed through an FTDI programmer. Battery disconnected. Wiring, in short (the sheet's S4 steps 6 to 8 have the full text): FTDI jumper at 5 V; FTDI 5V to Board B 5V; GND to GND; FTDI TX to U0R and RX to U0T (they cross over); a jumper from IO0 to GND.
+
+```bash
+cd ~/Project/worktrees/bench-1-7/firmware/esp32cam_capture && pio run -t upload
+```
+
+- Success: the output ends with `SUCCESS`. Then remove the IO0 jumper, press RST, unplug the FTDI and put Board B back on Board A's lead.
+- Rollback: if it fails, the IO0 jumper is off, the FTDI is not on 5 V, or TX and RX are not crossed. Fix and run again. A failed upload leaves Board B blank, which is safe to re-flash.
+
+**18.5 [MAC] Build settings for this Terminal (S5).** The WiFi password is read without echo and is not saved in the shell history. If the WiFi name has a space or a quote mark, use a different network.
+
+```bash
+read -r "WIFI_SSID?WiFi name: "; export WIFI_SSID
+```
+
+```bash
+read -rs "WIFI_PASSWORD?WiFi password: "; echo; export WIFI_PASSWORD
+```
+
+```bash
+export PI_HOST=$(ipconfig getifaddr en0):8717; echo $PI_HOST
+```
+
+- Success: it prints an address like `192.168.1.23:8717`. If it prints only `:8717`, use `en1` in place of `en0`.
+- Rollback: if the Mac's address changes during Part A, rebuild the images.
+
+```bash
+export PROV_SEQ0=1 CELL_APN=jionet DEVICE_ID=esp32-smoke-01
+```
+
+Use `CELL_APN=airtelgprs.com` for an Airtel SIM. `PROV_SEQ0=1` is right on the bench only. The field value comes in 6D.
+
+**18.6 [USER+MAC] First flash of Board A, WiFi bench image (S6).** Only after Task 0 is verified. Connect only Board A by USB.
+
+```bash
+ls /dev/cu.usbserial* /dev/cu.SLAB* /dev/cu.wchusb* 2>/dev/null
+```
+
+```bash
+python -m esptool --chip esp32 --port <PORT> erase_flash
+```
+
+```bash
+FW_VERSION=1.7.0 pio run -e bench_wifi
+```
+
+```bash
+AGRISYNC_HKEY_FILE=~/agrisync-bench-keys/bench.hex python -I tools/provision.py build --env bench_wifi
+```
+
+Run the `write_flash` command it prints, exactly as printed. Then:
+
+```bash
+python -I tools/provision.py check <IMAGE>
+```
+
+```bash
+python -I tools/provision.py clean <IMAGE>
+```
+
+```bash
+FW_VERSION=1.7.0 pio run -e bench_wifi -t upload
+```
+
+- Success: `Chip erase completed successfully`; the build banner reads `build_env.py: bench_wifi FIRMWARE_VERSION=1.7.0 DEVICE_ID=esp32-smoke-01` with a `***` BENCH note (expected on the bench); `check` reports the key; the upload ends with `SUCCESS`.
+- Rollback: if `check` fails, erase and redo from the `erase_flash`. This order (key image first, then the app) is explained in 6E.
+
+**18.7 [MAC] Start the mock server (S7; Terminal 1; leave it running all of Part A).**
+
+```bash
+python -I tools/mock_server.py --host 0.0.0.0 --device esp32-smoke-01=$(cat ~/agrisync-bench-keys/bench.hex) --settings-key ~/agrisync-bench-keys/settings_priv.pem --release-key ~/agrisync-bench-keys/release_k1.pem --dist ~/agrisync-bench-dist --log
+```
+
+If macOS asks whether python may accept incoming connections, click Allow.
+
+- Success: it prints a listening line, and later one line per request from the box.
+- Rollback: `Ctrl-C` and run it again.
+
+**18.8 [MAC] The state helper (S8).** The script text is in `bench-steps.md`, section "S8. The state helper", step 17. Save it to `~/agrisync-bench-state.py` as that section shows, then run:
+
+```bash
+python3 -I ~/agrisync-bench-state.py
+```
+
+- Success: a first line `fault ... | release ... | settings_seq ... | photos ...`. Device lines appear once the box has posted.
+- Rollback: if it cannot connect, the mock server is not running (18.7).
+
+**18.9 [MAC] Watch the box (S9).**
+
+```bash
+pio device monitor -b 115200 -f time
+```
+
+Send `?` and read the status line. **Never send `C` or `c`.** Before any upload or `esptool` command, close the monitor with `Ctrl-C`.
+
+- Success: within about 2 minutes the mock server shows `POST /api/v1/sensors/readings/batch`.
+- Rollback: if nothing posts, check the WiFi name and password and the Mac address (18.5), then rebuild and re-flash.
+
+**18.10 [MAC] Build and sign the test images.** Do it once, before B1. The sheet's section "Building the test images" (steps 22 to 27) lists seven images (1.7.1 to 1.7.7). Each pair is a build and then a sign. For 1.7.1:
+
+```bash
+FW_VERSION=1.7.1 pio run -e bench_wifi
+```
+
+```bash
+python -I tools/sign_release.py .pio/build/bench_wifi/firmware.bin --version 1.7.1 --min 1.7.0 --seq 1 --key ~/agrisync-bench-keys/release_k1.pem --out ~/agrisync-bench-dist --no-env-check
+```
+
+- Success: `signed 1.7.1: ... bytes, seq 1, expires ...` and a `WARNING: --no-env-check` line. The warning is expected for bench images only.
+- Rollback: build and sign each image straight away, because the next build overwrites `firmware.bin`. Never use `--no-env-check` in Task 19.
+
+**18.11 [USER] Run B1 to B16.** From the sheet, section by section. Record each in `bench-results.md`. For B1 (good update, in the OTA window), the monitor prints in order:
+
+- `[ota] 1.7.1 offered, ... bytes: downloading between readings`
+- `[ota] 1.7.1 checked and installed: rebooting into it on trial`
+- `[boot] esp32-smoke-01 fw 1.7.1 ...`
+- `[trial] passed: image marked valid` within 30 minutes of the reboot.
+
+The state check then shows `"ota_state": "ok:1.7.1"`. Every other case has its pass line in its own section. B4 needs 1 to 2 days and a start at 09:00 to 09:30. B16 needs the SIM taken out first.
+
+- Success: every case matches its sheet pass line.
+- Rollback: a failure goes through debugging, a fix with a new host test, then re-run from the case that failed.
+
+**18.12 [MAC] Clean up (steps 93 to 95).**
 
 ```bash
 rm -rf ~/agrisync-bench-dist ~/agrisync-bench-dist-cell
 ```
 
-These folders hold the WiFi password. Remove the `bench-mock` public hostname from the Cloudflare tunnel. **Keep** `~/agrisync-bench-keys` and the bench checkout until 6G.
+These hold the WiFi password. Remove the `bench-mock` public hostname from the Cloudflare tunnel. Keep `~/agrisync-bench-keys` and the bench checkout until 6G.
 
 **Task 18 is done when** B1 to B16 all pass and are recorded.
+
+## 5b. What goes on the field unit
+
+The field unit is two boards plus one key image. This section is the whole list. Section 6E runs it in the safe order. **Do not run the uploads here before 6E has done the erase and the key image.**
+
+| Part | Project folder | Env | Goes on by |
+|---|---|---|---|
+| Board A (sensor node, cellular) | `~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi` | `esp32dev` | USB to the Mac |
+| Board B (ESP32-CAM) | `~/Project/worktrees/firmware-1-7/firmware/esp32cam_capture` | `esp32cam`, partitions `huge_app.csv` | FTDI programmer |
+| The NVS key image (device key, CF token) | `.../firmware/synthetic_wifi/tools/provision.py` | `--env esp32dev` | `write_flash` from the command it prints |
+
+**Board A.**
+
+```bash
+cd ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi
+```
+
+```bash
+pio run -e esp32dev
+```
+
+```bash
+pio run -e esp32dev -t upload
+```
+
+- Success: the banner reads `build_env.py: esp32dev FIRMWARE_VERSION=1.7.0 DEVICE_ID=esp32-smoke-01` with no `***`, and the build ends with `SUCCESS`. The image is at most 1,179,648 bytes.
+- Rollback: a `***` is a bench build. See section 9.
+
+**Board B.** Set it up with the FTDI as in 18.4 (5 V, TX and RX crossed, IO0 to GND, battery off).
+
+```bash
+cd ~/Project/worktrees/firmware-1-7/firmware/esp32cam_capture
+```
+
+```bash
+pio run -e esp32cam
+```
+
+```bash
+pio run -e esp32cam -t upload
+```
+
+- Success: the build ends with `SUCCESS` and shows about `513299 of 3145728 bytes (16.3%)` of flash used (this was checked at the branch head; a few bytes either way is normal, a big jump is not). The partition table is `huge_app.csv`. After the upload, remove the IO0 jumper and press RST.
+- Rollback: the upload fails when IO0 is not grounded, the FTDI is not on 5 V, or TX and RX are not crossed. Board B holds no secrets and no queue, so it can be re-flashed at any time.
+
+**The NVS key image (made by `tools/provision.py`, only in the order in 6E).**
+
+```bash
+AGRISYNC_HKEY_FILE=~/.agrisync/provision/esp32-smoke-01.hex AGRISYNC_CF_FILE=~/.agrisync/provision/cf-access.txt python -I tools/provision.py build --env esp32dev
+```
+
+- Success: it prints a `write_flash` command and a WARNING that it wipes the whole nvs partition (correct for a first provisioning). It prints no key.
+- Rollback: it writes only a temporary image. Nothing has touched the box yet.
 
 ## 6. Task 19: provision, flash and prove the field box
 
@@ -515,6 +737,15 @@ The four steps are, in order:
 3. `provision.py build`, then `write_flash`, then `check`, then `clean`.
 4. `pio run -e esp32dev -t upload`.
 
+**19.20a [MAC] Pre-flash check with `tools/mac_check.sh`.** Do this after 19.19 and before 19.20. Run it in the field shell.
+
+```bash
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+```
+
+- Success: every line says `PASS`. It prints `KEYFP`, `SETFP`, `SEQ0` and `DEV`. On the Pi, run `pi_check.sh` the same way (it lives with the Rootstock install on the Pi; see `PI_INSTALL.md`). The four values must be identical on both.
+- Rollback: any `FAIL` or any mismatch is a STOP. Fix the cause (keys: 6A and 6B; seq: 6D; Pi entries: 6C) and run both again. Do not flash.
+
 **19.20 [MAC] Open a fresh Terminal and clear the bench variables.** This is the field shell. The bench shell would leak bench settings into a field build.
 
 ```bash
@@ -602,14 +833,14 @@ It reuses the build from 19.23, so it is quick.
 - Success: `SUCCESS`. Then open `pio device monitor -b 115200`. The boot lines show `[seq] first boot: seq starts at PROV_SEQ0 N` with your N. Send `?` once. **Never send `C` or `c`.** Close the monitor with `Ctrl-C` before the next flash.
 - Rollback: if the `[seq]` line shows a different number, `erase_flash` and redo from 19.22.
 
-**19.27 [MAC] Flash Board B (the camera).** Connect only Board B. The project folder is `~/Project/worktrees/firmware-1-7/firmware/esp32cam_capture` and the env is `esp32cam`.
+**19.27 [USER+MAC] Flash Board B (the camera).** Board B has no USB port. Wire the FTDI as in 18.4: voltage jumper at 5 V, FTDI 5V to 5V, GND to GND, TX to U0R, RX to U0T (crossed), IO0 jumpered to GND, battery off.
 
 ```bash
 cd ~/Project/worktrees/firmware-1-7/firmware/esp32cam_capture && pio run -e esp32cam -t upload
 ```
 
-- Success: `SUCCESS`. Put the SD card back in Board B if it is out.
-- Rollback: if the upload hangs, hold the BOOT pad as the board's notes say, then retry. Board B holds no secrets and no queue, so a re-flash is safe at any time.
+- Success: `SUCCESS`, with flash use about `513299 of 3145728 bytes (16.3%)`. Then remove the IO0 jumper, press RST, unplug the FTDI, put the SD card in, and put Board B back on Board A's lead.
+- Rollback: if the upload hangs, check IO0 is grounded, the FTDI is on 5 V and TX/RX are crossed, then retry. Board B holds no secrets and no queue, so re-flashing is safe at any time.
 
 **19.28 [MAC] Fit everything and power from the battery.** Close the lid, except for the USB lead used for `D` and `?`. The box now runs on the 12 V battery through the controller, the A7670C with the season SIM, every sensor fitted.
 
@@ -942,21 +1173,66 @@ cd "$APP" && $PY -m scripts.release alerts --device $D
 
 It must list no open P1.
 
+Run the checker once more, now that the box is installed:
+
+```bash
+bash ~/Project/worktrees/firmware-1-7/firmware/synthetic_wifi/tools/mac_check.sh
+```
+
+- Success: every line `PASS`, and `KEYFP`, `SETFP`, `SEQ0` and `DEV` still match the Pi's `pi_check.sh` output.
+- Rollback: a FAIL or a mismatch means the Pi and the box disagree. See section 9.
+
 Check the dashboard: the live reading shows every sensor field, `sens` is all `ok` or `absent`, and the battery and `power_state` look right.
 
 **First contact is done when** all five conditions hold for at least 24 hours, including one noon photo and one full queue drain. Keep `ota_enabled=0` for the season. Keep the season image pinned and published.
 
-## 9. If something goes wrong
+## 9. Troubleshooting
 
-| Problem | What to do |
-|---|---|
-| The dump's expected and received differ | Run 0.3 again. Do not reflash. |
-| `provision.py` or `keys.py` refuses | Read its message. Do not work round it. The refusals protect keys. |
-| The banner shows `***` | A BENCH build. Open a fresh shell, run the `unset` line, rebuild. |
-| First seq is not PROV_SEQ0 | The box booted before the key image was written. `erase_flash` and redo 6E. |
-| The Pi returns 401 for the box | The key on the box and in `device-keys.json` differ, or the device record's `key_epoch` and the entry's `epoch` differ. Re-check 19.15 and 19.18. |
-| A bench entry on the Pi fails the fingerprint match | STOP. Do not replace it. Ask. |
-| `ack_through` stalls, `missing` shows a permanent range | `seq_base` is wrong. Fix it with the 19.18 command. |
-| The release rolled back or failed `sig` or `sha` | The Pi halts it. The box never retries it. Do not stage it again. |
-| The box is stuck and not posting | Do not cable it. Check the Pi and the SIM first. Emergency OTA (6F) is the only route. |
-| You are about to send `C` or `c` | Don't. It clears the buffer. |
+Find the symptom. Try the fix. If it is not on the list, stop and do not improvise. A general chatbot can help you read an error message, but it does not know this box. Never paste a key, a password or a token into one.
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| The build banner shows `***` | A BENCH build. `BENCH_FAULT`, `BENCH_CELL_HOST` or the WiFi variables are set in this shell, or you built a bench env. | Open a fresh Terminal. Run `unset BENCH_FAULT BENCH_CELL_HOST WIFI_SSID WIFI_PASSWORD PI_HOST`. Build `-e esp32dev`. The field banner must have no `***`. |
+| The build stops and says `PROV_SEQ0` is missing (or `CELL_APN`) | The variable is not set in this shell. | `export PROV_SEQ0=<N> CELL_APN=<apn>` (N from 19.17), then build again. Every new Terminal needs it again. |
+| The build refuses `FW_VERSION` | The version is not `1.7.x` with up to 3 digits. | Use for example `FW_VERSION=1.7.1`. |
+| `keys.py check` does not print `MATCH` | `src/keys_pub.h` does not match the private key you passed, or it is still the TEST or BENCH header. | Redo 19.5 with the real keys in `~/agrisync-keys/`. Run all three checks again. Do not flash until all match. |
+| `keys.py gen` refuses | The output folder already has keys, or K1 equals K2. | Do not overwrite. Use the existing set only if all three checks match. |
+| `sign_release.py` refuses | One of: an `.env` secret is inside the image; the image has BENCH strings; the embedded version differs from `--version`; the image is over the slot; the file is not an ESP image. | Read the message. Rebuild from a clean field shell with the same `FW_VERSION` you pass to `--version`. Never bypass with `--no-env-check` in Task 19. For the R6 bench images, see R6. |
+| `esptool` cannot connect (`Failed to connect`, `No serial data received`) | Wrong port, a charge-only cable, a serial monitor still open, or the other board is plugged in. | Close any monitor (`Ctrl-C`). Use a data cable. Plug in only one board. Re-run `ls /dev/cu.usbserial* /dev/cu.SLAB* /dev/cu.wchusb*`. Hold the BOOT button on the board while it says `Connecting...`. |
+| Board B upload fails | IO0 not grounded, FTDI not on 5 V, TX and RX not crossed. | Fix the wiring as in 18.4. Remove the IO0 jumper only after the upload. |
+| The box does not appear on the Pi | No signal or no data on the SIM, a wrong `CELL_APN`, the device record missing on the Pi, or the API down. | On the Pi: `box_status` (section 8). Check `journalctl -u agrisync-api -n 50 --no-pager` for a `rejected POST` line. Check the SIM and the antenna. Check `docker exec mongo mongosh --quiet agrisync --eval 'printjson(db.devices.findOne({_id:"esp32-smoke-01"}))'`. Wait 10 minutes first (the first upload takes up to 10). |
+| `401` with `clock_skew` | The box clock is off by more than the server allows (for example no network time yet). | Wait: the box re-posts with the clock fields wiped, and the next upload usually fixes it. If it stays for an hour, check the modem has a network time. The key is not the problem. |
+| `401` with a bad signature (`rejected POST ... unauthorized`, `no key for device`, `malformed X-Sig`) | The key on the box and the Pi's `device-keys.json` entry differ, the `key_epoch` and `epoch` differ, or the device record is missing. | `no key for device`: redo 19.15 and 19.18 (no restart needed). A real mismatch: the Pi entry and the box key must be the same file. Redo 6B and 6E from the erase. |
+| No photos arrive | Board B has no SD card, was not flashed, is not powered by Board A, or the photo folder on the Pi is not writable. | Check the SD card is in. Re-flash Board B (19.27). Check `PHOTO_DIR` in the Pi `.env` and its permissions. Look in `journalctl -u agrisync-api` for a photo error or `507 photo quota full`. |
+| A duplicate-seq warning, or `ack_through` stalls, or `missing` shows a permanent range | Either the key image was written after the app booted (the same seqs were issued twice), or `seq_base` on the Pi does not equal PROV_SEQ0 minus 1. | If the first seq was not PROV_SEQ0: `erase_flash` and redo 6E in order. If `seq_base` is wrong: fix it with the 19.18 command, then watch `box_status`. |
+| Low `rssi` (below -93) | The antenna is loose or badly placed, or coverage is poor. | Check the antenna is tight and the SIM is seated. Move the mount if you can. OTA offers need -93 or better, so the box simply will not get an offer. |
+| Low battery (below 12.4 V, or `power_state` not 0) | The panel is off or shaded, the battery is flat, or a lead is loose. | Check the panel lead, the fuse and the controller. The load-shedding steps will cut the modem and photos until it recovers. Do not cable the box. |
+| The Pi returns 200 to the old key | The device record or `device-keys.json` still holds the old key. | STOP. Redo 19.15 and 19.18. Do not install. |
+| A bench entry on the Pi fails the fingerprint match | The Pi holds something that is not the bench key. | STOP. Do not replace it. |
+| The dump's expected and received differ | An interrupted dump. | Run 0.3 again. Do not reflash. |
+| A release rolled back or failed `sig` or `sha` | Working as designed. | The Pi halts it and the box never retries it. Do not stage it again. |
+| You are about to send `C` or `c` | It clears the buffer. | Don't. |
+
+## 10. Where the logs are
+
+**The Mac build output.** It is the terminal where you ran `pio run`. The first lines show the banner `build_env.py: <env> FIRMWARE_VERSION=<v> DEVICE_ID=<id>` (a `***` means a BENCH build). The last lines show `SUCCESS` and the flash use. Copy the last 20 lines if you need help. The built files are in `.pio/build/<env>/` (`firmware.bin` and `firmware.elf`). Keep the ELF.
+
+**The box's serial boot log.** This is for the bench and for the desk only. Open `pio device monitor -b 115200` with the USB lead. The lines to look for: `[boot] esp32-smoke-01 fw <version> ...`, `[seq] first boot: seq starts at PROV_SEQ0 <N>`, `[ota] ...` and `[trial] ...`. Send `?` for a one-line status. **Never send `C` or `c`.** After install the lid stays closed and the lead is gone, so on the pole you watch the Pi instead.
+
+**The Pi.** The exact commands are in `~/Project/worktrees/rootstock-2/PI_INSTALL.md`; section 9 there ("Health checks with the bench box") shows the log lines for a good and a bad batch, and section 10 covers the emergency OTA procedure. The units are:
+
+```bash
+journalctl -u agrisync-api -n 80 --no-pager
+```
+
+```bash
+journalctl -u agrisync-api -f
+```
+
+```bash
+systemctl is-active agrisync-api agrisync-dashboard agrisync-serial-bridge
+```
+
+In the API log, a good batch is a `POST /api/v1/sensors/readings/batch` line with `200`. A bad one is a `401` line followed by `rejected POST ... (device esp32-smoke-01): <reason>`. The serial bridge unit is stopped on purpose and stays stopped for the season.
+
+The acks log is the file named by `ACKS_LOG` in the Pi `.env` (set in PI_INSTALL.md section 5a). Its lines look like `{"at":"...","device":"esp32-smoke-01","event":"ack","ack_through":N}`.
